@@ -1,0 +1,122 @@
+# Silicon Browser
+
+A terminal-native browser CLI for AI agents — same command surface as the
+original [silicon-browser](https://github.com/unlikefraction/silicon-browser),
+but every browser runs in the cloud on [Steel](https://docs.steel.dev). No local
+Chromium, no stealth-patch maintenance: Steel provides the browser, fingerprinting,
+proxies, and CAPTCHA solving; Silicon Browser gives you a fast, scriptable CLI on
+top with a stable `@ref` element model and shareable remote-access links.
+
+## How it works
+
+- Each named session is a **Steel cloud browser**, driven over CDP via Playwright.
+- The browser lives in Steel's cloud and persists between commands; Silicon Browser
+  keeps a small local state file per session (`~/.silicon-browser/sessions/<name>.json`)
+  recording the session id, active tab, and the last snapshot's `@ref → element` map.
+- Every command opens a short-lived CDP connection, does its work, and disconnects.
+  Disconnecting does **not** end the cloud browser — only `close` (or the session
+  timeout) does.
+
+## Install
+
+```bash
+# from source
+uv tool install .          # or: pipx install .
+
+export STEEL_API_KEY=ste-...   # or put it in a .env file
+silicon-browser install        # verifies your key + connectivity
+```
+
+> Get a key at [app.steel.dev](https://app.steel.dev). Note that session/link
+> lifetimes are capped by your Steel plan (e.g. 15 min on the hobby plan); Silicon
+> Browser clamps to your plan's maximum automatically and tells you when it does.
+
+## Usage
+
+```bash
+silicon-browser open example.com         # start a session and navigate
+silicon-browser snapshot -i              # list interactive elements with @refs
+silicon-browser click @e1                # click by ref
+silicon-browser fill @e2 "hello"         # fill an input
+silicon-browser type "search query"      # keystroke-level typing
+silicon-browser get text @e3             # extract text / html / value
+silicon-browser screenshot               # saved under ~/.silicon-browser/screenshots
+silicon-browser evaluate "document.title"
+silicon-browser tabs                     # list tabs
+silicon-browser tab new example.org      # open / switch tabs
+silicon-browser tab select 0
+silicon-browser close                    # release the cloud browser
+```
+
+### Commands
+
+| Command | Description |
+|---|---|
+| `open <url>` | Navigate (starts a session if none active) |
+| `snapshot [-i] [--json]` | Accessibility tree with `@refs`; `-i` = interactive only |
+| `click @ref` | Click an element |
+| `fill @ref "text"` | Fill an input |
+| `type "text" [--delay ms]` | Type at the keyboard level |
+| `select @ref "value"` | Select a dropdown option |
+| `hover @ref` | Hover an element |
+| `scroll [down\|up\|top\|bottom] [--amount px]` | Scroll the page |
+| `get text\|html\|value @ref` | Extract from an element |
+| `screenshot [path] [--full-page]` | Capture a screenshot |
+| `evaluate "js"` | Run JavaScript, print the result |
+| `tabs` / `tab new [url]` / `tab select <n>` | Manage tabs |
+| `share [--expiry min] [--view-only] [--new]` | **Remote access link** (see below) |
+| `status` / `sessions` | Inspect sessions |
+| `profile list\|save <name>\|delete <name>` | Persistent identities |
+| `close` | Release the cloud browser |
+| `install` | Verify Steel credentials |
+
+### Global options
+
+`--session/-s <name>` (parallel sessions) · `--profile <name>` ·
+`--incognito` · `--proxy <url>` · `--user-agent <ua>` · `--solve-captcha`
+
+## Remote access links
+
+Generate a shareable link to watch — or take control of — the live cloud browser:
+
+```bash
+silicon-browser share                      # interactive link, expires in 60 min
+silicon-browser share --expiry 30          # custom expiry (minutes)
+silicon-browser share --view-only          # watch only, no control
+silicon-browser share --new --expiry 120   # fresh session dedicated to the link
+```
+
+The link's lifetime **is** the Steel session timeout, so the expiry is enforced
+server-side: when it elapses, Steel tears the browser down and the link stops
+working. The default is **60 minutes** (clamped to your plan's maximum if lower).
+
+- **Interactive** (default): recipients can click and type in the live browser.
+- **View-only** (`--view-only`): recipients can watch but not control.
+
+Because Steel fixes a session's timeout at creation, `share` on an *existing*
+session reports that session's real expiry; use `--new` to mint a fresh session
+with exactly the expiry you ask for.
+
+## Profiles
+
+A profile saves a session's cookies + local/session storage + IndexedDB so identity
+persists across sessions:
+
+```bash
+silicon-browser --profile work open github.com   # reuse saved context
+silicon-browser --profile work close             # context is saved on close
+silicon-browser profile list
+```
+
+## Configuration
+
+| Variable | Purpose |
+|---|---|
+| `STEEL_API_KEY` | Your Steel API key (required) |
+| `STEEL_BASE_URL` | Override the Steel API base URL (self-hosted Steel) |
+| `STEEL_CONNECT_URL` | Override the CDP connect host (self-hosted Steel) |
+| `SILICON_BROWSER_HOME` | State directory (default `~/.silicon-browser`) |
+
+## License
+
+Apache-2.0
