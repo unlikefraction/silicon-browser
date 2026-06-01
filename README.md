@@ -19,10 +19,24 @@ top with a stable `@ref` element model and shareable remote-access links.
 
 ## Install
 
-```bash
-# from source
-uv tool install .          # or: pipx install .
+Install directly from GitHub (no clone needed):
 
+```bash
+uv tool install git+https://github.com/saket1225/silicon-browser.git
+# or:  pipx install git+https://github.com/saket1225/silicon-browser.git
+```
+
+Or from a local clone:
+
+```bash
+git clone https://github.com/saket1225/silicon-browser.git
+cd silicon-browser
+uv tool install .          # or: pipx install .
+```
+
+Then set your key and verify:
+
+```bash
 export STEEL_API_KEY=ste-...   # or put it in a .env file
 silicon-browser install        # verifies your key + connectivity
 ```
