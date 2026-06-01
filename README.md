@@ -34,12 +34,26 @@ cd silicon-browser
 uv tool install .          # or: pipx install .
 ```
 
-Then set your key and verify:
+Then save your key — the easiest way is the `login` command, which prompts for
+the key (hidden input), verifies it against Steel, and stores it persistently in
+`~/.silicon-browser/config.env` (owner-only `0600`):
 
 ```bash
-export STEEL_API_KEY=ste-...   # or put it in a .env file
+silicon-browser login          # prompts for your key, verifies & saves it
+# or non-interactively:
+silicon-browser login --key ste-...
+```
+
+Once saved, every command picks it up automatically — no need to re-export it.
+Prefer environment variables? Those still work and take precedence:
+
+```bash
+export STEEL_API_KEY=ste-...   # or put it in a project-local .env file
 silicon-browser install        # verifies your key + connectivity
 ```
+
+Resolution order (first wins): `STEEL_API_KEY` env var → project-local `./.env`
+→ saved `~/.silicon-browser/config.env`.
 
 > Get a key at [app.steel.dev](https://app.steel.dev). Note that session/link
 > lifetimes are capped by your Steel plan (e.g. 15 min on the hobby plan); Silicon
@@ -82,6 +96,7 @@ silicon-browser close                    # release the cloud browser
 | `status` / `sessions` | Inspect sessions |
 | `profile list\|save <name>\|delete <name>` | Persistent identities |
 | `close` | Release the cloud browser |
+| `login [--key ...]` | Enter & save your Steel API key (prompts if no `--key`) |
 | `install` | Verify Steel credentials |
 
 ### Global options
@@ -130,6 +145,9 @@ silicon-browser profile list
 | `STEEL_BASE_URL` | Override the Steel API base URL (self-hosted Steel) |
 | `STEEL_CONNECT_URL` | Override the CDP connect host (self-hosted Steel) |
 | `SILICON_BROWSER_HOME` | State directory (default `~/.silicon-browser`) |
+
+`silicon-browser login` writes `STEEL_API_KEY` to `$SILICON_BROWSER_HOME/config.env`
+(default `~/.silicon-browser/config.env`, `0600`). Delete that file to "log out".
 
 ## License
 

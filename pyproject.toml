@@ -1,6 +1,6 @@
 [project]
 name = "silicon-browser"
-version = "0.1.0"
+version = "0.1.1"
 description = "Terminal-native browser CLI for AI agents, powered by Steel Browser."
 readme = "README.md"
 requires-python = ">=3.10"

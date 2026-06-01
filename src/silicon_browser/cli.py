@@ -74,6 +74,15 @@ def close(ctx: typer.Context):
     navigate_cmds.cmd_close(_opts(ctx))
 
 
+@app.command("login")
+def login(
+    ctx: typer.Context,
+    key: Optional[str] = typer.Option(None, "--key", "-k", help="Steel API key (prompts if omitted)."),
+):
+    """Enter and save your Steel API key (stored in ~/.silicon-browser/config.env)."""
+    navigate_cmds.cmd_login(_opts(ctx), key)
+
+
 @app.command("install")
 def install(ctx: typer.Context):
     """Verify Steel credentials and connectivity (no local Chrome needed)."""

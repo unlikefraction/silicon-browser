@@ -8,15 +8,20 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Load a local .env if present (does not override real env vars).
-load_dotenv()
-
 # ---------------------------------------------------------------------------
 # Filesystem layout
 # ---------------------------------------------------------------------------
 HOME_DIR = Path(os.environ.get("SILICON_BROWSER_HOME", Path.home() / ".silicon-browser"))
 SESSIONS_DIR = HOME_DIR / "sessions"      # one JSON state file per named session
 SCREENSHOTS_DIR = HOME_DIR / "screenshots"
+# Persistent credentials written by `silicon-browser login`.
+CONFIG_ENV_FILE = HOME_DIR / "config.env"
+
+# Resolution order (first wins): real environment > local ./.env > saved config.
+# load_dotenv() never overrides values that are already set, so loading the
+# project-local .env before the global config gives both the right precedence.
+load_dotenv()                                   # ./.env in the current directory
+load_dotenv(CONFIG_ENV_FILE)                    # ~/.silicon-browser/config.env
 
 
 def ensure_dirs() -> None:
@@ -44,10 +49,45 @@ def get_api_key() -> str:
     key = os.environ.get(STEEL_API_KEY_ENV, "").strip()
     if not key:
         raise ConfigError(
-            f"{STEEL_API_KEY_ENV} is not set. Add it to your environment or a .env "
-            "file, then run `silicon-browser install` to verify it."
+            f"{STEEL_API_KEY_ENV} is not set. Run `silicon-browser login` to enter "
+            "and save your key (or set the env var / a .env file)."
         )
     return key
+
+
+def save_api_key(key: str) -> Path:
+    """Persist the Steel API key to ~/.silicon-browser/config.env.
+
+    Updates the STEEL_API_KEY line in place if the file already has one,
+    otherwise appends it; other lines are preserved. Also sets the value in
+    the current process so the rest of this invocation can use it immediately.
+    The file is written with owner-only (0600) permissions.
+    """
+    key = key.strip()
+    HOME_DIR.mkdir(parents=True, exist_ok=True)
+
+    lines: list[str] = []
+    if CONFIG_ENV_FILE.exists():
+        lines = CONFIG_ENV_FILE.read_text().splitlines()
+
+    new_line = f"{STEEL_API_KEY_ENV}={key}"
+    replaced = False
+    for i, line in enumerate(lines):
+        if line.strip().startswith(f"{STEEL_API_KEY_ENV}="):
+            lines[i] = new_line
+            replaced = True
+            break
+    if not replaced:
+        lines.append(new_line)
+
+    CONFIG_ENV_FILE.write_text("\n".join(lines) + "\n")
+    try:
+        CONFIG_ENV_FILE.chmod(0o600)
+    except OSError:
+        pass  # best-effort on filesystems without POSIX perms
+
+    os.environ[STEEL_API_KEY_ENV] = key
+    return CONFIG_ENV_FILE
 
 
 def get_base_url() -> str | None:
