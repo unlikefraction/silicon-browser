@@ -43,8 +43,14 @@ def _version(value: bool) -> None:
 @app.callback()
 def main(
     ctx: typer.Context,
-    session: str = typer.Option("default", "--session", "-s", help="Named session."),
-    profile: Optional[str] = typer.Option(None, "--profile", help="Persistent profile."),
+    session: str = typer.Option(
+        "default", "--session", "-s", envvar="SILICON_BROWSER_SESSION",
+        help="Named session (defaults to $SILICON_BROWSER_SESSION).",
+    ),
+    profile: Optional[str] = typer.Option(
+        None, "--profile", envvar="SILICON_BROWSER_PROFILE",
+        help="Persistent profile (defaults to $SILICON_BROWSER_PROFILE).",
+    ),
     incognito: bool = typer.Option(False, "--incognito", help="Ephemeral session."),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL."),
     user_agent: Optional[str] = typer.Option(None, "--user-agent", help="Custom UA."),
