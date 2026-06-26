@@ -137,3 +137,45 @@ def test_normalize_url():
     assert _normalize_url("example.com") == "https://example.com"
     assert _normalize_url("https://x.com") == "https://x.com"
     assert _normalize_url("about:blank") == "about:blank"
+
+
+def test_file_path_helpers():
+    from silicon_browser.commands.files import (
+        _default_output_path,
+        _relative_file_path,
+        _session_file_path,
+        _url_path,
+    )
+
+    assert _relative_file_path("/files/report.csv") == "report.csv"
+    assert _relative_file_path("files/nested/report.csv") == "nested/report.csv"
+    assert _relative_file_path("nested/report.csv") == "nested/report.csv"
+    assert _session_file_path("report.csv") == "/files/report.csv"
+    assert _session_file_path("files/report.csv") == "/files/report.csv"
+    assert _session_file_path("/files/report.csv") == "/files/report.csv"
+    assert _url_path("/files/a b/report.csv") == "a%20b/report.csv"
+    assert _default_output_path("/files/reports/out.csv").name == "out.csv"
+    assert _default_output_path("", ".zip").name == "download.zip"
+
+
+def test_files_data_accepts_pydantic_aliases():
+    from datetime import datetime, timezone
+
+    from silicon_browser.commands.files import _files_data
+
+    class FileLike:
+        def model_dump(self, by_alias=False):
+            assert by_alias is True
+            return {
+                "path": "/files/a.txt",
+                "size": 12,
+                "lastModified": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            }
+
+    class ListLike:
+        data = [FileLike()]
+
+    out = _files_data(ListLike())
+    assert out[0]["path"] == "/files/a.txt"
+    assert out[0]["size"] == 12
+    assert "lastModified" in out[0]

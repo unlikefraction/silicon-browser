@@ -70,6 +70,9 @@ silicon-browser type "search query"      # keystroke-level typing
 silicon-browser get text @e3             # extract text / html / value
 silicon-browser screenshot               # saved under ~/.silicon-browser/screenshots
 silicon-browser evaluate "document.title"
+silicon-browser file session upload ./data.csv
+silicon-browser file input @e4 /files/data.csv
+silicon-browser file session archive
 silicon-browser tabs                     # list tabs
 silicon-browser tab new example.org      # open / switch tabs
 silicon-browser tab select 0
@@ -91,6 +94,9 @@ silicon-browser close                    # release the cloud browser
 | `get text\|html\|value @ref` | Extract from an element |
 | `screenshot [path] [--full-page]` | Capture a screenshot |
 | `evaluate "js"` | Run JavaScript, print the result |
+| `file session list\|upload\|download\|archive\|delete\|clear` | Manage files in the active browser session |
+| `file global list\|upload\|download\|delete` | Manage global Steel file storage |
+| `file input @ref /files/name` | Set a file input to one or more session files |
 | `tabs` / `tab new [url]` / `tab select <n>` | Manage tabs |
 | `share [--expiry min] [--view-only] [--new]` | **Remote access link** (see below) |
 | `status` / `sessions` | Inspect sessions |
@@ -98,6 +104,32 @@ silicon-browser close                    # release the cloud browser
 | `close` | Release the cloud browser |
 | `login [--key ...]` | Enter & save your Steel API key (prompts if no `--key`) |
 | `install` | Verify Steel credentials |
+
+### Files
+
+Steel session files live inside the remote browser VM under `/files`. Upload a
+local file into the current session, then bind it to a web page file input:
+
+```bash
+silicon-browser snapshot -i
+silicon-browser file session upload ./invoice.pdf
+silicon-browser file input @e7 /files/invoice.pdf
+```
+
+Downloads created by the browser also appear in the session file list:
+
+```bash
+silicon-browser file session list
+silicon-browser file session download /files/report.csv ./report.csv
+silicon-browser file session archive ./session-files.zip
+```
+
+Global files persist across sessions and can be copied into a session by path:
+
+```bash
+silicon-browser file global upload ./dataset.csv --path datasets/latest.csv
+silicon-browser file session upload /files/datasets/latest.csv
+```
 
 ### Global options
 

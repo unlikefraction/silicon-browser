@@ -475,9 +475,10 @@ wheels = [
 
 [[package]]
 name = "silicon-browser"
-version = "0.1.0"
+version = "0.1.2"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "playwright" },
     { name = "python-dotenv" },
     { name = "rich" },
@@ -492,6 +493,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "playwright", specifier = ">=1.60.0" },
     { name = "python-dotenv", specifier = ">=1.2.2" },
     { name = "rich", specifier = ">=15.0.0" },

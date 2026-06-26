@@ -15,6 +15,7 @@ classifiers = [
 ]
 urls = { Homepage = "https://github.com/saket1225/silicon-browser", Repository = "https://github.com/saket1225/silicon-browser" }
 dependencies = [
+    "httpx>=0.28.1",
     "playwright>=1.60.0",
     "python-dotenv>=1.2.2",
     "rich>=15.0.0",

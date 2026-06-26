@@ -9,6 +9,7 @@ import typer
 from . import __version__
 from .config import ConfigError, Options
 from .output import fail
+from .commands import files as file_cmds
 from .commands import inspect as inspect_cmds
 from .commands import interact as interact_cmds
 from .commands import manage as manage_cmds
@@ -25,9 +26,15 @@ app = typer.Typer(
 get_app = typer.Typer(help="Extract data from an element by @ref.", no_args_is_help=True)
 tab_app = typer.Typer(help="Manage browser tabs.", no_args_is_help=True)
 profile_app = typer.Typer(help="Manage persistent profiles.", no_args_is_help=True)
+file_app = typer.Typer(help="Manage Steel files.", no_args_is_help=True)
+file_session_app = typer.Typer(help="Manage files in the current browser session.", no_args_is_help=True)
+file_global_app = typer.Typer(help="Manage global Steel files.", no_args_is_help=True)
 app.add_typer(get_app, name="get")
 app.add_typer(tab_app, name="tab")
 app.add_typer(profile_app, name="profile")
+app.add_typer(file_app, name="file")
+file_app.add_typer(file_session_app, name="session")
+file_app.add_typer(file_global_app, name="global")
 
 
 def _opts(ctx: typer.Context) -> Options:
@@ -183,6 +190,95 @@ def scroll(
 ):
     """Scroll the page."""
     interact_cmds.cmd_scroll(_opts(ctx), direction, amount)
+
+
+# --- files -----------------------------------------------------------------
+@file_session_app.command("list")
+def file_session_list(
+    ctx: typer.Context,
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON."),
+):
+    """List files attached to the current Steel session."""
+    file_cmds.cmd_session_files_list(_opts(ctx), json_out)
+
+
+@file_session_app.command("upload")
+def file_session_upload(
+    ctx: typer.Context,
+    source: str = typer.Argument(..., help="Local file, global file path, or URL."),
+    path: Optional[str] = typer.Option(None, "--path", "-p", help="Remote storage path."),
+):
+    """Upload a local file, global file path, or URL into the current session."""
+    file_cmds.cmd_session_file_upload(_opts(ctx), source, path)
+
+
+@file_session_app.command("download")
+def file_session_download(
+    ctx: typer.Context,
+    path: str = typer.Argument(..., help="Session file path."),
+    output: Optional[str] = typer.Argument(None, help="Output path."),
+):
+    """Download one file from the current session."""
+    file_cmds.cmd_session_file_download(_opts(ctx), path, output)
+
+
+@file_session_app.command("archive")
+def file_session_archive(
+    ctx: typer.Context,
+    output: Optional[str] = typer.Argument(None, help="Output .zip path."),
+):
+    """Download all current session files as a zip archive."""
+    file_cmds.cmd_session_file_archive(_opts(ctx), output)
+
+
+@file_session_app.command("delete")
+def file_session_delete(ctx: typer.Context, path: str):
+    """Delete one file from the current session."""
+    file_cmds.cmd_session_file_delete(_opts(ctx), path)
+
+
+@file_session_app.command("clear")
+def file_session_clear(ctx: typer.Context):
+    """Delete all files from the current session."""
+    file_cmds.cmd_session_files_clear(_opts(ctx))
+
+
+@file_app.command("input")
+def file_input(ctx: typer.Context, ref: str, paths: list[str]):
+    """Set an <input type=file> @ref to one or more session file paths."""
+    file_cmds.cmd_file_input(_opts(ctx), ref, paths)
+
+
+@file_global_app.command("list")
+def file_global_list(
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON."),
+):
+    """List global Steel files."""
+    file_cmds.cmd_global_files_list(json_out)
+
+
+@file_global_app.command("upload")
+def file_global_upload(
+    source: str = typer.Argument(..., help="Local file or URL."),
+    path: Optional[str] = typer.Option(None, "--path", "-p", help="Remote storage path."),
+):
+    """Upload a local file or URL into global storage."""
+    file_cmds.cmd_global_file_upload(source, path)
+
+
+@file_global_app.command("download")
+def file_global_download(
+    path: str = typer.Argument(..., help="Global file path."),
+    output: Optional[str] = typer.Argument(None, help="Output path."),
+):
+    """Download one global file."""
+    file_cmds.cmd_global_file_download(path, output)
+
+
+@file_global_app.command("delete")
+def file_global_delete(path: str):
+    """Delete one global file."""
+    file_cmds.cmd_global_file_delete(path)
 
 
 # --- tabs ------------------------------------------------------------------
