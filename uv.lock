@@ -475,7 +475,7 @@ wheels = [
 
 [[package]]
 name = "silicon-browser"
-version = "0.1.3"
+version = "0.1.4"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

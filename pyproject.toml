@@ -1,19 +1,19 @@
 [project]
 name = "silicon-browser"
-version = "0.1.3"
-description = "Terminal-native browser CLI for AI agents, powered by Steel Browser."
+version = "0.1.4"
+description = "Terminal-native cloud browser CLI for AI agents."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-keywords = ["browser", "automation", "steel", "cli", "ai-agents", "playwright"]
+keywords = ["browser", "automation", "cli", "ai-agents", "playwright"]
 classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Topic :: Internet :: WWW/HTTP :: Browsers",
 ]
-urls = { Homepage = "https://github.com/saket1225/silicon-browser", Repository = "https://github.com/saket1225/silicon-browser" }
+urls = { Homepage = "https://github.com/teamofsilicons/silicon-browser", Repository = "https://github.com/teamofsilicons/silicon-browser" }
 dependencies = [
     "httpx>=0.28.1",
     "playwright>=1.60.0",

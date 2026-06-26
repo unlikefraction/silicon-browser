@@ -1,3 +1,3 @@
-"""Silicon Browser — terminal-native browser CLI for AI agents, powered by Steel."""
+"""Silicon Browser — terminal-native cloud browser CLI for AI agents."""
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"

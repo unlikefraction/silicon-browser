@@ -33,8 +33,12 @@ def ensure_dirs() -> None:
 # ---------------------------------------------------------------------------
 # Environment
 # ---------------------------------------------------------------------------
+SILICON_BROWSER_API_KEY_ENV = "SILICON_BROWSER_API_KEY"
+SILICON_BROWSER_BASE_URL_ENV = "SILICON_BROWSER_BASE_URL"
+SILICON_BROWSER_CONNECT_URL_ENV = "SILICON_BROWSER_CONNECT_URL"
+
+# Legacy provider-specific names remain supported for existing installs.
 STEEL_API_KEY_ENV = "STEEL_API_KEY"
-# Optional override for self-hosted / custom Steel deployments.
 STEEL_BASE_URL_ENV = "STEEL_BASE_URL"
 STEEL_CONNECT_URL_ENV = "STEEL_CONNECT_URL"
 
@@ -46,19 +50,21 @@ class ConfigError(Exception):
 
 
 def get_api_key() -> str:
-    key = os.environ.get(STEEL_API_KEY_ENV, "").strip()
+    key = os.environ.get(SILICON_BROWSER_API_KEY_ENV, "").strip()
+    if not key:
+        key = os.environ.get(STEEL_API_KEY_ENV, "").strip()
     if not key:
         raise ConfigError(
-            f"{STEEL_API_KEY_ENV} is not set. Run `silicon-browser login` to enter "
+            f"{SILICON_BROWSER_API_KEY_ENV} is not set. Run `silicon-browser login` to enter "
             "and save your key (or set the env var / a .env file)."
         )
     return key
 
 
 def save_api_key(key: str) -> Path:
-    """Persist the Steel API key to ~/.silicon-browser/config.env.
+    """Persist the provider API key to ~/.silicon-browser/config.env.
 
-    Updates the STEEL_API_KEY line in place if the file already has one,
+    Updates the SILICON_BROWSER_API_KEY line in place if the file already has one,
     otherwise appends it; other lines are preserved. Also sets the value in
     the current process so the rest of this invocation can use it immediately.
     The file is written with owner-only (0600) permissions.
@@ -70,10 +76,10 @@ def save_api_key(key: str) -> Path:
     if CONFIG_ENV_FILE.exists():
         lines = CONFIG_ENV_FILE.read_text().splitlines()
 
-    new_line = f"{STEEL_API_KEY_ENV}={key}"
+    new_line = f"{SILICON_BROWSER_API_KEY_ENV}={key}"
     replaced = False
     for i, line in enumerate(lines):
-        if line.strip().startswith(f"{STEEL_API_KEY_ENV}="):
+        if line.strip().startswith(f"{SILICON_BROWSER_API_KEY_ENV}="):
             lines[i] = new_line
             replaced = True
             break
@@ -86,18 +92,26 @@ def save_api_key(key: str) -> Path:
     except OSError:
         pass  # best-effort on filesystems without POSIX perms
 
-    os.environ[STEEL_API_KEY_ENV] = key
+    os.environ[SILICON_BROWSER_API_KEY_ENV] = key
     return CONFIG_ENV_FILE
 
 
 def get_base_url() -> str | None:
-    """Override the Steel API base URL (for self-hosted Steel). None = cloud."""
-    return os.environ.get(STEEL_BASE_URL_ENV, "").strip() or None
+    """Override the provider API base URL. None = cloud."""
+    return (
+        os.environ.get(SILICON_BROWSER_BASE_URL_ENV, "").strip()
+        or os.environ.get(STEEL_BASE_URL_ENV, "").strip()
+        or None
+    )
 
 
 def get_connect_url() -> str | None:
-    """Override the CDP connect host (for self-hosted Steel). None = cloud."""
-    return os.environ.get(STEEL_CONNECT_URL_ENV, "").strip() or None
+    """Override the CDP connect host. None = cloud."""
+    return (
+        os.environ.get(SILICON_BROWSER_CONNECT_URL_ENV, "").strip()
+        or os.environ.get(STEEL_CONNECT_URL_ENV, "").strip()
+        or None
+    )
 
 
 @dataclass

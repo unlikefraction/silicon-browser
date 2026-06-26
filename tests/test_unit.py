@@ -62,6 +62,17 @@ def test_state_load_missing():
     assert SessionState.load("nope") is None
 
 
+def test_api_key_prefers_neutral_env(monkeypatch):
+    from silicon_browser import config
+
+    monkeypatch.setenv("STEEL_API_KEY", "legacy-key")
+    monkeypatch.setenv("SILICON_BROWSER_API_KEY", "neutral-key")
+    assert config.get_api_key() == "neutral-key"
+
+    monkeypatch.delenv("SILICON_BROWSER_API_KEY")
+    assert config.get_api_key() == "legacy-key"
+
+
 def test_profile_roundtrip():
     from silicon_browser import profiles
 
