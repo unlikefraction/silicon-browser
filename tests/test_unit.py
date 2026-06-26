@@ -117,6 +117,20 @@ def test_interactive_url():
     assert _interactive_url(q, True) == q + "&interactive=true&showControls=true"
 
 
+def test_share_url_brands_provider_link(monkeypatch):
+    from silicon_browser.commands.share import _share_url
+
+    base = "https://api.steel.dev/v1/sessions/session-123/player"
+    assert _share_url(base, True) == "https://browser.teamofsilicons.com/s/session-123"
+    assert _share_url(base, False) == "https://browser.teamofsilicons.com/s/session-123?interactive=false"
+
+    monkeypatch.setenv("SILICON_BROWSER_VIEWER_BASE_URL", "https://browser.example.com/")
+    assert _share_url(base, True) == "https://browser.example.com/s/session-123"
+
+    custom = "https://viewer.example.com/live"
+    assert _share_url(custom, False) == custom + "?interactive=false"
+
+
 def test_build_create_kwargs():
     from silicon_browser.config import Options
     from silicon_browser.session import _build_create_kwargs

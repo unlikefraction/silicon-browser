@@ -1,14 +1,11 @@
-"""Remote browser access link generator.
-
-Generates a shareable live-view link to the session's Steel browser. The link's
-lifetime is the Steel session timeout, so the expiry chosen here *is* enforced
-server-side: when it elapses Steel tears the browser down and the link dies.
-Default expiry is 60 minutes.
-"""
+"""Remote browser access link generator."""
 
 from __future__ import annotations
 
+import os
+import re
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote, urlsplit
 
 from ..config import Options
 from ..output import console, info, success, warn
@@ -16,6 +13,9 @@ from ..session import create_session, get_live_state
 from ..steel_client import get_client
 
 DEFAULT_EXPIRY_MINUTES = 60
+DEFAULT_VIEWER_BASE_URL = "https://browser.teamofsilicons.com"
+VIEWER_BASE_URL_ENV = "SILICON_BROWSER_VIEWER_BASE_URL"
+_SESSION_RE = re.compile(r"/sessions/([^/?#]+)")
 
 
 def _interactive_url(debug_url: str, interactive: bool) -> str:
@@ -23,6 +23,28 @@ def _interactive_url(debug_url: str, interactive: bool) -> str:
     if interactive:
         return f"{debug_url}{sep}interactive=true&showControls=true"
     return f"{debug_url}{sep}interactive=false"
+
+
+def _branded_url(debug_url: str) -> str | None:
+    try:
+        parts = urlsplit(debug_url)
+    except Exception:
+        return None
+    host = (parts.hostname or "").lower()
+    if not (host == "steel.dev" or host.endswith(".steel.dev")):
+        return None
+    match = _SESSION_RE.search(parts.path or "")
+    if not match:
+        return None
+    base = (os.environ.get(VIEWER_BASE_URL_ENV) or DEFAULT_VIEWER_BASE_URL).rstrip("/")
+    return f"{base}/s/{quote(match.group(1), safe='')}"
+
+
+def _share_url(debug_url: str, interactive: bool) -> str:
+    branded = _branded_url(debug_url)
+    if branded:
+        return branded if interactive else f"{branded}?interactive=false"
+    return _interactive_url(debug_url, interactive)
 
 
 def _fmt_local(dt: datetime) -> str:
@@ -44,7 +66,7 @@ def cmd_share(
 
     if existing is not None:
         state = existing
-        # Steel fixes a session's timeout at creation; we can't extend it here.
+        # The provider fixes a session's timeout at creation; we can't extend it here.
         if expiry_minutes is not None:
             warn(
                 "Reusing the existing session — its expiry was fixed when it "
@@ -67,7 +89,7 @@ def cmd_share(
             milliseconds=state.timeout_ms or expiry * 60_000
         )
 
-    link = _interactive_url(state.debug_url, interactive=not view_only)
+    link = _share_url(state.debug_url, interactive=not view_only)
     mode = "view-only" if view_only else "interactive (take control)"
 
     success("Remote browser access link generated")

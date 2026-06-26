@@ -175,6 +175,7 @@ silicon-browser profile list
 | `SILICON_BROWSER_API_KEY` | Provider API key (required) |
 | `SILICON_BROWSER_BASE_URL` | Override the provider API base URL |
 | `SILICON_BROWSER_CONNECT_URL` | Override the CDP connect host |
+| `SILICON_BROWSER_VIEWER_BASE_URL` | Override generated share-link viewer URL |
 | `SILICON_BROWSER_HOME` | State directory (default `~/.silicon-browser`) |
 
 `silicon-browser login` writes `SILICON_BROWSER_API_KEY` to `$SILICON_BROWSER_HOME/config.env`
