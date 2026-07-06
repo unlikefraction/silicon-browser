@@ -10,6 +10,8 @@ import re
 
 from .config import DEFAULT_DIMENSIONS, Options
 from .output import warn
+from .proxy import Location, parse_location
+from .proxy_config import ResolvedProxy, resolve_for_session
 from .state import SessionState
 from .steel_client import get_client
 
@@ -62,19 +64,48 @@ def _create_clamping_timeout(client, kwargs: dict, requested_ms: int, warn_on_cl
         return client.sessions.create(**kwargs)
 
 
+def _resolve_proxy(opts: Options, profile: str | None, override: Location | None) -> ResolvedProxy | None:
+    """Managed-proxy resolution for a new session; None if raw --proxy wins
+    or no proxy is configured anywhere."""
+    if opts.proxy:
+        return None  # explicit proxy URL is the ultimate escape hatch
+    pin = False
+    if override is None and opts.location:
+        override = parse_location(opts.location)
+        pin = profile is not None  # --location + --profile pins on first use
+    return resolve_for_session(profile, override, pin_profile=pin)
+
+
 def create_session(
-    opts: Options, timeout_ms: int | None = None, warn_on_clamp: bool = False
+    opts: Options,
+    timeout_ms: int | None = None,
+    warn_on_clamp: bool = False,
+    *,
+    override_location: Location | None = None,
+    context_override: dict | None = None,
 ) -> SessionState:
-    """Create a fresh Steel session and persist its state locally."""
+    """Create a fresh Steel session and persist its state locally.
+
+    ``override_location`` is the vpn-style session-scoped location (from
+    ``proxy connect``); ``context_override`` carries live cookies/storage
+    through a proxy swap instead of loading them from the profile file.
+    """
     from .profiles import load_context
 
     client = get_client()
     timeout = timeout_ms or DEFAULT_SESSION_TIMEOUT_MS
 
     profile = None if opts.incognito else opts.profile
-    context = load_context(profile) if profile else None
+    if context_override is not None:
+        context = context_override
+    else:
+        context = load_context(profile) if profile else None
+
+    resolved = _resolve_proxy(opts, profile, override_location)
 
     kwargs = _build_create_kwargs(opts, timeout, context)
+    if resolved is not None:
+        kwargs["proxy_url"] = resolved.proxy_url
     session = _create_clamping_timeout(client, kwargs, timeout, warn_on_clamp)
 
     st = SessionState(
@@ -87,6 +118,9 @@ def create_session(
         timeout_ms=session.timeout,
         active_tab=0,
         refs={},
+        proxy_location=str(resolved.location) if resolved else "",
+        proxy_source=resolved.source if resolved else ("manual" if opts.proxy else ""),
+        proxy_session_id=resolved.session_id if resolved else "",
     )
     st.save()
     return st
@@ -116,8 +150,53 @@ def ensure_session(opts: Options, timeout_ms: int | None = None) -> SessionState
     if not opts.incognito:
         existing = get_live_state(opts.session)
         if existing is not None:
+            if opts.location and opts.location != existing.proxy_location:
+                warn(
+                    f"Session '{opts.session}' is already live; --location is "
+                    "ignored. Use `silicon-browser proxy connect "
+                    f"{opts.location}` to switch it."
+                )
             return existing
     return create_session(opts, timeout_ms)
+
+
+def swap_session_proxy(
+    opts: Options, override_location: Location | None
+) -> SessionState:
+    """Move the current session to a different proxy, keeping its identity.
+
+    A Steel session's proxy is fixed at creation, so a "switch" is: capture
+    the live cookies/storage, create a replacement session behind the new
+    proxy with that context restored, then release the old session. With
+    ``override_location=None`` the proxy re-resolves from profile/default —
+    that's ``proxy disconnect``.
+
+    If no session is live, one is simply created with the override.
+    """
+    from .profiles import normalize_context
+
+    old = get_live_state(opts.session)
+    context = None
+    if old is not None:
+        try:
+            ctx = get_client().sessions.context(old.session_id)
+            context = normalize_context(ctx.model_dump(exclude_none=True))
+        except Exception:  # noqa: BLE001
+            warn("Could not capture the old session's cookies; starting clean.")
+        if old.profile and context:
+            from .profiles import save_context
+
+            save_context(old.profile, context)
+
+    st = create_session(
+        opts, override_location=override_location, context_override=context
+    )
+    if old is not None:
+        try:
+            get_client().sessions.release(old.session_id)
+        except Exception:  # noqa: BLE001
+            pass  # expired/gone — the new session already replaced it
+    return st
 
 
 def persist_profile_context(st: SessionState) -> None:

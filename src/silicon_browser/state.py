@@ -37,6 +37,11 @@ class SessionState:
     profile: str | None = None  # name of the local profile backing this session
     timeout_ms: int = 0
     active_tab: int = 0
+    # Proxy this session was created with (display/swap bookkeeping; the URL
+    # itself is rebuilt from credentials on demand and never stored).
+    proxy_location: str = ""   # "us-ny-newyork"; "" = no managed proxy
+    proxy_source: str = ""     # "override" | "profile" | "default" | "manual"
+    proxy_session_id: str = ""  # Bright Data stickiness token in use
     # ref ("e1") -> {"xpath": "...", "role": "...", "name": "..."}
     refs: dict[str, dict[str, Any]] = field(default_factory=dict)
 

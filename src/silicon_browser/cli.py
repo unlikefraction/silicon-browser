@@ -8,12 +8,15 @@ import typer
 
 from . import __version__
 from .config import ConfigError, Options
+from .glass import GlassError
 from .output import fail
+from .proxy import ProxyError
 from .commands import files as file_cmds
 from .commands import inspect as inspect_cmds
 from .commands import interact as interact_cmds
 from .commands import manage as manage_cmds
 from .commands import navigate as navigate_cmds
+from .commands import proxy as proxy_cmds
 from .commands import share as share_cmd
 from .commands import tabs as tab_cmds
 
@@ -26,12 +29,14 @@ app = typer.Typer(
 get_app = typer.Typer(help="Extract data from an element by @ref.", no_args_is_help=True)
 tab_app = typer.Typer(help="Manage browser tabs.", no_args_is_help=True)
 profile_app = typer.Typer(help="Manage persistent profiles.", no_args_is_help=True)
+proxy_app = typer.Typer(help="Manage proxy locations (Bright Data residential).", no_args_is_help=True)
 file_app = typer.Typer(help="Manage remote browser files.", no_args_is_help=True)
 file_session_app = typer.Typer(help="Manage files in the current browser session.", no_args_is_help=True)
 file_global_app = typer.Typer(help="Manage global remote-browser files.", no_args_is_help=True)
 app.add_typer(get_app, name="get")
 app.add_typer(tab_app, name="tab")
 app.add_typer(profile_app, name="profile")
+app.add_typer(proxy_app, name="proxy")
 app.add_typer(file_app, name="file")
 file_app.add_typer(file_session_app, name="session")
 file_app.add_typer(file_global_app, name="global")
@@ -60,6 +65,12 @@ def main(
     ),
     incognito: bool = typer.Option(False, "--incognito", help="Ephemeral session."),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL."),
+    location: Optional[str] = typer.Option(
+        None, "--location",
+        help="Proxy location country[-state][-city], e.g. us-ny-newyork. "
+        "With --profile it pins the profile on first use; otherwise applies "
+        "to the created session only.",
+    ),
     user_agent: Optional[str] = typer.Option(None, "--user-agent", help="Custom UA."),
     solve_captcha: bool = typer.Option(False, "--solve-captcha", help="Auto-solve CAPTCHAs."),
     _v: bool = typer.Option(False, "--version", callback=_version, is_eager=True),
@@ -69,6 +80,7 @@ def main(
         profile=profile,
         incognito=incognito,
         proxy=proxy,
+        location=location,
         user_agent=user_agent,
         solve_captcha=solve_captcha,
     )
@@ -343,10 +355,66 @@ def profile_delete(ctx: typer.Context, name: str):
     manage_cmds.cmd_profile_delete(_opts(ctx), name)
 
 
+@profile_app.command("migrate")
+def profile_migrate(
+    ctx: typer.Context,
+    location: Optional[str] = typer.Argument(
+        None, help="Location to pin used profiles to (default: the browser default)."
+    ),
+    apply: bool = typer.Option(False, "--apply", help="Perform the migration (default: dry run)."),
+):
+    """Migrate pre-proxy profiles: pin the ones backing a live session onto a
+    proxy and delete unused ones. Dry-run unless --apply is given."""
+    proxy_cmds.cmd_profile_migrate(_opts(ctx), location, apply)
+
+
+@profile_app.command("set-location")
+def profile_set_location(
+    ctx: typer.Context,
+    name: str = typer.Argument(..., help="Profile name."),
+    location: Optional[str] = typer.Argument(None, help="country[-state][-city], e.g. us-ny-newyork."),
+    clear: bool = typer.Option(False, "--clear", help="Unpin the profile's location."),
+):
+    """Pin a profile's permanent proxy location (mints a new sticky exit IP)."""
+    proxy_cmds.cmd_profile_set_location(_opts(ctx), name, location, clear)
+
+
+# --- proxy -------------------------------------------------------------------
+@proxy_app.command("connect")
+def proxy_connect(
+    ctx: typer.Context,
+    location: str = typer.Argument(..., help="country[-state][-city], e.g. de or us-ny-newyork."),
+):
+    """Route the current session through a location, vpn-style (this session only)."""
+    proxy_cmds.cmd_proxy_connect(_opts(ctx), location)
+
+
+@proxy_app.command("disconnect")
+def proxy_disconnect(ctx: typer.Context):
+    """Drop the session's location override (back to profile/default routing)."""
+    proxy_cmds.cmd_proxy_disconnect(_opts(ctx))
+
+
+@proxy_app.command("status")
+def proxy_status(ctx: typer.Context):
+    """Show configured proxy locations and what the current session uses."""
+    proxy_cmds.cmd_proxy_status(_opts(ctx))
+
+
+@proxy_app.command("set-default")
+def proxy_set_default(
+    ctx: typer.Context,
+    location: Optional[str] = typer.Argument(None, help="country[-state][-city]."),
+    clear: bool = typer.Option(False, "--clear", help="Remove the default location."),
+):
+    """Permanently set the browser default proxy location (incognito + no-profile sessions)."""
+    proxy_cmds.cmd_proxy_set_default(_opts(ctx), location, clear)
+
+
 def run() -> None:
     try:
         app()
-    except ConfigError as exc:
+    except (ConfigError, ProxyError, GlassError) as exc:
         fail(str(exc))
 
 

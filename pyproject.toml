@@ -1,6 +1,6 @@
 [project]
 name = "silicon-browser"
-version = "0.1.5"
+version = "0.1.7"
 description = "Terminal-native cloud browser CLI for AI agents."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,11 +16,11 @@ classifiers = [
 urls = { Homepage = "https://github.com/teamofsilicons/silicon-browser", Repository = "https://github.com/teamofsilicons/silicon-browser" }
 dependencies = [
     "httpx>=0.28.1",
-    "playwright>=1.60.0",
+    "playwright>=1.61.0",
     "python-dotenv>=1.2.2",
     "rich>=15.0.0",
-    "steel-sdk>=0.17.0",
-    "typer>=0.26.5",
+    "steel-sdk>=0.19.0",
+    "typer>=0.26.8",
 ]
 
 [project.scripts]
@@ -32,5 +32,5 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "pytest>=8.0.0",
+    "pytest>=9.0.0",
 ]

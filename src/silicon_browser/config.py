@@ -54,9 +54,18 @@ def get_api_key() -> str:
     if not key:
         key = os.environ.get(STEEL_API_KEY_ENV, "").strip()
     if not key:
+        # On silicon boxes Glass holds the key; fetch it via .glass.json.
+        from .glass import fetch_api_key_from_glass
+
+        key = fetch_api_key_from_glass()
+        if key:
+            # Cache for the rest of this invocation (and any subprocesses).
+            os.environ[SILICON_BROWSER_API_KEY_ENV] = key
+    if not key:
         raise ConfigError(
             f"{SILICON_BROWSER_API_KEY_ENV} is not set. Run `silicon-browser login` to enter "
-            "and save your key (or set the env var / a .env file)."
+            "and save your key (or set the env var / a .env file). On a silicon box, "
+            "run from a folder containing .glass.json so the key can be fetched from Glass."
         )
     return key
 
@@ -122,5 +131,9 @@ class Options:
     profile: str | None = None
     incognito: bool = False
     proxy: str | None = None
+    # Proxy location "country[-state][-city]". With --profile on a profile that
+    # has no pinned location yet, this pins it permanently; otherwise it applies
+    # to the created session only.
+    location: str | None = None
     user_agent: str | None = None
     solve_captcha: bool = False
