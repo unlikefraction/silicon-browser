@@ -1,22 +1,26 @@
-"""Proxy commands: vpn-style connect/disconnect, status, default, and migration."""
+"""Proxy commands: vpn-style connect/disconnect, status, and location setting.
+
+Locations are browser-profile based (managed centrally in Glass). These
+commands let a silicon read its resolved proxy, do a session-scoped location
+hop, set the location of its assigned browser profile, or set the team default.
+"""
 
 from __future__ import annotations
 
 from ..config import Options
 from ..glass import GlassError
-from ..output import console, fail, info, success, warn
-from ..profiles import delete_profile, list_profiles
-from ..proxy import Location, ProxyError, parse_location
+from ..output import fail, info, success, warn
+from ..proxy import ProxyError, parse_location
 from ..proxy_config import (
-    clear_profile_location,
+    clear_assigned_profile_location,
     credentials_available,
     is_glass_managed,
     load_cached_config,
     load_config,
+    set_assigned_profile_location,
     set_default_location,
-    set_profile_location,
 )
-from ..session import get_live_state, swap_session_proxy
+from ..session import swap_session_proxy
 from ..state import SessionState
 
 
@@ -32,7 +36,7 @@ def cmd_proxy_connect(opts: Options, location_spec: str) -> None:
     verb = "moved to" if had_session else "started via"
     success(
         f"Session '{opts.session}' {verb} [bold]{location}[/bold] "
-        "(sticky IP for this session; profiles/default are unchanged)."
+        "(this session only; the profile/default are unchanged)."
     )
     info(f"  viewer: {st.session_viewer_url}")
 
@@ -60,15 +64,46 @@ def cmd_proxy_disconnect(opts: Options) -> None:
         success("Override dropped; session now runs without a proxy.")
 
 
+def cmd_proxy_set_location(opts: Options, location_spec: str | None, clear: bool) -> None:
+    """Set the location of this silicon's assigned browser profile.
+
+    The location follows the profile, so it applies to every silicon that
+    shares it.
+    """
+    if clear:
+        try:
+            clear_assigned_profile_location()
+        except (ProxyError, GlassError) as exc:
+            fail(str(exc))
+            return
+        success("Cleared the assigned profile's location; its silicons fall back to the default.")
+        return
+    if not location_spec:
+        fail("Give a location (e.g. `proxy set-location in-mumbai`) or --clear.")
+        return
+    try:
+        location = parse_location(location_spec)
+        entry = set_assigned_profile_location(location)
+    except (ProxyError, GlassError) as exc:
+        fail(str(exc))
+        return
+    label = entry.name or entry.profile_id
+    success(
+        f"Browser profile '{label}' set to [bold]{location}[/bold] "
+        f"(sticky IP [dim]{entry.session_id}[/dim]). Applies to every silicon "
+        "assigned this profile, on its next session."
+    )
+
+
 def cmd_proxy_set_default(opts: Options, location_spec: str | None, clear: bool) -> None:
-    """Permanently set (or clear) the browser default proxy location."""
+    """Permanently set (or clear) the team default proxy location."""
     if clear:
         try:
             set_default_location(None)
         except GlassError as exc:
             fail(str(exc))
             return
-        success("Default proxy location cleared; new sessions run unproxied.")
+        success("Default proxy location cleared; profile-less sessions run unproxied.")
         return
     if not location_spec:
         fail("Give a location (e.g. `proxy set-default us-ny-newyork`) or --clear.")
@@ -79,15 +114,15 @@ def cmd_proxy_set_default(opts: Options, location_spec: str | None, clear: bool)
     except (ProxyError, GlassError) as exc:
         fail(str(exc))
         return
-    scope = "Glass" if is_glass_managed() else "local config"
+    scope = "Glass (team-wide)" if is_glass_managed() else "local config"
     success(
         f"Default proxy location set to [bold]{location}[/bold] (saved to {scope}). "
-        "Applies to new sessions; live ones keep their proxy until closed."
+        "Applies to profile-less sessions; live ones keep their proxy until closed."
     )
 
 
 def cmd_proxy_status(opts: Options) -> None:
-    """Show configured locations and what the current session is using."""
+    """Show the resolved proxy and what the current session is using."""
     try:
         config = load_config()
         stale = False
@@ -102,11 +137,15 @@ def cmd_proxy_status(opts: Options) -> None:
     source = "Glass" if is_glass_managed() else "local config"
     info(f"[bold]Proxy config[/bold] ({source}{', cached' if stale else ''})")
     info(f"  default: {config.default or '[dim]none[/dim]'}")
-    if config.profiles:
-        for name, entry in sorted(config.profiles.items()):
-            info(f"  profile {name}: {entry.location}  [dim]ip:{entry.session_id}[/dim]")
+    if config.assigned is not None:
+        a = config.assigned
+        label = a.name or a.profile_id
+        if a.location is not None:
+            info(f"  assigned profile '{label}': {a.location}  [dim]ip:{a.session_id}[/dim]")
+        else:
+            info(f"  assigned profile '{label}': [dim]no location (uses default)[/dim]")
     else:
-        info("  profiles: [dim]none pinned[/dim]")
+        info("  assigned profile: [dim]none[/dim]")
     info(
         "  credentials: "
         + ("configured" if credentials_available() else "[yellow]missing[/yellow]")
@@ -124,123 +163,3 @@ def cmd_proxy_status(opts: Options) -> None:
         info(f"  session '{opts.session}': manual --proxy URL")
     else:
         info(f"  session '{opts.session}': [dim]no proxy[/dim]")
-
-
-def _live_profile_usage() -> dict[str, str]:
-    """Map each profile name -> a live session that is currently using it."""
-    usage: dict[str, str] = {}
-    for sess_name in SessionState.list_names():
-        st = get_live_state(sess_name)
-        if st is not None and st.profile:
-            usage.setdefault(st.profile, sess_name)
-    return usage
-
-
-def cmd_profile_migrate(opts: Options, location_spec: str | None, apply: bool) -> None:
-    """Migrate pre-proxy profiles: pin the ones backing a live session to a
-    location (moving the live session onto the proxy), and delete the rest.
-
-    A profile counts as "in use" only if a currently-live session references
-    it. Everything else is treated as abandoned and cleared, locally and in
-    Glass. Dry-run by default; pass ``apply=True`` to perform it.
-    """
-    usage = _live_profile_usage()
-    profiles = list_profiles()
-    used = [p for p in profiles if p in usage]
-    unused = [p for p in profiles if p not in usage]
-
-    # Where to pin migrated profiles: explicit --location, else the default.
-    location: Location | None = None
-    try:
-        config = load_config()
-    except GlassError as exc:
-        fail(f"Cannot read proxy config: {exc}")
-        return
-    if location_spec:
-        try:
-            location = parse_location(location_spec)
-        except ProxyError as exc:
-            fail(str(exc))
-            return
-    else:
-        location = config.default
-    if used and location is None:
-        fail(
-            "Profiles are in use but no target location was given and no default "
-            "is set. Pass a location (e.g. `profile migrate in-mumbai`) or set a "
-            "default first."
-        )
-        return
-
-    # ---- plan ----
-    info(f"[bold]Profile migration plan[/bold] ({'APPLY' if apply else 'dry run'})")
-    if used:
-        info(f"  migrate → [bold]{location}[/bold]:")
-        for p in used:
-            already = " [dim](already pinned)[/dim]" if p in config.profiles else ""
-            info(f"    • {p}  [dim](live session '{usage[p]}')[/dim]{already}")
-    else:
-        info("  migrate: [dim]none — no profile backs a live session[/dim]")
-    if unused:
-        info("  delete (unused):")
-        for p in unused:
-            info(f"    • {p}")
-    else:
-        info("  delete: [dim]none[/dim]")
-
-    if not apply:
-        info("\nDry run. Re-run with --apply to perform this.")
-        return
-
-    console.print()
-    # ---- migrate used profiles ----
-    for p in used:
-        try:
-            if p not in config.profiles:
-                set_profile_location(p, location)  # type: ignore[arg-type]
-            sess_name = usage[p]
-            live = get_live_state(sess_name)
-            if live is not None and not live.proxy_location:
-                swap_session_proxy(Options(session=sess_name, profile=p), None)
-                success(f"Migrated '{p}': session '{sess_name}' now routes via {location}.")
-            else:
-                success(f"Pinned '{p}' to {location} (session already proxied).")
-        except (ProxyError, GlassError) as exc:
-            warn(f"Skipped '{p}': {exc}")
-
-    # ---- clear unused profiles ----
-    for p in unused:
-        delete_profile(p)
-        try:
-            clear_profile_location(p)
-        except GlassError:
-            pass  # local delete already done; Glass row is orphaned at worst
-        info(f"Cleared unused profile '{p}'.")
-
-    success(f"Migration complete: {len(used)} migrated, {len(unused)} cleared.")
-
-
-def cmd_profile_set_location(opts: Options, name: str, location_spec: str | None, clear: bool) -> None:
-    """Pin (or unpin) a profile's permanent proxy location."""
-    if clear:
-        try:
-            clear_profile_location(name)
-        except GlassError as exc:
-            fail(str(exc))
-            return
-        success(f"Profile '{name}' unpinned; its sessions fall back to the default location.")
-        return
-    if not location_spec:
-        fail("Give a location (e.g. `profile set-location work us-ny`) or --clear.")
-        return
-    try:
-        location = parse_location(location_spec)
-        entry = set_profile_location(name, location)
-    except (ProxyError, GlassError) as exc:
-        fail(str(exc))
-        return
-    success(
-        f"Profile '{name}' pinned to [bold]{location}[/bold] "
-        f"(new sticky exit IP [dim]{entry.session_id}[/dim]). "
-        "Takes effect on the profile's next session."
-    )

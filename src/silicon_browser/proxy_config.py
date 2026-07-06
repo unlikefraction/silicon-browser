@@ -1,23 +1,26 @@
-"""Where proxy locations live and how they are resolved for a session.
+"""Where proxy locations live and how they resolve for a session.
 
-On a Glass-managed silicon box, Glass is the source of truth: the browser
-default location and each profile's location (+ sticky session id) are
-fetched from ``/api/v1/silicons/me/browser-proxy`` and written back through
-the same endpoints. The last successful fetch is cached locally so we can
-fail *closed*: if Glass is unreachable and the cache says a proxy was
-configured, we refuse to start a session rather than leak the box's real IP.
-If the cache says no proxy was configured (or there is no cache), sessions
-start proxy-less with a warning — today's behavior.
+Locations are **browser-profile based**: a silicon browses from the location
+of whichever browser profile it is assigned (resolved server-side by Glass),
+falling back to a single team default for profile-less/incognito sessions.
 
-Standalone installs (no ``.glass.json``) keep the same config shape in
-``~/.silicon-browser/proxy.json`` instead.
+On a Glass-managed silicon box, Glass is the source of truth:
+``GET /api/v1/silicons/me/browser-proxy`` returns this silicon's resolved
+config (team default + its assigned profile's location). The last successful
+fetch is cached locally so we can fail *closed*: if Glass is unreachable and
+the cache says a proxy was configured, we refuse to start a session rather
+than leak the box's real IP. If the cache says no proxy (or there's no cache),
+sessions start proxy-less with a warning.
+
+Standalone installs (no ``.glass.json``) keep a simple local default in
+``~/.silicon-browser/proxy.json``.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -38,48 +41,59 @@ from .proxy import (
     mint_session_id,
 )
 
-_LOCAL_FILE = HOME_DIR / "proxy.json"      # standalone source of truth
+_LOCAL_FILE = HOME_DIR / "proxy.json"        # standalone source of truth
 _CACHE_FILE = HOME_DIR / "proxy-cache.json"  # last successful Glass fetch
 
 
 @dataclass
-class ProfileProxy:
-    """A profile's pinned location plus its sticky Bright Data session id."""
+class AssignedProfile:
+    """This silicon's assigned browser profile and its (optional) location."""
 
-    location: Location
+    profile_id: str
+    name: str = ""
+    location: Location | None = None
     session_id: str = ""
 
 
 @dataclass
 class ProxyConfig:
-    """The full browser-proxy picture for this silicon/install."""
+    """Resolved browser-proxy picture for this silicon/install."""
 
     default: Location | None = None
-    profiles: dict[str, ProfileProxy] = field(default_factory=dict)
+    assigned: AssignedProfile | None = None
 
     def has_any(self) -> bool:
-        return self.default is not None or bool(self.profiles)
+        return self.default is not None or (
+            self.assigned is not None and self.assigned.location is not None
+        )
 
     def as_dict(self) -> dict[str, Any]:
+        assigned = None
+        if self.assigned is not None:
+            assigned = {
+                "profile_id": self.assigned.profile_id,
+                "name": self.assigned.name,
+                "location": self.assigned.location.as_dict() if self.assigned.location else None,
+                "session_id": self.assigned.session_id,
+            }
         return {
             "default": self.default.as_dict() if self.default else None,
-            "profiles": {
-                name: {**p.location.as_dict(), "session_id": p.session_id}
-                for name, p in self.profiles.items()
-            },
+            "assigned_profile": assigned,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProxyConfig":
         default = Location.from_dict(data.get("default") or {})
-        profiles: dict[str, ProfileProxy] = {}
-        for name, raw in (data.get("profiles") or {}).items():
-            loc = Location.from_dict(raw or {})
-            if loc is not None:
-                profiles[name] = ProfileProxy(
-                    location=loc, session_id=str(raw.get("session_id") or "")
-                )
-        return cls(default=default, profiles=profiles)
+        assigned = None
+        raw = data.get("assigned_profile")
+        if isinstance(raw, dict) and raw.get("profile_id"):
+            assigned = AssignedProfile(
+                profile_id=str(raw.get("profile_id") or ""),
+                name=str(raw.get("name") or ""),
+                location=Location.from_dict(raw.get("location") or {}),
+                session_id=str(raw.get("session_id") or ""),
+            )
+        return cls(default=default, assigned=assigned)
 
 
 def is_glass_managed() -> bool:
@@ -104,11 +118,8 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def load_config() -> ProxyConfig:
-    """Fetch the current proxy config (Glass on silicon boxes, else local).
-
-    Glass mode raises :class:`GlassError` on failure — callers decide whether
-    that means fail-closed (session create) or just an error message.
-    """
+    """Fetch this silicon's resolved proxy config (Glass on silicon boxes, else
+    local). Glass mode raises :class:`GlassError` on failure."""
     if is_glass_managed():
         data = glass_request("GET", BROWSER_PROXY_PATH)
         config = ProxyConfig.from_dict(data or {})
@@ -124,7 +135,7 @@ def load_cached_config() -> ProxyConfig | None:
 
 
 def set_default_location(location: Location | None) -> None:
-    """Permanently set (or clear) the browser default proxy location."""
+    """Permanently set (or clear) the team default proxy location."""
     if is_glass_managed():
         if location is None:
             glass_request("DELETE", f"{BROWSER_PROXY_PATH}/default")
@@ -137,34 +148,38 @@ def set_default_location(location: Location | None) -> None:
     _write_json(_LOCAL_FILE, data)
 
 
-def set_profile_location(name: str, location: Location) -> ProfileProxy:
-    """Pin a profile's location. A new sticky session id is minted (a new
-    location means a new exit IP anyway); Glass mints it server-side so every
-    box sharing the profile agrees on it."""
-    if is_glass_managed():
-        data = glass_request(
-            "PUT", f"{BROWSER_PROXY_PATH}/profiles/{name}", location.as_dict()
+def set_assigned_profile_location(location: Location) -> AssignedProfile:
+    """Set the location of THIS silicon's assigned browser profile (Glass only).
+
+    The location follows the profile, so it applies to every silicon that
+    shares it. Raises :class:`ProxyError` if the silicon has no assigned
+    profile, or :class:`GlassError` on transport failure.
+    """
+    if not is_glass_managed():
+        raise ProxyError(
+            "Setting a profile location requires Glass; this is a standalone "
+            "install. Use `proxy set-default` for the local default instead."
         )
-        _refresh_cache_best_effort()
-        loc = Location.from_dict(data or {}) or location
-        return ProfileProxy(location=loc, session_id=str((data or {}).get("session_id") or ""))
-    data = _read_json(_LOCAL_FILE) or {}
-    profiles = data.setdefault("profiles", {})
-    entry = {**location.as_dict(), "session_id": mint_session_id()}
-    profiles[name] = entry
-    _write_json(_LOCAL_FILE, data)
-    return ProfileProxy(location=location, session_id=entry["session_id"])
+    try:
+        glass_request("PUT", f"{BROWSER_PROXY_PATH}/profile", location.as_dict())
+    except GlassError as exc:
+        # Glass returns 400 with a clear message when no profile is assigned.
+        raise ProxyError(str(exc)) from exc
+    _refresh_cache_best_effort()
+    config = load_config()
+    if config.assigned is None:
+        raise ProxyError("No browser profile is assigned to this silicon.")
+    return config.assigned
 
 
-def clear_profile_location(name: str) -> None:
-    if is_glass_managed():
-        glass_request("DELETE", f"{BROWSER_PROXY_PATH}/profiles/{name}")
-        _refresh_cache_best_effort()
-        return
-    data = _read_json(_LOCAL_FILE) or {}
-    if name in (data.get("profiles") or {}):
-        del data["profiles"][name]
-        _write_json(_LOCAL_FILE, data)
+def clear_assigned_profile_location() -> None:
+    """Clear this silicon's assigned browser profile's location (Glass only)."""
+    if not is_glass_managed():
+        raise ProxyError(
+            "Profile locations require Glass; use `proxy set-default` locally."
+        )
+    glass_request("DELETE", f"{BROWSER_PROXY_PATH}/profile")
+    _refresh_cache_best_effort()
 
 
 def _refresh_cache_best_effort() -> None:
@@ -211,7 +226,6 @@ def _ensure_credentials() -> BrightDataCredentials:
 
 
 def credentials_available() -> bool:
-    """Whether Bright Data credentials are resolvable (env or Glass)."""
     try:
         _ensure_credentials()
         return True
@@ -219,22 +233,12 @@ def credentials_available() -> bool:
         return False
 
 
-def resolve_for_session(
-    profile: str | None,
-    override: Location | None = None,
-    *,
-    pin_profile: bool = False,
-    override_session_id: str = "",
-) -> ResolvedProxy | None:
+def resolve_for_session(override: Location | None = None) -> ResolvedProxy | None:
     """Decide the proxy for a new session, failing closed when Glass is down.
 
-    Precedence: ``override`` (vpn-style, session-scoped) > profile location >
-    browser default. Returns None when no proxy is configured anywhere.
-
-    ``pin_profile`` is the ``--location`` + ``--profile`` first-use path: the
-    override becomes the profile's permanent location if the profile has none
-    yet; if the profile is already pinned elsewhere, we refuse rather than
-    silently split the profile's identity across two locations.
+    Precedence: ``override`` (vpn-style, session-scoped) > this silicon's
+    assigned browser profile's location > team default. Returns None when no
+    proxy is configured anywhere.
     """
     config: ProxyConfig
     degraded = False
@@ -257,23 +261,9 @@ def resolve_for_session(
         config = cached
         degraded = True
 
-    if override is not None and pin_profile and profile:
-        existing = config.profiles.get(profile)
-        if existing is not None and existing.location != override:
-            raise ProxyError(
-                f"Profile '{profile}' is pinned to {existing.location} but "
-                f"--location says {override}. Use `silicon-browser profile "
-                f"set-location {profile} {override}` to move it permanently, "
-                "or `silicon-browser proxy connect` for a one-session change."
-            )
-        if existing is None:
-            existing = set_profile_location(profile, override)
-            config.profiles[profile] = existing
-        override = None  # fall through to the profile path below
-
     if override is not None:
         creds = _ensure_credentials()
-        sid = override_session_id or mint_session_id()
+        sid = mint_session_id()
         return ResolvedProxy(
             proxy_url=build_proxy_url(creds, override, sid),
             location=override,
@@ -281,20 +271,19 @@ def resolve_for_session(
             session_id=sid,
         )
 
-    if profile and profile in config.profiles:
-        entry = config.profiles[profile]
+    if config.assigned is not None and config.assigned.location is not None:
         creds = _ensure_credentials()
+        sid = config.assigned.session_id or mint_session_id()
         return ResolvedProxy(
-            proxy_url=build_proxy_url(creds, entry.location, entry.session_id),
-            location=entry.location,
+            proxy_url=build_proxy_url(creds, config.assigned.location, sid),
+            location=config.assigned.location,
             source="profile",
-            session_id=entry.session_id,
+            session_id=sid,
         )
 
     if config.default is not None:
         creds = _ensure_credentials()
-        # Fresh session id per session: sticky IP within the session only.
-        sid = mint_session_id()
+        sid = mint_session_id()  # per-session sticky within the session only
         return ResolvedProxy(
             proxy_url=build_proxy_url(creds, config.default, sid),
             location=config.default,

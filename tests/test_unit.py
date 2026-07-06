@@ -346,7 +346,7 @@ def _standalone(monkeypatch, tmp_path):
     monkeypatch.setenv("BRIGHTDATA_ZONE_PASSWORD", "pw")
 
 
-def test_local_config_roundtrip(_standalone):
+def test_local_default_roundtrip(_standalone):
     from silicon_browser import proxy_config
     from silicon_browser.proxy import Location
 
@@ -354,77 +354,89 @@ def test_local_config_roundtrip(_standalone):
     assert proxy_config.load_config().has_any() is False
 
     proxy_config.set_default_location(Location("de"))
-    entry = proxy_config.set_profile_location("work", Location("us", "ny"))
-    assert entry.session_id  # sticky ip minted locally in standalone mode
-
     config = proxy_config.load_config()
     assert str(config.default) == "de"
-    assert str(config.profiles["work"].location) == "us-ny"
-    assert config.profiles["work"].session_id == entry.session_id
+    assert config.assigned is None
 
-    proxy_config.clear_profile_location("work")
     proxy_config.set_default_location(None)
     assert proxy_config.load_config().has_any() is False
 
 
-def test_resolve_precedence(_standalone):
+def test_config_from_dict_parses_assigned_profile():
+    from silicon_browser.proxy_config import ProxyConfig
+
+    cfg = ProxyConfig.from_dict({
+        "default": {"country": "de"},
+        "assigned_profile": {
+            "profile_id": "p1", "name": "team-browser",
+            "location": {"country": "in", "city": "mumbai"}, "session_id": "abc",
+        },
+    })
+    assert str(cfg.default) == "de"
+    assert cfg.assigned.profile_id == "p1"
+    assert cfg.assigned.name == "team-browser"
+    assert str(cfg.assigned.location) == "in-mumbai"
+    assert cfg.assigned.session_id == "abc"
+    assert cfg.has_any() is True
+
+
+def test_resolve_precedence_profile_over_default(_standalone, monkeypatch):
     from silicon_browser import proxy_config
     from silicon_browser.proxy import Location
+    from silicon_browser.proxy_config import AssignedProfile, ProxyConfig
 
-    # Nothing configured -> no proxy at all.
-    assert proxy_config.resolve_for_session(None) is None
-    assert proxy_config.resolve_for_session("work") is None
+    # Craft a resolved config as Glass would return it.
+    cfg = ProxyConfig(
+        default=Location("de"),
+        assigned=AssignedProfile("p1", "team-browser", Location("in", city="mumbai"), "stick1"),
+    )
+    monkeypatch.setattr(proxy_config, "load_config", lambda: cfg)
 
-    proxy_config.set_default_location(Location("de"))
-    pinned = proxy_config.set_profile_location("work", Location("us", "ny"))
+    # Assigned profile beats the default; keeps its sticky id.
+    r = proxy_config.resolve_for_session()
+    assert r.source == "profile" and str(r.location) == "in-mumbai"
+    assert r.session_id == "stick1"
+    assert "-session-stick1" in r.proxy_url
 
-    # Default for profile-less sessions; fresh session id each time.
-    r1 = proxy_config.resolve_for_session(None)
-    r2 = proxy_config.resolve_for_session(None)
-    assert r1.source == "default" and str(r1.location) == "de"
-    assert r1.session_id != r2.session_id
-
-    # Profile beats default and keeps its sticky id across sessions.
-    r = proxy_config.resolve_for_session("work")
-    assert r.source == "profile"
-    assert str(r.location) == "us-ny"
-    assert r.session_id == pinned.session_id
-    assert f"-session-{pinned.session_id}" in r.proxy_url
-
-    # Unpinned profile falls back to the default.
-    assert proxy_config.resolve_for_session("other").source == "default"
-
-    # vpn-style override beats everything.
-    r = proxy_config.resolve_for_session("work", Location("jp"))
+    # Session override beats everything.
+    r = proxy_config.resolve_for_session(Location("jp"))
     assert r.source == "override" and str(r.location) == "jp"
 
 
-def test_location_flag_pins_profile_on_first_use(_standalone):
+def test_resolve_falls_back_to_default(_standalone, monkeypatch):
     from silicon_browser import proxy_config
-    from silicon_browser.proxy import Location, ProxyError
+    from silicon_browser.proxy import Location
+    from silicon_browser.proxy_config import ProxyConfig
 
-    # First use: --profile fresh --location us-ny pins permanently.
-    r = proxy_config.resolve_for_session("fresh", Location("us", "ny"), pin_profile=True)
-    assert r.source == "profile"
-    saved = proxy_config.load_config().profiles["fresh"]
-    assert str(saved.location) == "us-ny"
-    assert r.session_id == saved.session_id
+    # No assigned profile -> team default; fresh session id each time.
+    monkeypatch.setattr(proxy_config, "load_config", lambda: ProxyConfig(default=Location("de")))
+    r1 = proxy_config.resolve_for_session()
+    r2 = proxy_config.resolve_for_session()
+    assert r1.source == "default" and str(r1.location) == "de"
+    assert r1.session_id != r2.session_id
 
-    # Same location again is fine; a different one refuses.
-    proxy_config.resolve_for_session("fresh", Location("us", "ny"), pin_profile=True)
-    with pytest.raises(ProxyError, match="pinned to us-ny"):
-        proxy_config.resolve_for_session("fresh", Location("de"), pin_profile=True)
+    # Assigned profile with no location -> still falls back to default.
+    from silicon_browser.proxy_config import AssignedProfile
+    monkeypatch.setattr(proxy_config, "load_config",
+                        lambda: ProxyConfig(default=Location("de"),
+                                            assigned=AssignedProfile("p1", "x", None, "")))
+    assert proxy_config.resolve_for_session().source == "default"
+
+    # Nothing configured -> no proxy.
+    monkeypatch.setattr(proxy_config, "load_config", lambda: ProxyConfig())
+    assert proxy_config.resolve_for_session() is None
 
 
 def test_resolve_requires_credentials(_standalone, monkeypatch):
     from silicon_browser import proxy_config
     from silicon_browser.proxy import Location, ProxyError
+    from silicon_browser.proxy_config import ProxyConfig
 
-    proxy_config.set_default_location(Location("de"))
+    monkeypatch.setattr(proxy_config, "load_config", lambda: ProxyConfig(default=Location("de")))
     for name in ("BRIGHTDATA_CUSTOMER_ID", "BRIGHTDATA_ZONE", "BRIGHTDATA_ZONE_PASSWORD"):
         monkeypatch.delenv(name)
     with pytest.raises(ProxyError, match="credentials are missing"):
-        proxy_config.resolve_for_session(None)
+        proxy_config.resolve_for_session()
 
 
 def test_fail_closed_when_glass_down(tmp_path, monkeypatch):
@@ -434,9 +446,7 @@ def test_fail_closed_when_glass_down(tmp_path, monkeypatch):
     from silicon_browser.proxy import ProxyError
 
     config_file = tmp_path / ".glass.json"
-    config_file.write_text(
-        '{"server_url": "https://glass.example.com", "api_key": "scs_live_x"}'
-    )
+    config_file.write_text('{"server_url": "https://glass.example.com", "api_key": "scs_live_x"}')
     monkeypatch.setenv(glass.GLASS_CONFIG_ENV, str(config_file))
 
     def down(method, url, headers=None, json=None, timeout=None):
@@ -444,23 +454,18 @@ def test_fail_closed_when_glass_down(tmp_path, monkeypatch):
 
     monkeypatch.setattr(httpx, "request", down)
 
-    # Glass down + no cache: cannot know if a proxy is required -> refuse.
+    # Glass down + no cache -> refuse (can't tell if a proxy is required).
     with pytest.raises(ProxyError, match="no local proxy-config cache"):
-        proxy_config.resolve_for_session(None)
+        proxy_config.resolve_for_session()
 
-    # Glass down + cache says a proxy IS configured -> refuse (fail closed).
-    proxy_config._write_json(
-        proxy_config._CACHE_FILE,
-        {"default": {"country": "de"}, "profiles": {}},
-    )
+    # Glass down + cache has a proxy -> refuse (fail closed).
+    proxy_config._write_json(proxy_config._CACHE_FILE, {"default": {"country": "de"}, "assigned_profile": None})
     with pytest.raises(ProxyError, match="Refusing to start"):
-        proxy_config.resolve_for_session(None)
+        proxy_config.resolve_for_session()
 
-    # Glass down + cache says nothing was configured -> proceed unproxied.
-    proxy_config._write_json(
-        proxy_config._CACHE_FILE, {"default": None, "profiles": {}}
-    )
-    assert proxy_config.resolve_for_session(None) is None
+    # Glass down + cache says nothing configured -> proceed unproxied.
+    proxy_config._write_json(proxy_config._CACHE_FILE, {"default": None, "assigned_profile": None})
+    assert proxy_config.resolve_for_session() is None
 
 
 def test_glass_config_fetch_updates_cache(tmp_path, monkeypatch):
@@ -469,27 +474,24 @@ def test_glass_config_fetch_updates_cache(tmp_path, monkeypatch):
     from silicon_browser import glass, proxy_config
 
     config_file = tmp_path / ".glass.json"
-    config_file.write_text(
-        '{"server_url": "https://glass.example.com", "api_key": "scs_live_x"}'
-    )
+    config_file.write_text('{"server_url": "https://glass.example.com", "api_key": "scs_live_x"}')
     monkeypatch.setenv(glass.GLASS_CONFIG_ENV, str(config_file))
 
     def fake_request(method, url, headers=None, json=None, timeout=None):
         assert url.endswith("/api/v1/silicons/me/browser-proxy")
         return httpx.Response(
             200,
-            json={
-                "default": {"country": "de"},
-                "profiles": {"work": {"country": "us", "state": "ny", "session_id": "abc"}},
-            },
+            json={"default": {"country": "de"},
+                  "assigned_profile": {"profile_id": "p1", "name": "b",
+                                       "location": {"country": "us", "state": "ny"}, "session_id": "abc"}},
             request=httpx.Request(method, url),
         )
 
     monkeypatch.setattr(httpx, "request", fake_request)
     config = proxy_config.load_config()
     assert str(config.default) == "de"
-    assert config.profiles["work"].session_id == "abc"
-    # The successful fetch is cached for fail-closed decisions later.
+    assert config.assigned.session_id == "abc"
+    assert str(config.assigned.location) == "us-ny"
     cached = proxy_config.load_cached_config()
     assert cached is not None and str(cached.default) == "de"
 
@@ -497,71 +499,22 @@ def test_glass_config_fetch_updates_cache(tmp_path, monkeypatch):
 def test_session_state_proxy_fields_roundtrip():
     from silicon_browser.state import SessionState
 
-    st = SessionState(
-        name="s",
-        session_id="x",
-        websocket_url="wss://x",
-        proxy_location="us-ny",
-        proxy_source="profile",
-        proxy_session_id="abc",
-    )
+    st = SessionState(name="s", session_id="x", websocket_url="wss://x",
+                      proxy_location="in-mumbai", proxy_source="profile", proxy_session_id="abc")
     st.save()
     loaded = SessionState.load("s")
-    assert loaded.proxy_location == "us-ny"
+    assert loaded.proxy_location == "in-mumbai"
     assert loaded.proxy_source == "profile"
-    assert loaded.proxy_session_id == "abc"
 
-    # State files written before the proxy feature load fine with defaults.
+    # Pre-proxy state files load fine with defaults.
     import json
 
     from silicon_browser.state import _state_path
 
     path = _state_path("s")
     raw = json.loads(path.read_text())
-    for legacy_missing in ("proxy_location", "proxy_source", "proxy_session_id"):
-        raw.pop(legacy_missing)
+    for k in ("proxy_location", "proxy_source", "proxy_session_id"):
+        raw.pop(k)
     path.write_text(json.dumps(raw))
     legacy = SessionState.load("s")
     assert legacy is not None and legacy.proxy_location == ""
-
-def test_profile_migrate_classifies_and_cleans(_standalone, monkeypatch):
-    """Used = backing a live session -> migrated; everything else deleted."""
-    from silicon_browser import profiles, proxy_config
-    from silicon_browser.commands import proxy as proxy_cmds
-    from silicon_browser.config import Options
-    from silicon_browser.state import SessionState
-
-    # Three profiles on disk; only "live_one" backs a live session.
-    for name in ("live_one", "stale_one", "orphan"):
-        profiles.save_context(name, {"cookies": [{"name": name}]})
-    SessionState(name="s-live", session_id="live", websocket_url="wss://x",
-                 profile="live_one").save()
-    SessionState(name="s-stale", session_id="stale", websocket_url="wss://x",
-                 profile="stale_one").save()
-
-    # s-live is live, s-stale is not.
-    def fake_live(name):
-        return SessionState.load(name) if name == "s-live" else None
-
-    swapped = {}
-
-    def fake_swap(opts, override):
-        swapped["session"] = opts.session
-        swapped["profile"] = opts.profile
-        return SessionState.load(opts.session)
-
-    monkeypatch.setattr(proxy_cmds, "get_live_state", fake_live)
-    monkeypatch.setattr(proxy_cmds, "swap_session_proxy", fake_swap)
-
-    # Dry run changes nothing.
-    proxy_cmds.cmd_profile_migrate(Options(), "in-mumbai", apply=False)
-    assert set(profiles.list_profiles()) == {"live_one", "stale_one", "orphan"}
-    assert not proxy_config.load_config().has_any()
-
-    # Apply: live_one migrated + pinned; the other two deleted.
-    proxy_cmds.cmd_profile_migrate(Options(), "in-mumbai", apply=True)
-    assert profiles.list_profiles() == ["live_one"]
-    assert swapped == {"session": "s-live", "profile": "live_one"}
-    pinned = proxy_config.load_config().profiles
-    assert str(pinned["live_one"].location) == "in-mumbai"
-    assert "stale_one" not in pinned

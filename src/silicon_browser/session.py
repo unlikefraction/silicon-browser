@@ -64,16 +64,17 @@ def _create_clamping_timeout(client, kwargs: dict, requested_ms: int, warn_on_cl
         return client.sessions.create(**kwargs)
 
 
-def _resolve_proxy(opts: Options, profile: str | None, override: Location | None) -> ResolvedProxy | None:
+def _resolve_proxy(opts: Options, override: Location | None) -> ResolvedProxy | None:
     """Managed-proxy resolution for a new session; None if raw --proxy wins
-    or no proxy is configured anywhere."""
+    or no proxy is configured anywhere.
+
+    Location is browser-profile based server-side; ``--location`` here is just a
+    session-scoped override for the session being created (vpn-style)."""
     if opts.proxy:
         return None  # explicit proxy URL is the ultimate escape hatch
-    pin = False
     if override is None and opts.location:
         override = parse_location(opts.location)
-        pin = profile is not None  # --location + --profile pins on first use
-    return resolve_for_session(profile, override, pin_profile=pin)
+    return resolve_for_session(override)
 
 
 def create_session(
@@ -101,7 +102,7 @@ def create_session(
     else:
         context = load_context(profile) if profile else None
 
-    resolved = _resolve_proxy(opts, profile, override_location)
+    resolved = _resolve_proxy(opts, override_location)
 
     kwargs = _build_create_kwargs(opts, timeout, context)
     if resolved is not None:

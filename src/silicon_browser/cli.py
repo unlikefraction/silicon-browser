@@ -355,30 +355,6 @@ def profile_delete(ctx: typer.Context, name: str):
     manage_cmds.cmd_profile_delete(_opts(ctx), name)
 
 
-@profile_app.command("migrate")
-def profile_migrate(
-    ctx: typer.Context,
-    location: Optional[str] = typer.Argument(
-        None, help="Location to pin used profiles to (default: the browser default)."
-    ),
-    apply: bool = typer.Option(False, "--apply", help="Perform the migration (default: dry run)."),
-):
-    """Migrate pre-proxy profiles: pin the ones backing a live session onto a
-    proxy and delete unused ones. Dry-run unless --apply is given."""
-    proxy_cmds.cmd_profile_migrate(_opts(ctx), location, apply)
-
-
-@profile_app.command("set-location")
-def profile_set_location(
-    ctx: typer.Context,
-    name: str = typer.Argument(..., help="Profile name."),
-    location: Optional[str] = typer.Argument(None, help="country[-state][-city], e.g. us-ny-newyork."),
-    clear: bool = typer.Option(False, "--clear", help="Unpin the profile's location."),
-):
-    """Pin a profile's permanent proxy location (mints a new sticky exit IP)."""
-    proxy_cmds.cmd_profile_set_location(_opts(ctx), name, location, clear)
-
-
 # --- proxy -------------------------------------------------------------------
 @proxy_app.command("connect")
 def proxy_connect(
@@ -401,13 +377,24 @@ def proxy_status(ctx: typer.Context):
     proxy_cmds.cmd_proxy_status(_opts(ctx))
 
 
+@proxy_app.command("set-location")
+def proxy_set_location(
+    ctx: typer.Context,
+    location: Optional[str] = typer.Argument(None, help="country[-state][-city], e.g. in-mumbai."),
+    clear: bool = typer.Option(False, "--clear", help="Clear the profile's location."),
+):
+    """Set the location of this silicon's assigned browser profile (applies to
+    every silicon that shares the profile)."""
+    proxy_cmds.cmd_proxy_set_location(_opts(ctx), location, clear)
+
+
 @proxy_app.command("set-default")
 def proxy_set_default(
     ctx: typer.Context,
     location: Optional[str] = typer.Argument(None, help="country[-state][-city]."),
     clear: bool = typer.Option(False, "--clear", help="Remove the default location."),
 ):
-    """Permanently set the browser default proxy location (incognito + no-profile sessions)."""
+    """Permanently set the team default proxy location (profile-less sessions)."""
     proxy_cmds.cmd_proxy_set_default(_opts(ctx), location, clear)
 
 
