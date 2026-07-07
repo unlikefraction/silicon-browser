@@ -20,7 +20,8 @@ from ._common import page_for
 
 
 DOWNLOADS_DIR = Path.cwd()
-UPLOADS_DIR = "/tmp/uploads"
+UPLOADS_DIR = "/tmp/.uploads"
+LEGACY_UPLOADS_DIR = "/tmp/uploads"
 
 
 def _session_state_or_fail(opts: Options):
@@ -43,6 +44,8 @@ def _relative_file_path(path: str) -> str:
     p = path.strip()
     if p.startswith(f"{UPLOADS_DIR}/"):
         p = p[len(f"{UPLOADS_DIR}/") :]
+    elif p.startswith(f"{LEGACY_UPLOADS_DIR}/"):
+        p = p[len(f"{LEGACY_UPLOADS_DIR}/") :]
     elif p.startswith("uploads/"):
         p = p[len("uploads/") :]
     elif p.startswith("/files/"):
@@ -57,8 +60,12 @@ def _session_file_path(path: str) -> str:
     p = path.strip()
     if p.startswith(f"{UPLOADS_DIR}/"):
         return p
+    if p.startswith(f"{LEGACY_UPLOADS_DIR}/"):
+        p = p[len(f"{LEGACY_UPLOADS_DIR}/") :]
+        return f"{UPLOADS_DIR}/" + p.lstrip("/")
     if p.startswith("uploads/"):
-        return f"/tmp/{p}"
+        p = p[len("uploads/") :]
+        return f"{UPLOADS_DIR}/" + p.lstrip("/")
     if p.startswith("/files/") or p.startswith("files/"):
         p = _relative_file_path(p)
     return f"{UPLOADS_DIR}/" + p.lstrip("/")

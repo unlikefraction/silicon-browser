@@ -224,12 +224,19 @@ def test_interactive_url():
     assert _interactive_url(q, True) == q + "&interactive=true&showControls=true"
 
 
-def test_share_url_adds_interaction_params():
+def test_share_url_adds_interaction_params(monkeypatch):
     from silicon_browser.commands.share import _share_url
 
-    custom = "https://viewer.example.com/live"
-    assert _share_url(custom, True) == custom + "?interactive=true&showControls=true"
-    assert _share_url(custom, False) == custom + "?interactive=false"
+    monkeypatch.delenv("SILICON_BROWSER_INTERFACE_URL", raising=False)
+    monkeypatch.delenv("SILICON_BROWSER_VIEWER_URL", raising=False)
+    assert (
+        _share_url("sess_123", True)
+        == "https://browser.teamofsilicons.com/s/sess_123?interactive=true"
+    )
+    assert (
+        _share_url("sess_123", False)
+        == "https://browser.teamofsilicons.com/s/sess_123?interactive=false"
+    )
 
 
 def test_build_create_kwargs():
@@ -278,11 +285,12 @@ def test_file_path_helpers():
     assert _relative_file_path("/files/report.csv") == "report.csv"
     assert _relative_file_path("files/nested/report.csv") == "nested/report.csv"
     assert _relative_file_path("nested/report.csv") == "nested/report.csv"
-    assert _session_file_path("report.csv") == "/tmp/uploads/report.csv"
-    assert _session_file_path("uploads/report.csv") == "/tmp/uploads/report.csv"
-    assert _session_file_path("/tmp/uploads/report.csv") == "/tmp/uploads/report.csv"
-    assert _session_file_path("files/report.csv") == "/tmp/uploads/report.csv"
-    assert _session_file_path("/files/report.csv") == "/tmp/uploads/report.csv"
+    assert _session_file_path("report.csv") == "/tmp/.uploads/report.csv"
+    assert _session_file_path("uploads/report.csv") == "/tmp/.uploads/report.csv"
+    assert _session_file_path("/tmp/uploads/report.csv") == "/tmp/.uploads/report.csv"
+    assert _session_file_path("/tmp/.uploads/report.csv") == "/tmp/.uploads/report.csv"
+    assert _session_file_path("files/report.csv") == "/tmp/.uploads/report.csv"
+    assert _session_file_path("/files/report.csv") == "/tmp/.uploads/report.csv"
     assert _url_path("/files/a b/report.csv") == "a%20b/report.csv"
     assert _default_output_path("/files/reports/out.csv").name == "out.csv"
     assert _default_output_path("", ".zip").name == "download.zip"

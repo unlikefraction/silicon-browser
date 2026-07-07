@@ -74,7 +74,7 @@ silicon-browser get text @e3             # extract text / html / value
 silicon-browser screenshot               # saved under ~/.silicon-browser/screenshots
 silicon-browser evaluate "document.title"
 silicon-browser file session upload ./data.csv
-silicon-browser file input @e4 /tmp/uploads/data.csv
+silicon-browser file input @e4 /tmp/.uploads/data.csv
 silicon-browser file session archive
 silicon-browser tabs                     # list tabs
 silicon-browser tab new example.org      # open / switch tabs
@@ -99,7 +99,7 @@ silicon-browser close                    # release the cloud browser
 | `evaluate "js"` | Run JavaScript, print the result |
 | `file session list\|upload\|download\|archive\|delete\|clear` | Manage files in the active browser session |
 | `file global list\|upload\|download\|delete` | Not supported on Browserbase |
-| `file input @ref /tmp/uploads/name` | Set a file input to one or more session files |
+| `file input @ref /tmp/.uploads/name` | Set a file input to one or more session files |
 | `tabs` / `tab new [url]` / `tab select <n>` | Manage tabs |
 | `share [--expiry min] [--view-only] [--new]` | **Remote access link** (see below) |
 | `status` / `sessions` | Inspect sessions |
@@ -112,13 +112,13 @@ silicon-browser close                    # release the cloud browser
 ### Files
 
 Uploaded session files live inside the remote Browserbase VM under
-`/tmp/uploads`. Upload a local file into the current session, then bind it to a
+`/tmp/.uploads`. Upload a local file into the current session, then bind it to a
 web page file input:
 
 ```bash
 silicon-browser snapshot -i
 silicon-browser file session upload ./invoice.pdf
-silicon-browser file input @e7 /tmp/uploads/invoice.pdf
+silicon-browser file input @e7 /tmp/.uploads/invoice.pdf
 ```
 
 Browserbase downloads can be listed, downloaded by filename/id, or bundled into
@@ -154,8 +154,8 @@ server-side: when it elapses, Browserbase tears the browser down and the link st
 working. The default is **120 minutes** (clamped to Browserbase's maximum if higher).
 
 - **Interactive** (default): recipients can click and type in the live browser.
-- **View-only** (`--view-only`): Silicon Browser adds `interactive=false`; Browserbase
-  live views are interactive by default, so enforcement depends on Browserbase URL support.
+- **View-only** (`--view-only`): the Silicon Browser interface renders the
+  Browserbase live view without pointer events.
 
 Because the provider fixes a session's timeout at creation, `share` on an *existing*
 session reports that session's real expiry; use `--new` to mint a fresh session
@@ -194,6 +194,7 @@ silicon-browser proxy set-default de      # profile-less fallback
 | `SILICON_BROWSER_API_KEY` / `BROWSERBASE_API_KEY` | Browserbase API key (required) |
 | `SILICON_BROWSER_PROJECT_ID` / `BROWSERBASE_PROJECT_ID` | Optional Browserbase project id |
 | `SILICON_BROWSER_BASE_URL` / `BROWSERBASE_BASE_URL` | Override the Browserbase API base URL |
+| `SILICON_BROWSER_INTERFACE_URL` | Override the branded share-link host (default `https://browser.teamofsilicons.com`) |
 | `SILICON_BROWSER_CONNECT_URL` | Legacy CDP connect-host override for old sessions |
 | `SILICON_BROWSER_HOME` | State directory (default `~/.silicon-browser`) |
 

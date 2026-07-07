@@ -8,6 +8,7 @@ from ..browserbase_client import get_client
 from ..config import Options
 from ..output import console, info, success, warn
 from ..session import create_session, get_live_state
+from ..viewer import build_session_viewer_url
 
 DEFAULT_EXPIRY_MINUTES = 120
 
@@ -19,8 +20,8 @@ def _interactive_url(debug_url: str, interactive: bool) -> str:
     return f"{debug_url}{sep}interactive=false"
 
 
-def _share_url(debug_url: str, interactive: bool) -> str:
-    return _interactive_url(debug_url, interactive)
+def _share_url(session_id: str, interactive: bool) -> str:
+    return build_session_viewer_url(session_id, interactive=interactive)
 
 
 def _fmt_local(dt: datetime) -> str:
@@ -68,7 +69,9 @@ def cmd_share(
                 "Reusing the existing session; its timeout was fixed when it "
                 "started. Use `--new` to create a fresh session with this expiry."
             )
-        debug_url = _debug_url(state.session_id, state.debug_url or state.session_viewer_url)
+        state.debug_url = _debug_url(state.session_id, state.debug_url)
+        state.session_viewer_url = build_session_viewer_url(state.session_id)
+        state.save()
         expires_at = _parse_dt(state.expires_at) or (
             datetime.now(timezone.utc)
             + timedelta(milliseconds=state.timeout_ms or expiry * 60_000)
@@ -77,13 +80,15 @@ def cmd_share(
         state = create_session(
             opts, timeout_ms=expiry * 60 * 1000, warn_on_clamp=True
         )
-        debug_url = _debug_url(state.session_id, state.debug_url or state.session_viewer_url)
+        state.debug_url = _debug_url(state.session_id, state.debug_url)
+        state.session_viewer_url = build_session_viewer_url(state.session_id)
+        state.save()
         expires_at = _parse_dt(state.expires_at) or (
             datetime.now(timezone.utc)
             + timedelta(milliseconds=state.timeout_ms or expiry * 60_000)
         )
 
-    link = _share_url(debug_url, interactive=not view_only)
+    link = _share_url(state.session_id, interactive=not view_only)
     mode = "view-only" if view_only else "interactive (take control)"
 
     success("Remote browser access link generated")
@@ -92,7 +97,7 @@ def cmd_share(
     console.print()
     info(f"  mode:    {mode}")
     if view_only:
-        warn("Browserbase live views are interactive by default; view-only depends on Browserbase URL support.")
+        info("  view-only is enforced by the Silicon Browser interface.")
     info(f"  expires: {_fmt_local(expires_at)}")
     info(f"  session: {opts.session} ({state.session_id})")
     if view_only:

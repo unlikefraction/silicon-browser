@@ -15,6 +15,7 @@ from .output import warn
 from .proxy import Location, parse_location
 from .proxy_config import ResolvedProxy, resolve_for_session
 from .state import SessionState
+from .viewer import build_session_viewer_url
 
 DEFAULT_SESSION_TIMEOUT_MS = 180 * 60 * 1000  # 180 minutes
 MAX_SESSION_TIMEOUT_MS = 6 * 60 * 60 * 1000   # Browserbase max: 6 hours
@@ -174,7 +175,7 @@ def create_session(
         session_id=session_id,
         websocket_url=websocket_url,
         debug_url=debug_url,
-        session_viewer_url=debug_url,
+        session_viewer_url=build_session_viewer_url(session_id),
         profile=profile,
         context_id=str(session.get("contextId") or context_id or ""),
         timeout_ms=timeout_ms_actual,
