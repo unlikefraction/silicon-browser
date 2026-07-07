@@ -2,20 +2,14 @@
 
 from __future__ import annotations
 
-import os
-import re
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, urlsplit
 
+from ..browserbase_client import get_client
 from ..config import Options
 from ..output import console, info, success, warn
 from ..session import create_session, get_live_state
-from ..steel_client import get_client
 
-DEFAULT_EXPIRY_MINUTES = 60
-DEFAULT_VIEWER_BASE_URL = "https://browser.teamofsilicons.com"
-VIEWER_BASE_URL_ENV = "SILICON_BROWSER_VIEWER_BASE_URL"
-_SESSION_RE = re.compile(r"/sessions/([^/?#]+)")
+DEFAULT_EXPIRY_MINUTES = 120
 
 
 def _interactive_url(debug_url: str, interactive: bool) -> str:
@@ -25,30 +19,33 @@ def _interactive_url(debug_url: str, interactive: bool) -> str:
     return f"{debug_url}{sep}interactive=false"
 
 
-def _branded_url(debug_url: str) -> str | None:
-    try:
-        parts = urlsplit(debug_url)
-    except Exception:
-        return None
-    host = (parts.hostname or "").lower()
-    if not (host == "steel.dev" or host.endswith(".steel.dev")):
-        return None
-    match = _SESSION_RE.search(parts.path or "")
-    if not match:
-        return None
-    base = (os.environ.get(VIEWER_BASE_URL_ENV) or DEFAULT_VIEWER_BASE_URL).rstrip("/")
-    return f"{base}/s/{quote(match.group(1), safe='')}"
-
-
 def _share_url(debug_url: str, interactive: bool) -> str:
-    branded = _branded_url(debug_url)
-    if branded:
-        return branded if interactive else f"{branded}?interactive=false"
     return _interactive_url(debug_url, interactive)
 
 
 def _fmt_local(dt: datetime) -> str:
     return dt.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def _parse_dt(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _debug_url(session_id: str, fallback: str = "") -> str:
+    try:
+        debug = get_client().get_debug_urls(session_id)
+    except Exception:  # noqa: BLE001
+        return fallback
+    return str(
+        debug.get("debuggerFullscreenUrl")
+        or debug.get("debuggerUrl")
+        or fallback
+    )
 
 
 def cmd_share(
@@ -59,37 +56,34 @@ def cmd_share(
 ) -> None:
     expiry = expiry_minutes if expiry_minutes is not None else DEFAULT_EXPIRY_MINUTES
     if expiry <= 0:
-        warn("Expiry must be positive; using default 60 minutes.")
+        warn("Expiry must be positive; using default 120 minutes.")
         expiry = DEFAULT_EXPIRY_MINUTES
 
     existing = None if new else get_live_state(opts.session)
 
     if existing is not None:
         state = existing
-        # The provider fixes a session's timeout at creation; we can't extend it here.
         if expiry_minutes is not None:
             warn(
-                "Reusing the existing session — its expiry was fixed when it "
+                "Reusing the existing session; its timeout was fixed when it "
                 "started. Use `--new` to create a fresh session with this expiry."
             )
-        # Derive the true expiry from the server's record.
-        try:
-            remote = get_client().sessions.retrieve(state.session_id)
-            expires_at = remote.created_at + timedelta(milliseconds=remote.timeout)
-        except Exception:  # noqa: BLE001
-            expires_at = datetime.now(timezone.utc) + timedelta(
-                milliseconds=state.timeout_ms or expiry * 60_000
-            )
+        debug_url = _debug_url(state.session_id, state.debug_url or state.session_viewer_url)
+        expires_at = _parse_dt(state.expires_at) or (
+            datetime.now(timezone.utc)
+            + timedelta(milliseconds=state.timeout_ms or expiry * 60_000)
+        )
     else:
         state = create_session(
             opts, timeout_ms=expiry * 60 * 1000, warn_on_clamp=True
         )
-        # state.timeout_ms reflects the actual (possibly clamped) lifetime.
-        expires_at = datetime.now(timezone.utc) + timedelta(
-            milliseconds=state.timeout_ms or expiry * 60_000
+        debug_url = _debug_url(state.session_id, state.debug_url or state.session_viewer_url)
+        expires_at = _parse_dt(state.expires_at) or (
+            datetime.now(timezone.utc)
+            + timedelta(milliseconds=state.timeout_ms or expiry * 60_000)
         )
 
-    link = _share_url(state.debug_url, interactive=not view_only)
+    link = _share_url(debug_url, interactive=not view_only)
     mode = "view-only" if view_only else "interactive (take control)"
 
     success("Remote browser access link generated")
@@ -97,9 +91,11 @@ def cmd_share(
     console.print(f"  [bold cyan]{link}[/bold cyan]")
     console.print()
     info(f"  mode:    {mode}")
+    if view_only:
+        warn("Browserbase live views are interactive by default; view-only depends on Browserbase URL support.")
     info(f"  expires: {_fmt_local(expires_at)}")
     info(f"  session: {opts.session} ({state.session_id})")
     if view_only:
-        info("  [dim]recipient can watch but not control the browser[/dim]")
+        info("  [dim]recipient should be limited to watching if Browserbase honors interactive=false[/dim]")
     else:
         info("  [dim]anyone with this link can control the browser[/dim]")

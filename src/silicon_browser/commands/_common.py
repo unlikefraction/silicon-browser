@@ -12,14 +12,19 @@ from ..session import ensure_session, get_live_state
 
 
 @contextmanager
-def page_for(opts: Options, *, create: bool = False) -> Iterator[Connection]:
+def page_for(
+    opts: Options,
+    *,
+    create: bool = False,
+    timeout_ms: int | None = None,
+) -> Iterator[Connection]:
     """Yield a live :class:`Connection` for the requested session.
 
     With ``create=True`` a session is started if none exists (used by ``open``).
     Otherwise a missing/expired session is a hard error with guidance.
     """
     if create:
-        state = ensure_session(opts)
+        state = ensure_session(opts, timeout_ms=timeout_ms)
     else:
         state = get_live_state(opts.session)
         if state is None:

@@ -24,6 +24,19 @@ from ..session import swap_session_proxy
 from ..state import SessionState
 
 
+def describe_session_proxy(st: SessionState | None, session_name: str) -> str:
+    """Human-readable, secret-free summary of a session's active proxy."""
+    if st is None:
+        return f"session '{session_name}': [dim]not running[/dim]"
+    if st.proxy_location:
+        source = st.proxy_source or "managed"
+        suffix = f", ip:{st.proxy_session_id}" if st.proxy_session_id else ""
+        return f"session '{session_name}': {st.proxy_location} ([dim]{source}{suffix}[/dim])"
+    if st.proxy_source == "manual":
+        return f"session '{session_name}': manual --proxy URL ([dim]value not stored[/dim])"
+    return f"session '{session_name}': [dim]no proxy[/dim]"
+
+
 def cmd_proxy_connect(opts: Options, location_spec: str, any_city: bool = False) -> None:
     """Route the current session through a location (this session only)."""
     try:
@@ -62,6 +75,11 @@ def cmd_proxy_disconnect(opts: Options) -> None:
         success(f"Override dropped; back to {new.proxy_location} ({new.proxy_source}).")
     else:
         success("Override dropped; session now runs without a proxy.")
+
+
+def cmd_proxy_current(opts: Options) -> None:
+    """Show what proxy the current session is using."""
+    info(describe_session_proxy(SessionState.load(opts.session), opts.session))
 
 
 def cmd_proxy_set_location(opts: Options, location_spec: str | None, clear: bool, any_city: bool = False) -> None:
@@ -177,14 +195,4 @@ def cmd_proxy_status(opts: Options) -> None:
     )
 
     st = SessionState.load(opts.session)
-    if st is None:
-        info(f"  session '{opts.session}': [dim]not running[/dim]")
-    elif st.proxy_location:
-        info(
-            f"  session '{opts.session}': {st.proxy_location} "
-            f"([dim]{st.proxy_source}, ip:{st.proxy_session_id}[/dim])"
-        )
-    elif st.proxy_source == "manual":
-        info(f"  session '{opts.session}': manual --proxy URL")
-    else:
-        info(f"  session '{opts.session}': [dim]no proxy[/dim]")
+    info("  " + describe_session_proxy(SessionState.load(opts.session), opts.session))

@@ -2,7 +2,7 @@
 
 Each named session (``--session <name>``) maps to one JSON file under
 ``~/.silicon-browser/sessions/<name>.json``. Because every CLI command runs as a
-fresh process, this file is how we remember which Steel session to reconnect to,
+fresh process, this file is how we remember which cloud session to reconnect to,
 which tab is active, and the ``@ref -> element`` map produced by the last
 snapshot.
 """
@@ -27,21 +27,26 @@ def _state_path(name: str) -> Path:
 
 @dataclass
 class SessionState:
-    """Everything we persist about one Steel-backed browser session."""
+    """Everything we persist about one cloud-backed browser session."""
 
     name: str
     session_id: str
     websocket_url: str
+    provider: str = "browserbase"
     debug_url: str = ""
     session_viewer_url: str = ""
     profile: str | None = None  # name of the local profile backing this session
+    context_id: str = ""  # Browserbase Context ID, if profile-backed
     timeout_ms: int = 0
+    created_at: str = ""
+    expires_at: str = ""
     active_tab: int = 0
     # Proxy this session was created with (display/swap bookkeeping; the URL
     # itself is rebuilt from credentials on demand and never stored).
     proxy_location: str = ""   # "us-ny-newyork"; "" = no managed proxy
     proxy_source: str = ""     # "override" | "profile" | "default" | "manual"
     proxy_session_id: str = ""  # Bright Data stickiness token in use
+    uploaded_files: list[dict[str, Any]] = field(default_factory=list)
     # ref ("e1") -> {"xpath": "...", "role": "...", "name": "..."}
     refs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -60,6 +65,8 @@ class SessionState:
             data = json.loads(path.read_text())
         except (json.JSONDecodeError, OSError):
             return None
+        if "provider" not in data:
+            data["provider"] = "legacy"
         # Tolerate older/newer files by keeping only known fields.
         known = {f for f in cls.__dataclass_fields__}  # type: ignore[attr-defined]
         return cls(**{k: v for k, v in data.items() if k in known})

@@ -6,10 +6,10 @@ import os
 
 import typer
 
+from ..browserbase_client import get_client
 from ..config import Options, SILICON_BROWSER_API_KEY_ENV, get_api_key, save_api_key
 from ..output import fail, info, success, warn
 from ..session import release_session
-from ..steel_client import get_client
 from ._common import page_for
 
 
@@ -19,9 +19,10 @@ def _normalize_url(url: str) -> str:
     return url
 
 
-def cmd_open(opts: Options, url: str) -> None:
+def cmd_open(opts: Options, url: str, timeout_minutes: int | None = None) -> None:
     target = _normalize_url(url)
-    with page_for(opts, create=True) as conn:
+    timeout_ms = timeout_minutes * 60 * 1000 if timeout_minutes is not None else None
+    with page_for(opts, create=True, timeout_ms=timeout_ms) as conn:
         conn.page.goto(target, wait_until="domcontentloaded")
         title = conn.page.title()
         final_url = conn.page.url
@@ -53,7 +54,7 @@ def cmd_login(opts: Options, key: str | None) -> None:
     try:
         os.environ[SILICON_BROWSER_API_KEY_ENV] = key  # make it visible for verification
         get_client.cache_clear()             # rebuild client against this key
-        get_client().sessions.list()
+        get_client().list_sessions()
     except Exception as exc:  # noqa: BLE001
         fail(f"That key didn't work: {exc}")
         return
@@ -76,7 +77,7 @@ def cmd_install(opts: Options) -> None:
     try:
         client = get_client()
         # A cheap authenticated call to confirm the key works.
-        client.sessions.list()
+        client.list_sessions()
     except Exception as exc:  # noqa: BLE001
         fail(f"Could not authenticate: {exc}")
         return

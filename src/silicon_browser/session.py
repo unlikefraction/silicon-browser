@@ -1,67 +1,113 @@
-"""Steel session lifecycle: create, reconnect, release.
+"""Browserbase session lifecycle: create, reconnect, release.
 
-A Silicon Browser "session" is a Steel cloud browser plus the local
+A Silicon Browser "session" is a Browserbase cloud browser plus the local
 :class:`~silicon_browser.state.SessionState` that remembers how to reach it.
 """
 
 from __future__ import annotations
 
-import re
+from datetime import datetime, timezone
+from urllib.parse import unquote, urlparse
 
+from .browserbase_client import BrowserbaseError, get_client
 from .config import DEFAULT_DIMENSIONS, Options
 from .output import warn
 from .proxy import Location, parse_location
 from .proxy_config import ResolvedProxy, resolve_for_session
 from .state import SessionState
-from .steel_client import get_client
 
-# Steel's own default session timeout is short (~5 min). We pick a friendlier
-# default so interactive CLI use doesn't get reaped mid-task. The Steel plan may
-# cap this lower (e.g. 15 min on hobby) — we clamp automatically if so.
-DEFAULT_SESSION_TIMEOUT_MS = 30 * 60 * 1000  # 30 minutes
-
-_MAX_TIMEOUT_RE = re.compile(r"maximum allowed time of (\d+)\s*minutes", re.I)
+DEFAULT_SESSION_TIMEOUT_MS = 180 * 60 * 1000  # 180 minutes
+MAX_SESSION_TIMEOUT_MS = 6 * 60 * 60 * 1000   # Browserbase max: 6 hours
 
 
 class SessionError(Exception):
     """Raised for session lifecycle problems surfaced to the user."""
 
 
-def _build_create_kwargs(opts: Options, timeout_ms: int, context: dict | None) -> dict:
-    kwargs: dict = {
-        "api_timeout": timeout_ms,
-        "dimensions": DEFAULT_DIMENSIONS,
-    }
-    if opts.user_agent:
-        kwargs["user_agent"] = opts.user_agent
-    if opts.proxy:
-        # A user-supplied proxy URL takes precedence over Steel's pool.
-        kwargs["proxy_url"] = opts.proxy
-    if opts.solve_captcha:
-        kwargs["solve_captcha"] = True
-    if context:
-        kwargs["session_context"] = context
-    return kwargs
-
-
-def _create_clamping_timeout(client, kwargs: dict, requested_ms: int, warn_on_clamp: bool):
-    """Create a session, clamping api_timeout to the plan max if Steel rejects it."""
-    try:
-        return client.sessions.create(**kwargs)
-    except Exception as exc:  # noqa: BLE001
-        match = _MAX_TIMEOUT_RE.search(str(exc))
-        if not match:
-            raise
-        max_ms = int(match.group(1)) * 60 * 1000
-        if requested_ms <= max_ms:
-            raise  # Not a clamp situation — re-raise the real error.
+def _timeout_seconds(timeout_ms: int, warn_on_clamp: bool) -> int:
+    requested = timeout_ms or DEFAULT_SESSION_TIMEOUT_MS
+    if requested > MAX_SESSION_TIMEOUT_MS:
         if warn_on_clamp:
-            warn(
-                f"Requested expiry exceeds your Steel plan's maximum "
-                f"({max_ms // 60000} min); clamping to that."
-            )
-        kwargs["api_timeout"] = max_ms
-        return client.sessions.create(**kwargs)
+            warn("Requested timeout exceeds Browserbase's 360 min maximum; clamping to 360 min.")
+        requested = MAX_SESSION_TIMEOUT_MS
+    if requested < 60_000:
+        if warn_on_clamp:
+            warn("Requested timeout is below Browserbase's 1 min minimum; using 1 min.")
+        requested = 60_000
+    return requested // 1000
+
+
+def _external_proxy(proxy_url: str) -> dict:
+    """Convert a standard proxy URL into Browserbase's external proxy object."""
+    parsed = urlparse(proxy_url)
+    if not parsed.scheme or not parsed.hostname:
+        raise SessionError(f"Invalid proxy URL: {proxy_url}")
+    server = f"{parsed.scheme}://{parsed.hostname}"
+    if parsed.port:
+        server += f":{parsed.port}"
+    out = {
+        "type": "external",
+        "server": server,
+    }
+    if parsed.username:
+        out["username"] = unquote(parsed.username)
+    if parsed.password:
+        out["password"] = unquote(parsed.password)
+    return out
+
+
+def _profile_context_id(profile: str | None) -> str | None:
+    """Return or create the Browserbase context id backing a local profile."""
+    if not profile:
+        return None
+
+    from .profiles import (
+        has_legacy_context,
+        load_browserbase_context_id,
+        save_browserbase_context_id,
+    )
+
+    context_id = load_browserbase_context_id(profile)
+    if context_id:
+        return context_id
+
+    if has_legacy_context(profile):
+        warn(
+            f"Profile '{profile}' was saved for the previous provider and cannot "
+            "be restored directly into Browserbase; creating a fresh Browserbase context."
+        )
+
+    context = get_client().create_context()
+    context_id = str(context.get("id") or "").strip()
+    if not context_id:
+        raise SessionError("Browserbase did not return a context id for the profile.")
+    save_browserbase_context_id(profile, context_id)
+    return context_id
+
+
+def _build_create_kwargs(
+    opts: Options,
+    timeout_ms: int,
+    context_id: str | None,
+) -> dict:
+    browser_settings: dict = {
+        "viewport": DEFAULT_DIMENSIONS,
+        "recordSession": True,
+        "logSession": True,
+    }
+    if opts.solve_captcha:
+        browser_settings["solveCaptchas"] = True
+    if context_id:
+        browser_settings["context"] = {"id": context_id, "persist": True}
+
+    payload: dict = {
+        "timeout": _timeout_seconds(timeout_ms, warn_on_clamp=False),
+        "keepAlive": True,
+        "browserSettings": browser_settings,
+    }
+    if opts.proxy:
+        payload["proxies"] = [_external_proxy(opts.proxy)]
+    return payload
 
 
 def _resolve_proxy(opts: Options, override: Location | None) -> ResolvedProxy | None:
@@ -69,12 +115,25 @@ def _resolve_proxy(opts: Options, override: Location | None) -> ResolvedProxy | 
     or no proxy is configured anywhere.
 
     Location is browser-profile based server-side; ``--location`` here is just a
-    session-scoped override for the session being created (vpn-style)."""
+    session-scoped override for the session being created (vpn-style).
+    """
     if opts.proxy:
         return None  # explicit proxy URL is the ultimate escape hatch
     if override is None and opts.location:
         override = parse_location(opts.location)
     return resolve_for_session(override)
+
+
+def _session_debug_url(session_id: str) -> str:
+    try:
+        debug = get_client().get_debug_urls(session_id)
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(
+        debug.get("debuggerFullscreenUrl")
+        or debug.get("debuggerUrl")
+        or ""
+    )
 
 
 def create_session(
@@ -85,38 +144,42 @@ def create_session(
     override_location: Location | None = None,
     context_override: dict | None = None,
 ) -> SessionState:
-    """Create a fresh Steel session and persist its state locally.
-
-    ``override_location`` is the vpn-style session-scoped location (from
-    ``proxy connect``); ``context_override`` carries live cookies/storage
-    through a proxy swap instead of loading them from the profile file.
-    """
-    from .profiles import load_context
-
-    client = get_client()
-    timeout = timeout_ms or DEFAULT_SESSION_TIMEOUT_MS
-
+    """Create a fresh Browserbase session and persist its state locally."""
+    timeout_seconds = _timeout_seconds(
+        timeout_ms or DEFAULT_SESSION_TIMEOUT_MS,
+        warn_on_clamp=warn_on_clamp,
+    )
     profile = None if opts.incognito else opts.profile
-    if context_override is not None:
-        context = context_override
-    else:
-        context = load_context(profile) if profile else None
-
+    context_id = _profile_context_id(profile)
     resolved = _resolve_proxy(opts, override_location)
 
-    kwargs = _build_create_kwargs(opts, timeout, context)
+    payload = _build_create_kwargs(opts, timeout_seconds * 1000, context_id)
     if resolved is not None:
-        kwargs["proxy_url"] = resolved.proxy_url
-    session = _create_clamping_timeout(client, kwargs, timeout, warn_on_clamp)
+        payload["proxies"] = [_external_proxy(resolved.proxy_url)]
 
+    if opts.user_agent:
+        warn("Browserbase sessions do not support this CLI's --user-agent option; ignoring it.")
+
+    session = get_client().create_session(payload)
+    session_id = str(session.get("id") or "").strip()
+    websocket_url = str(session.get("connectUrl") or "").strip()
+    if not session_id or not websocket_url:
+        raise SessionError("Browserbase did not return a usable session id/connect URL.")
+
+    timeout_ms_actual = timeout_seconds * 1000
+    debug_url = _session_debug_url(session_id)
     st = SessionState(
         name=opts.session,
-        session_id=session.id,
-        websocket_url=session.websocket_url,
-        debug_url=session.debug_url,
-        session_viewer_url=session.session_viewer_url,
+        provider="browserbase",
+        session_id=session_id,
+        websocket_url=websocket_url,
+        debug_url=debug_url,
+        session_viewer_url=debug_url,
         profile=profile,
-        timeout_ms=session.timeout,
+        context_id=str(session.get("contextId") or context_id or ""),
+        timeout_ms=timeout_ms_actual,
+        created_at=str(session.get("createdAt") or datetime.now(timezone.utc).isoformat()),
+        expires_at=str(session.get("expiresAt") or ""),
         active_tab=0,
         refs={},
         proxy_location=str(resolved.location) if resolved else "",
@@ -128,21 +191,33 @@ def create_session(
 
 
 def get_live_state(name: str) -> SessionState | None:
-    """Return the persisted state if its Steel session is still live, else None.
-
-    Cleans up stale local state when the remote session has ended.
-    """
+    """Return the persisted state if its Browserbase session is still live."""
     st = SessionState.load(name)
     if st is None:
         return None
-    client = get_client()
-    try:
-        remote = client.sessions.retrieve(st.session_id)
-    except Exception:
-        return st  # Network hiccup: assume usable, let CDP connect decide.
-    if remote.status != "live":
+    if st.provider != "browserbase":
         SessionState.delete(name)
         return None
+    try:
+        remote = get_client().get_session(st.session_id)
+    except BrowserbaseError as exc:
+        if "404" in str(exc):
+            SessionState.delete(name)
+            return None
+        return st
+    except Exception:
+        return st  # Network hiccup: assume usable, let CDP connect decide.
+    status = str(remote.get("status") or "").upper()
+    if status not in {"PENDING", "RUNNING"}:
+        SessionState.delete(name)
+        return None
+    if remote.get("connectUrl"):
+        st.websocket_url = str(remote["connectUrl"])
+    if remote.get("expiresAt"):
+        st.expires_at = str(remote["expiresAt"])
+    if remote.get("contextId"):
+        st.context_id = str(remote["contextId"])
+    st.save()
     return st
 
 
@@ -151,6 +226,12 @@ def ensure_session(opts: Options, timeout_ms: int | None = None) -> SessionState
     if not opts.incognito:
         existing = get_live_state(opts.session)
         if existing is not None:
+            if timeout_ms is not None:
+                warn(
+                    f"Session '{opts.session}' is already live; its timeout was "
+                    "fixed when it started. Close it or use another --session name "
+                    "to apply a new timeout."
+                )
             if opts.location and opts.location != existing.proxy_location:
                 warn(
                     f"Session '{opts.session}' is already live; --location is "
@@ -164,67 +245,47 @@ def ensure_session(opts: Options, timeout_ms: int | None = None) -> SessionState
 def swap_session_proxy(
     opts: Options, override_location: Location | None
 ) -> SessionState:
-    """Move the current session to a different proxy, keeping its identity.
-
-    A Steel session's proxy is fixed at creation, so a "switch" is: capture
-    the live cookies/storage, create a replacement session behind the new
-    proxy with that context restored, then release the old session. With
-    ``override_location=None`` the proxy re-resolves from profile/default —
-    that's ``proxy disconnect``.
-
-    If no session is live, one is simply created with the override.
-    """
-    from .profiles import normalize_context
-
+    """Move the current session to a different proxy, keeping Browserbase context."""
     old = get_live_state(opts.session)
-    context = None
-    if old is not None:
-        try:
-            ctx = get_client().sessions.context(old.session_id)
-            context = normalize_context(ctx.model_dump(exclude_none=True))
-        except Exception:  # noqa: BLE001
-            warn("Could not capture the old session's cookies; starting clean.")
-        if old.profile and context:
-            from .profiles import save_context
+    context_override = None
+    if old is not None and old.context_id:
+        context_override = {"browserbase_context_id": old.context_id}
+        if old.profile:
+            from .profiles import save_browserbase_context_id
 
-            save_context(old.profile, context)
+            save_browserbase_context_id(old.profile, old.context_id)
 
     st = create_session(
-        opts, override_location=override_location, context_override=context
+        opts, override_location=override_location, context_override=context_override
     )
     if old is not None:
         try:
-            get_client().sessions.release(old.session_id)
+            get_client().release_session(old.session_id)
         except Exception:  # noqa: BLE001
-            pass  # expired/gone — the new session already replaced it
+            pass
     return st
 
 
 def persist_profile_context(st: SessionState) -> None:
-    """If the session is backed by a profile, save its current context to disk."""
-    if not st.profile:
-        return
-    from .profiles import normalize_context, save_context
+    """Remember the Browserbase context id backing a named local profile."""
+    if st.profile and st.context_id:
+        from .profiles import save_browserbase_context_id
 
-    try:
-        ctx = get_client().sessions.context(st.session_id)
-        save_context(st.profile, normalize_context(ctx.model_dump(exclude_none=True)))
-    except Exception:
-        pass  # Best-effort; never block close on context capture.
+        save_browserbase_context_id(st.profile, st.context_id)
 
 
 def release_session(name: str) -> bool:
-    """Release the Steel session for ``name`` and clear local state.
-
-    Returns True if there was a session to release.
-    """
+    """Release the Browserbase session for ``name`` and clear local state."""
     st = SessionState.load(name)
     if st is None:
         return False
+    if st.provider != "browserbase":
+        SessionState.delete(name)
+        return True
     persist_profile_context(st)
     try:
-        get_client().sessions.release(st.session_id)
+        get_client().release_session(st.session_id)
     except Exception:
-        pass  # Already gone / network error — still clear local state.
+        pass
     SessionState.delete(name)
     return True

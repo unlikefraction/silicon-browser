@@ -2,7 +2,7 @@
 
 A terminal-native browser CLI for AI agents — same command surface as the
 original [silicon-browser](https://github.com/unlikefraction/silicon-browser),
-but every browser runs through a managed cloud browser provider. No local
+but every browser runs through Browserbase. No local
 Chromium, no stealth-patch maintenance: Silicon Browser gives you a fast,
 scriptable CLI with a stable `@ref` element model and shareable remote-access
 links.
@@ -41,27 +41,31 @@ the key (hidden input), verifies it, and stores it persistently in
 ```bash
 silicon-browser login          # prompts for your key, verifies & saves it
 # or non-interactively:
-silicon-browser login --key <provider-api-key>
+silicon-browser login --key <browserbase-api-key>
 ```
 
 Once saved, every command picks it up automatically — no need to re-export it.
 Prefer environment variables? Those still work and take precedence:
 
 ```bash
-export SILICON_BROWSER_API_KEY=<provider-api-key>   # or put it in a project-local .env file
+export SILICON_BROWSER_API_KEY=<browserbase-api-key>   # or put it in a project-local .env file
+# or:
+export BROWSERBASE_API_KEY=<browserbase-api-key>
 silicon-browser install        # verifies your key + connectivity
 ```
 
 Resolution order (first wins): `SILICON_BROWSER_API_KEY` env var →
-project-local `./.env` → saved `~/.silicon-browser/config.env`.
+`BROWSERBASE_API_KEY` env var → project-local `./.env` →
+saved `~/.silicon-browser/config.env`.
 
-> Session/link lifetimes may be capped by your provider plan; Silicon Browser
-> clamps to your plan's maximum automatically and tells you when it does.
+> Browserbase caps session/link lifetimes at 6 hours; Silicon Browser clamps
+> higher requested values automatically and tells you when it does.
 
 ## Usage
 
 ```bash
-silicon-browser open example.com         # start a session and navigate
+silicon-browser open example.com         # start a 180-minute session and navigate
+silicon-browser open example.com --timeout 60
 silicon-browser snapshot -i              # list interactive elements with @refs
 silicon-browser click @e1                # click by ref
 silicon-browser fill @e2 "hello"         # fill an input
@@ -70,7 +74,7 @@ silicon-browser get text @e3             # extract text / html / value
 silicon-browser screenshot               # saved under ~/.silicon-browser/screenshots
 silicon-browser evaluate "document.title"
 silicon-browser file session upload ./data.csv
-silicon-browser file input @e4 /files/data.csv
+silicon-browser file input @e4 /tmp/uploads/data.csv
 silicon-browser file session archive
 silicon-browser tabs                     # list tabs
 silicon-browser tab new example.org      # open / switch tabs
@@ -82,7 +86,7 @@ silicon-browser close                    # release the cloud browser
 
 | Command | Description |
 |---|---|
-| `open <url>` | Navigate (starts a session if none active) |
+| `open <url> [--timeout min]` | Navigate (starts a session if none active; default 180 min) |
 | `snapshot [-i] [--json]` | Accessibility tree with `@refs`; `-i` = interactive only |
 | `click @ref` | Click an element |
 | `fill @ref "text"` | Fill an input |
@@ -94,64 +98,64 @@ silicon-browser close                    # release the cloud browser
 | `screenshot [path] [--full-page]` | Capture a screenshot |
 | `evaluate "js"` | Run JavaScript, print the result |
 | `file session list\|upload\|download\|archive\|delete\|clear` | Manage files in the active browser session |
-| `file global list\|upload\|download\|delete` | Manage global file storage |
-| `file input @ref /files/name` | Set a file input to one or more session files |
+| `file global list\|upload\|download\|delete` | Not supported on Browserbase |
+| `file input @ref /tmp/uploads/name` | Set a file input to one or more session files |
 | `tabs` / `tab new [url]` / `tab select <n>` | Manage tabs |
 | `share [--expiry min] [--view-only] [--new]` | **Remote access link** (see below) |
 | `status` / `sessions` | Inspect sessions |
 | `profile list\|save <name>\|delete <name>` | Persistent identities |
+| `proxy current\|status\|connect\|disconnect` | Inspect or change proxy routing |
 | `close` | Release the cloud browser |
 | `login [--key ...]` | Enter & save your provider API key (prompts if no `--key`) |
 | `install` | Verify credentials |
 
 ### Files
 
-Session files live inside the remote browser VM under `/files`. Upload a
-local file into the current session, then bind it to a web page file input:
+Uploaded session files live inside the remote Browserbase VM under
+`/tmp/uploads`. Upload a local file into the current session, then bind it to a
+web page file input:
 
 ```bash
 silicon-browser snapshot -i
 silicon-browser file session upload ./invoice.pdf
-silicon-browser file input @e7 /files/invoice.pdf
+silicon-browser file input @e7 /tmp/uploads/invoice.pdf
 ```
 
-Downloads created by the browser also appear in the session file list:
+Browserbase downloads can be listed, downloaded by filename/id, or bundled into
+a local archive:
 
 ```bash
 silicon-browser file session list
-silicon-browser file session download /files/report.csv ./report.csv
+silicon-browser file session download report.csv ./report.csv
 silicon-browser file session archive ./session-files.zip
 ```
 
-Global files persist across sessions and can be copied into a session by path:
-
-```bash
-silicon-browser file global upload ./dataset.csv --path datasets/latest.csv
-silicon-browser file session upload /files/datasets/latest.csv
-```
+Provider-global file storage is not available on Browserbase.
 
 ### Global options
 
 `--session/-s <name>` (parallel sessions) · `--profile <name>` ·
-`--incognito` · `--proxy <url>` · `--user-agent <ua>` · `--solve-captcha`
+`--incognito` · `--proxy <url>` · `--location <country[-state][-city]>` ·
+`--user-agent <ua>` · `--solve-captcha`
 
 ## Remote access links
 
 Generate a shareable link to watch — or take control of — the live cloud browser:
 
 ```bash
-silicon-browser share                      # interactive link, expires in 60 min
+silicon-browser share                      # interactive link, expires in 120 min
 silicon-browser share --expiry 30          # custom expiry (minutes)
 silicon-browser share --view-only          # watch only, no control
 silicon-browser share --new --expiry 120   # fresh session dedicated to the link
 ```
 
 The link's lifetime is the remote session timeout, so the expiry is enforced
-server-side: when it elapses, the provider tears the browser down and the link stops
-working. The default is **60 minutes** (clamped to your plan's maximum if lower).
+server-side: when it elapses, Browserbase tears the browser down and the link stops
+working. The default is **120 minutes** (clamped to Browserbase's maximum if higher).
 
 - **Interactive** (default): recipients can click and type in the live browser.
-- **View-only** (`--view-only`): recipients can watch but not control.
+- **View-only** (`--view-only`): Silicon Browser adds `interactive=false`; Browserbase
+  live views are interactive by default, so enforcement depends on Browserbase URL support.
 
 Because the provider fixes a session's timeout at creation, `share` on an *existing*
 session reports that session's real expiry; use `--new` to mint a fresh session
@@ -159,8 +163,8 @@ with exactly the expiry you ask for.
 
 ## Profiles
 
-A profile saves a session's cookies + local/session storage + IndexedDB so identity
-persists across sessions:
+A profile maps a local name to a Browserbase Context, so cookies, storage, and
+login state persist across sessions:
 
 ```bash
 silicon-browser --profile work open github.com   # reuse saved context
@@ -168,14 +172,29 @@ silicon-browser --profile work close             # context is saved on close
 silicon-browser profile list
 ```
 
+## Proxies
+
+On Glass-managed silicons, proxy locations are resolved from Glass: assigned
+browser profile location first, then team default. A session-scoped location
+override is vpn-style and leaves the profile/default unchanged.
+
+```bash
+silicon-browser proxy status              # configured default/profile + session use
+silicon-browser proxy current             # just the current session's proxy
+silicon-browser proxy connect in-mumbai   # this session only
+silicon-browser proxy disconnect          # back to profile/default routing
+silicon-browser proxy set-location us-ny  # assigned profile, shared by its silicons
+silicon-browser proxy set-default de      # profile-less fallback
+```
+
 ## Configuration
 
 | Variable | Purpose |
 |---|---|
-| `SILICON_BROWSER_API_KEY` | Provider API key (required) |
-| `SILICON_BROWSER_BASE_URL` | Override the provider API base URL |
-| `SILICON_BROWSER_CONNECT_URL` | Override the CDP connect host |
-| `SILICON_BROWSER_VIEWER_BASE_URL` | Override generated share-link viewer URL |
+| `SILICON_BROWSER_API_KEY` / `BROWSERBASE_API_KEY` | Browserbase API key (required) |
+| `SILICON_BROWSER_PROJECT_ID` / `BROWSERBASE_PROJECT_ID` | Optional Browserbase project id |
+| `SILICON_BROWSER_BASE_URL` / `BROWSERBASE_BASE_URL` | Override the Browserbase API base URL |
+| `SILICON_BROWSER_CONNECT_URL` | Legacy CDP connect-host override for old sessions |
 | `SILICON_BROWSER_HOME` | State directory (default `~/.silicon-browser`) |
 
 `silicon-browser login` writes `SILICON_BROWSER_API_KEY` to `$SILICON_BROWSER_HOME/config.env`

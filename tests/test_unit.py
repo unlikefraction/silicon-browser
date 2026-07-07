@@ -1,4 +1,4 @@
-"""Unit tests for pure logic (no network / no Steel calls)."""
+"""Unit tests for pure logic (no network / no provider calls)."""
 
 import os
 import re
@@ -6,7 +6,7 @@ import re
 import pytest
 
 # Point state/profile storage at a temp dir before importing config-derived paths.
-os.environ.setdefault("STEEL_API_KEY", "ste-test-key")
+os.environ.setdefault("BROWSERBASE_API_KEY", "bb-test-key")
 
 
 @pytest.fixture(autouse=True)
@@ -67,18 +67,24 @@ def test_state_load_missing():
 def test_api_key_prefers_neutral_env(monkeypatch):
     from silicon_browser import config
 
+    monkeypatch.setenv("BROWSERBASE_API_KEY", "bb-key")
     monkeypatch.setenv("STEEL_API_KEY", "legacy-key")
     monkeypatch.setenv("SILICON_BROWSER_API_KEY", "neutral-key")
     assert config.get_api_key() == "neutral-key"
 
     monkeypatch.delenv("SILICON_BROWSER_API_KEY")
-    assert config.get_api_key() == "legacy-key"
+    assert config.get_api_key() == "bb-key"
+
+    monkeypatch.delenv("BROWSERBASE_API_KEY")
+    with pytest.raises(config.ConfigError):
+        config.get_api_key()
 
 
 def test_api_key_falls_back_to_glass(monkeypatch):
     from silicon_browser import config, glass
 
     monkeypatch.delenv("STEEL_API_KEY", raising=False)
+    monkeypatch.delenv("BROWSERBASE_API_KEY", raising=False)
     monkeypatch.delenv("SILICON_BROWSER_API_KEY", raising=False)
     monkeypatch.setattr(glass, "fetch_api_key_from_glass", lambda: "glass-key")
     assert config.get_api_key() == "glass-key"
@@ -90,6 +96,7 @@ def test_api_key_missing_everywhere(monkeypatch):
     from silicon_browser import config, glass
 
     monkeypatch.delenv("STEEL_API_KEY", raising=False)
+    monkeypatch.delenv("BROWSERBASE_API_KEY", raising=False)
     monkeypatch.delenv("SILICON_BROWSER_API_KEY", raising=False)
     monkeypatch.setattr(glass, "fetch_api_key_from_glass", lambda: "")
     with pytest.raises(config.ConfigError):
@@ -135,7 +142,8 @@ def test_fetch_api_key_from_glass(tmp_path, monkeypatch):
             200,
             json={
                 "keys": {
-                    "STEEL_API_KEY": "ste-from-glass",
+                    "BROWSERBASE_API_KEY": "bb-from-glass",
+                    "BROWSERBASE_PROJECT_ID": "proj-123",
                     "BRIGHTDATA_ZONE": "resi1",
                 }
             },
@@ -144,12 +152,14 @@ def test_fetch_api_key_from_glass(tmp_path, monkeypatch):
 
     monkeypatch.setattr(httpx, "request", fake_request)
     monkeypatch.delenv("BRIGHTDATA_ZONE", raising=False)
-    assert glass.fetch_api_key_from_glass() == "ste-from-glass"
+    monkeypatch.delenv("BROWSERBASE_PROJECT_ID", raising=False)
+    assert glass.fetch_api_key_from_glass() == "bb-from-glass"
     assert seen["method"] == "GET"
     assert seen["url"] == "https://glass.example.com/api/v1/silicons/me/provider-keys"
     assert seen["headers"]["X-Silicon-Key"] == "scs_live_x"
     # Bright Data creds ride along into the environment for proxy support.
     assert os.environ["BRIGHTDATA_ZONE"] == "resi1"
+    assert os.environ["BROWSERBASE_PROJECT_ID"] == "proj-123"
 
 
 def test_fetch_api_key_from_glass_is_best_effort(tmp_path, monkeypatch):
@@ -206,7 +216,7 @@ def test_normalize_context():
 def test_interactive_url():
     from silicon_browser.commands.share import _interactive_url
 
-    base = "https://api.steel.dev/v1/sessions/x/player"
+    base = "https://viewer.example.com/session/x"
     assert _interactive_url(base, True) == base + "?interactive=true&showControls=true"
     assert _interactive_url(base, False) == base + "?interactive=false"
     # Respects an existing query string.
@@ -214,17 +224,11 @@ def test_interactive_url():
     assert _interactive_url(q, True) == q + "&interactive=true&showControls=true"
 
 
-def test_share_url_brands_provider_link(monkeypatch):
+def test_share_url_adds_interaction_params():
     from silicon_browser.commands.share import _share_url
 
-    base = "https://api.steel.dev/v1/sessions/session-123/player"
-    assert _share_url(base, True) == "https://browser.teamofsilicons.com/s/session-123"
-    assert _share_url(base, False) == "https://browser.teamofsilicons.com/s/session-123?interactive=false"
-
-    monkeypatch.setenv("SILICON_BROWSER_VIEWER_BASE_URL", "https://browser.example.com/")
-    assert _share_url(base, True) == "https://browser.example.com/s/session-123"
-
     custom = "https://viewer.example.com/live"
+    assert _share_url(custom, True) == custom + "?interactive=true&showControls=true"
     assert _share_url(custom, False) == custom + "?interactive=false"
 
 
@@ -233,24 +237,26 @@ def test_build_create_kwargs():
     from silicon_browser.session import _build_create_kwargs
 
     opts = Options(session="s", proxy="http://p", user_agent="UA", solve_captcha=True)
-    kw = _build_create_kwargs(opts, 60000, {"cookies": []})
-    assert kw["api_timeout"] == 60000
-    assert kw["proxy_url"] == "http://p"
-    assert kw["user_agent"] == "UA"
-    assert kw["solve_captcha"] is True
-    assert kw["session_context"] == {"cookies": []}
+    kw = _build_create_kwargs(opts, 60000, "ctx-1")
+    assert kw["timeout"] == 60
+    assert kw["keepAlive"] is True
+    assert kw["browserSettings"]["viewport"] == {"width": 1280, "height": 800}
+    assert kw["browserSettings"]["solveCaptchas"] is True
+    assert kw["browserSettings"]["context"] == {"id": "ctx-1", "persist": True}
+    assert kw["proxies"][0] == {"type": "external", "server": "http://p"}
 
     bare = _build_create_kwargs(Options(session="s"), 1000, None)
-    assert "session_context" not in bare
-    assert "proxy_url" not in bare
+    assert bare["timeout"] == 60
+    assert "context" not in bare["browserSettings"]
+    assert "proxies" not in bare
 
 
-def test_max_timeout_regex():
-    from silicon_browser.session import _MAX_TIMEOUT_RE
+def test_browserbase_timeout_clamps():
+    from silicon_browser.session import _timeout_seconds
 
-    msg = "Session timeout of 30 minutes exceeds the maximum allowed time of 15 minutes"
-    m = _MAX_TIMEOUT_RE.search(msg)
-    assert m and int(m.group(1)) == 15
+    assert _timeout_seconds(180 * 60 * 1000, False) == 180 * 60
+    assert _timeout_seconds(10 * 1000, False) == 60
+    assert _timeout_seconds(10 * 60 * 60 * 1000, False) == 6 * 60 * 60
 
 
 def test_normalize_url():
@@ -272,9 +278,11 @@ def test_file_path_helpers():
     assert _relative_file_path("/files/report.csv") == "report.csv"
     assert _relative_file_path("files/nested/report.csv") == "nested/report.csv"
     assert _relative_file_path("nested/report.csv") == "nested/report.csv"
-    assert _session_file_path("report.csv") == "/files/report.csv"
-    assert _session_file_path("files/report.csv") == "/files/report.csv"
-    assert _session_file_path("/files/report.csv") == "/files/report.csv"
+    assert _session_file_path("report.csv") == "/tmp/uploads/report.csv"
+    assert _session_file_path("uploads/report.csv") == "/tmp/uploads/report.csv"
+    assert _session_file_path("/tmp/uploads/report.csv") == "/tmp/uploads/report.csv"
+    assert _session_file_path("files/report.csv") == "/tmp/uploads/report.csv"
+    assert _session_file_path("/files/report.csv") == "/tmp/uploads/report.csv"
     assert _url_path("/files/a b/report.csv") == "a%20b/report.csv"
     assert _default_output_path("/files/reports/out.csv").name == "out.csv"
     assert _default_output_path("", ".zip").name == "download.zip"
@@ -518,6 +526,32 @@ def test_session_state_proxy_fields_roundtrip():
     path.write_text(json.dumps(raw))
     legacy = SessionState.load("s")
     assert legacy is not None and legacy.proxy_location == ""
+
+
+def test_describe_session_proxy():
+    from silicon_browser.commands.proxy import describe_session_proxy
+    from silicon_browser.state import SessionState
+
+    assert describe_session_proxy(None, "s") == "session 's': [dim]not running[/dim]"
+
+    st = SessionState(
+        name="s",
+        session_id="x",
+        websocket_url="wss://x",
+        proxy_location="in-mumbai",
+        proxy_source="profile",
+        proxy_session_id="stick1",
+    )
+    assert describe_session_proxy(st, "s") == "session 's': in-mumbai ([dim]profile, ip:stick1[/dim])"
+
+    manual = SessionState(
+        name="s",
+        session_id="x",
+        websocket_url="wss://x",
+        proxy_source="manual",
+    )
+    assert "manual --proxy URL" in describe_session_proxy(manual, "s")
+    assert "http://" not in describe_session_proxy(manual, "s")
 
 
 def test_parse_location_validates_country_and_city():

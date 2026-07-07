@@ -29,7 +29,15 @@ SILICON_ME_PATH = "/api/v1/silicons/me"
 _TIMEOUT_SECONDS = 15.0
 
 # Provider keys the CLI itself consumes; exported to os.environ when fetched.
-_BROWSER_KEY_NAMES = ("SILICON_BROWSER_API_KEY", "STEEL_API_KEY")
+_BROWSER_KEY_NAMES = (
+    "SILICON_BROWSER_API_KEY",
+    "BROWSERBASE_API_KEY",
+    "STEEL_API_KEY",
+)
+_BROWSERBASE_CONFIG_NAMES = (
+    "BROWSERBASE_PROJECT_ID",
+    "SILICON_BROWSER_PROJECT_ID",
+)
 _BRIGHTDATA_KEY_NAMES = (
     "BRIGHTDATA_CUSTOMER_ID",
     "BRIGHTDATA_ZONE",
@@ -131,7 +139,7 @@ def fetch_api_key_from_glass() -> str:
     except GlassError:
         return ""
 
-    for name in _BRIGHTDATA_KEY_NAMES:
+    for name in (*_BROWSERBASE_CONFIG_NAMES, *_BRIGHTDATA_KEY_NAMES):
         value = keys.get(name)
         if isinstance(value, str) and value.strip() and not os.environ.get(name):
             os.environ[name] = value.strip()

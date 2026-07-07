@@ -32,7 +32,7 @@ profile_app = typer.Typer(help="Manage persistent profiles.", no_args_is_help=Tr
 proxy_app = typer.Typer(help="Manage proxy locations (Bright Data residential).", no_args_is_help=True)
 file_app = typer.Typer(help="Manage remote browser files.", no_args_is_help=True)
 file_session_app = typer.Typer(help="Manage files in the current browser session.", no_args_is_help=True)
-file_global_app = typer.Typer(help="Manage global remote-browser files.", no_args_is_help=True)
+file_global_app = typer.Typer(help="Legacy global file commands; unsupported on Browserbase.", no_args_is_help=True)
 app.add_typer(get_app, name="get")
 app.add_typer(tab_app, name="tab")
 app.add_typer(profile_app, name="profile")
@@ -67,9 +67,7 @@ def main(
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL."),
     location: Optional[str] = typer.Option(
         None, "--location",
-        help="Proxy location country[-state][-city], e.g. us-ny-newyork. "
-        "With --profile it pins the profile on first use; otherwise applies "
-        "to the created session only.",
+        help="Session-scoped proxy location country[-state][-city], e.g. us-ny-newyork.",
     ),
     user_agent: Optional[str] = typer.Option(None, "--user-agent", help="Custom UA."),
     solve_captcha: bool = typer.Option(False, "--solve-captcha", help="Auto-solve CAPTCHAs."),
@@ -88,9 +86,19 @@ def main(
 
 # --- navigation / lifecycle ------------------------------------------------
 @app.command("open")
-def open_(ctx: typer.Context, url: str = typer.Argument(..., help="URL to open.")):
+def open_(
+    ctx: typer.Context,
+    url: str = typer.Argument(..., help="URL to open."),
+    timeout: Optional[int] = typer.Option(
+        None,
+        "--timeout",
+        "--timeout-minutes",
+        "-t",
+        help="Session timeout in minutes (default 180; Browserbase max 360).",
+    ),
+):
     """Navigate to a URL (starts a session if none is active)."""
-    navigate_cmds.cmd_open(_opts(ctx), url)
+    navigate_cmds.cmd_open(_opts(ctx), url, timeout)
 
 
 @app.command("close")
@@ -217,20 +225,20 @@ def file_session_list(
 @file_session_app.command("upload")
 def file_session_upload(
     ctx: typer.Context,
-    source: str = typer.Argument(..., help="Local file, global file path, or URL."),
-    path: Optional[str] = typer.Option(None, "--path", "-p", help="Remote storage path."),
+    source: str = typer.Argument(..., help="Local file to upload."),
+    path: Optional[str] = typer.Option(None, "--path", "-p", help="Remote filename."),
 ):
-    """Upload a local file, global file path, or URL into the current session."""
+    """Upload a local file into the current session."""
     file_cmds.cmd_session_file_upload(_opts(ctx), source, path)
 
 
 @file_session_app.command("download")
 def file_session_download(
     ctx: typer.Context,
-    path: str = typer.Argument(..., help="Session file path."),
+    path: str = typer.Argument(..., help="Download filename, /downloads/name, or Browserbase download id."),
     output: Optional[str] = typer.Argument(None, help="Output path."),
 ):
-    """Download one file from the current session."""
+    """Download one Browserbase download from the current session."""
     file_cmds.cmd_session_file_download(_opts(ctx), path, output)
 
 
@@ -265,16 +273,16 @@ def file_input(ctx: typer.Context, ref: str, paths: list[str]):
 def file_global_list(
     json_out: bool = typer.Option(False, "--json", help="Emit JSON."),
 ):
-    """List global remote-browser files."""
+    """List global remote-browser files (unsupported on Browserbase)."""
     file_cmds.cmd_global_files_list(json_out)
 
 
 @file_global_app.command("upload")
 def file_global_upload(
-    source: str = typer.Argument(..., help="Local file or URL."),
-    path: Optional[str] = typer.Option(None, "--path", "-p", help="Remote storage path."),
+    source: str = typer.Argument(..., help="Ignored; unsupported on Browserbase."),
+    path: Optional[str] = typer.Option(None, "--path", "-p", help="Ignored; unsupported on Browserbase."),
 ):
-    """Upload a local file or URL into global storage."""
+    """Upload into global storage (unsupported on Browserbase)."""
     file_cmds.cmd_global_file_upload(source, path)
 
 
@@ -283,13 +291,13 @@ def file_global_download(
     path: str = typer.Argument(..., help="Global file path."),
     output: Optional[str] = typer.Argument(None, help="Output path."),
 ):
-    """Download one global file."""
+    """Download one global file (unsupported on Browserbase)."""
     file_cmds.cmd_global_file_download(path, output)
 
 
 @file_global_app.command("delete")
 def file_global_delete(path: str):
-    """Delete one global file."""
+    """Delete one global file (unsupported on Browserbase)."""
     file_cmds.cmd_global_file_delete(path)
 
 
@@ -316,11 +324,11 @@ def tab_select(ctx: typer.Context, index: int):
 @app.command("share")
 def share(
     ctx: typer.Context,
-    expiry: Optional[int] = typer.Option(None, "--expiry", "-e", help="Minutes (default 60)."),
+    expiry: Optional[int] = typer.Option(None, "--expiry", "-e", help="Minutes (default 120)."),
     view_only: bool = typer.Option(False, "--view-only", help="Disable take-control."),
     new: bool = typer.Option(False, "--new", help="Force a fresh session for this link."),
 ):
-    """Generate a remote browser access link with an expiry (default 60 min)."""
+    """Generate a remote browser access link with an expiry (default 120 min)."""
     share_cmd.cmd_share(_opts(ctx), expiry, view_only, new)
 
 
@@ -379,6 +387,12 @@ def proxy_locations(
 def proxy_disconnect(ctx: typer.Context):
     """Drop the session's location override (back to profile/default routing)."""
     proxy_cmds.cmd_proxy_disconnect(_opts(ctx))
+
+
+@proxy_app.command("current")
+def proxy_current(ctx: typer.Context):
+    """Show what proxy the current session is using."""
+    proxy_cmds.cmd_proxy_current(_opts(ctx))
 
 
 @proxy_app.command("status")

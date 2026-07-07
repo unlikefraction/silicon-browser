@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
+from ..browserbase_client import get_client
 from ..config import Options
 from ..output import console, fail, info, success, warn
-from ..profiles import delete_profile, list_profiles, normalize_context, save_context
+from ..profiles import delete_profile, list_profiles, save_browserbase_context_id
+from .proxy import describe_session_proxy
 from ..session import get_live_state
 from ..state import SessionState
-from ..steel_client import get_client
 
 
 def _fmt_local(dt: datetime) -> str:
@@ -24,14 +25,23 @@ def cmd_status(opts: Options) -> None:
     info(f"[bold]Session:[/bold] {opts.session}  ([dim]{state.session_id}[/dim])")
     if state.profile:
         info(f"  profile: {state.profile}")
+    if state.context_id:
+        info(f"  context: {state.context_id}")
     try:
-        remote = get_client().sessions.retrieve(state.session_id)
-        expires_at = remote.created_at + timedelta(milliseconds=remote.timeout)
-        info(f"  status:  {remote.status}")
-        info(f"  expires: {_fmt_local(expires_at)}")
-        info(f"  credits: {remote.credits_used}")
+        remote = get_client().get_session(state.session_id)
+        info(f"  status:  {remote.get('status', '-')}")
+        expires = str(remote.get("expiresAt") or state.expires_at or "")
+        try:
+            expires_at = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            info(f"  expires: {_fmt_local(expires_at)}")
+        except ValueError:
+            if expires:
+                info(f"  expires: {expires}")
+        if remote.get("proxyBytes") is not None:
+            info(f"  proxy bytes: {remote.get('proxyBytes')}")
     except Exception as exc:  # noqa: BLE001
-        warn(f"Could not reach Steel for live details: {exc}")
+        warn(f"Could not reach Browserbase for live details: {exc}")
+    info(f"  proxy:   {describe_session_proxy(state, opts.session).split(': ', 1)[1]}")
     info(f"  viewer:  {state.session_viewer_url}")
 
 
@@ -59,17 +69,18 @@ def cmd_profile_list(opts: Options) -> None:
 
 
 def cmd_profile_save(opts: Options, name: str) -> None:
-    """Capture the current session's context into a named profile."""
+    """Save the current session's Browserbase context id as a named profile."""
     state = get_live_state(opts.session)
     if state is None:
         fail(f"No active session named '{opts.session}' to save from.")
         return
-    try:
-        ctx = get_client().sessions.context(state.session_id)
-    except Exception as exc:  # noqa: BLE001
-        fail(f"Could not fetch session context: {exc}")
+    if not state.context_id:
+        fail(
+            "This session is not backed by a Browserbase context. Start a session "
+            "with `--profile <name>` so Browserbase can persist identity."
+        )
         return
-    save_context(name, normalize_context(ctx.model_dump(exclude_none=True)))
+    save_browserbase_context_id(name, state.context_id)
     success(f"Saved profile '{name}' from session '{opts.session}'.")
 
 

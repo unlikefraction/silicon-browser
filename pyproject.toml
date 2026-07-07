@@ -1,6 +1,6 @@
 [project]
 name = "silicon-browser"
-version = "0.2.0"
+version = "1.0.0"
 description = "Terminal-native cloud browser CLI for AI agents."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,7 +19,6 @@ dependencies = [
     "playwright>=1.61.0",
     "python-dotenv>=1.2.2",
     "rich>=15.0.0",
-    "steel-sdk>=0.19.0",
     "typer>=0.26.8",
 ]
 

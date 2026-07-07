@@ -36,8 +36,13 @@ def ensure_dirs() -> None:
 SILICON_BROWSER_API_KEY_ENV = "SILICON_BROWSER_API_KEY"
 SILICON_BROWSER_BASE_URL_ENV = "SILICON_BROWSER_BASE_URL"
 SILICON_BROWSER_CONNECT_URL_ENV = "SILICON_BROWSER_CONNECT_URL"
+SILICON_BROWSER_PROJECT_ID_ENV = "SILICON_BROWSER_PROJECT_ID"
 
-# Legacy provider-specific names remain supported for existing installs.
+BROWSERBASE_API_KEY_ENV = "BROWSERBASE_API_KEY"
+BROWSERBASE_BASE_URL_ENV = "BROWSERBASE_BASE_URL"
+BROWSERBASE_PROJECT_ID_ENV = "BROWSERBASE_PROJECT_ID"
+
+# Legacy Steel names remain for old session/connect-url compatibility only.
 STEEL_API_KEY_ENV = "STEEL_API_KEY"
 STEEL_BASE_URL_ENV = "STEEL_BASE_URL"
 STEEL_CONNECT_URL_ENV = "STEEL_CONNECT_URL"
@@ -52,7 +57,7 @@ class ConfigError(Exception):
 def get_api_key() -> str:
     key = os.environ.get(SILICON_BROWSER_API_KEY_ENV, "").strip()
     if not key:
-        key = os.environ.get(STEEL_API_KEY_ENV, "").strip()
+        key = os.environ.get(BROWSERBASE_API_KEY_ENV, "").strip()
     if not key:
         # On silicon boxes Glass holds the key; fetch it via .glass.json.
         from .glass import fetch_api_key_from_glass
@@ -64,8 +69,10 @@ def get_api_key() -> str:
     if not key:
         raise ConfigError(
             f"{SILICON_BROWSER_API_KEY_ENV} is not set. Run `silicon-browser login` to enter "
-            "and save your key (or set the env var / a .env file). On a silicon box, "
-            "run from a folder containing .glass.json so the key can be fetched from Glass."
+            "and save your Browserbase key (or set BROWSERBASE_API_KEY / a .env file). "
+            "On a silicon box, run from a folder containing .glass.json so the key "
+            "can be fetched from Glass. STEEL_API_KEY is no longer accepted for "
+            "Browserbase sessions."
         )
     return key
 
@@ -109,16 +116,25 @@ def get_base_url() -> str | None:
     """Override the provider API base URL. None = cloud."""
     return (
         os.environ.get(SILICON_BROWSER_BASE_URL_ENV, "").strip()
-        or os.environ.get(STEEL_BASE_URL_ENV, "").strip()
+        or os.environ.get(BROWSERBASE_BASE_URL_ENV, "").strip()
         or None
     )
 
 
 def get_connect_url() -> str | None:
-    """Override the CDP connect host. None = cloud."""
+    """Legacy override for Steel/self-hosted CDP hosts. None = provider URL."""
     return (
         os.environ.get(SILICON_BROWSER_CONNECT_URL_ENV, "").strip()
         or os.environ.get(STEEL_CONNECT_URL_ENV, "").strip()
+        or None
+    )
+
+
+def get_project_id() -> str | None:
+    """Optional Browserbase project id; Browserbase can infer it from the key."""
+    return (
+        os.environ.get(SILICON_BROWSER_PROJECT_ID_ENV, "").strip()
+        or os.environ.get(BROWSERBASE_PROJECT_ID_ENV, "").strip()
         or None
     )
 
@@ -131,9 +147,8 @@ class Options:
     profile: str | None = None
     incognito: bool = False
     proxy: str | None = None
-    # Proxy location "country[-state][-city]". With --profile on a profile that
-    # has no pinned location yet, this pins it permanently; otherwise it applies
-    # to the created session only.
+    # Session-scoped proxy location "country[-state][-city]"; profile-pinned
+    # proxy locations are managed via `silicon-browser proxy set-location`.
     location: str | None = None
     user_agent: str | None = None
     solve_captcha: bool = False

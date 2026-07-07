@@ -1,10 +1,11 @@
 """Lightweight persistent identities ("profiles").
 
-A profile is a saved Steel *session context* — cookies, local/session storage and
-IndexedDB — stored at ``~/.silicon-browser/profiles/<name>.json``. Passing
-``--profile work`` reuses that context on the next session, and ``close`` (or
-``profile save``) writes the current context back. This gives the original
-silicon-browser's "persistent identity" without uploading user-data dirs.
+For Browserbase, a profile is a local name for a Browserbase Context ID. The
+context stores the browser user-data directory provider-side so cookies,
+localStorage, IndexedDB, and login state can be reused across sessions.
+
+Older local Steel context JSON is still readable by the pure helpers below, but
+new sessions use Browserbase contexts.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from .config import HOME_DIR
 
 _PROFILES_DIR = HOME_DIR / "profiles"
 _SAFE = re.compile(r"[^a-zA-Z0-9._-]")
+_PROVIDER = "browserbase"
+_CONTEXT_ID_KEY = "browserbase_context_id"
 
 
 def _path(name: str) -> Path:
@@ -32,19 +35,18 @@ _STORAGE_KEYS = ("local_storage", "session_storage")
 
 
 def _as_origin(key: str) -> str:
-    """Steel captures storage keyed by bare host but restores by full origin."""
+    """Normalize storage keys from bare hosts to full origins."""
     if "://" in key:
         return key
     return f"https://{key}"
 
 
 def normalize_context(raw: dict[str, Any]) -> dict[str, Any]:
-    """Make a captured Steel context safe to pass back into session create.
+    """Make an older captured context safe for local storage.
 
     - Drops the camelCase alias duplicates the SDK echoes.
     - Rewrites localStorage/sessionStorage origin keys from bare host
-      (``example.com``) to a full origin (``https://example.com``), which is the
-      form Steel requires on restore.
+      (``example.com``) to a full origin (``https://example.com``).
     """
     out: dict[str, Any] = {k: raw[k] for k in _CONTEXT_KEYS if raw.get(k)}
     for sk in _STORAGE_KEYS:
@@ -68,6 +70,34 @@ def load_context(name: str) -> dict[str, Any] | None:
 def save_context(name: str, context: dict[str, Any]) -> None:
     _PROFILES_DIR.mkdir(parents=True, exist_ok=True)
     _path(name).write_text(json.dumps(context, indent=2))
+
+
+def load_browserbase_context_id(name: str) -> str | None:
+    """Return the Browserbase context id linked to a local profile name."""
+    raw = load_context(name)
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("provider") != _PROVIDER:
+        return None
+    context_id = str(raw.get(_CONTEXT_ID_KEY) or "").strip()
+    return context_id or None
+
+
+def save_browserbase_context_id(name: str, context_id: str) -> None:
+    """Persist a Browserbase context id under a local profile name."""
+    save_context(
+        name,
+        {
+            "provider": _PROVIDER,
+            _CONTEXT_ID_KEY: context_id,
+        },
+    )
+
+
+def has_legacy_context(name: str) -> bool:
+    """Whether a profile file exists but is not a Browserbase context mapping."""
+    raw = load_context(name)
+    return isinstance(raw, dict) and raw.get("provider") != _PROVIDER
 
 
 def list_profiles() -> list[str]:

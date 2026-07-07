@@ -1,4 +1,4 @@
-"""Steel Files API commands: session files, global files, and file inputs."""
+"""Browserbase session file commands and file inputs."""
 
 from __future__ import annotations
 
@@ -9,18 +9,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse
 
-import httpx
 from rich.table import Table
 
-from ..config import Options, get_api_key
+from ..browserbase_client import BrowserbaseError, get_client
+from ..config import Options
 from ..output import console, fail, info, success
 from ..refs import RefError, resolve
 from ..session import get_live_state
-from ..steel_client import get_client
 from ._common import page_for
 
 
 DOWNLOADS_DIR = Path.cwd()
+UPLOADS_DIR = "/tmp/uploads"
 
 
 def _session_state_or_fail(opts: Options):
@@ -33,23 +33,19 @@ def _session_state_or_fail(opts: Options):
     return state
 
 
-def _base_url() -> str:
-    return str(get_client().base_url).rstrip("/")
-
-
-def _headers() -> dict[str, str]:
-    return {"steel-api-key": get_api_key()}
-
-
 def _is_url(source: str) -> bool:
     parsed = urlparse(source)
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
 def _relative_file_path(path: str) -> str:
-    """Return the Files API relative path for a listed/global/session path."""
+    """Return the relative filename for tracked upload/download paths."""
     p = path.strip()
-    if p.startswith("/files/"):
+    if p.startswith(f"{UPLOADS_DIR}/"):
+        p = p[len(f"{UPLOADS_DIR}/") :]
+    elif p.startswith("uploads/"):
+        p = p[len("uploads/") :]
+    elif p.startswith("/files/"):
         p = p[len("/files/") :]
     elif p.startswith("files/"):
         p = p[len("files/") :]
@@ -59,11 +55,13 @@ def _relative_file_path(path: str) -> str:
 def _session_file_path(path: str) -> str:
     """Return a browser-VM path usable with file inputs."""
     p = path.strip()
-    if p.startswith("/files/"):
+    if p.startswith(f"{UPLOADS_DIR}/"):
         return p
-    if p.startswith("files/"):
-        return "/" + p
-    return "/files/" + p.lstrip("/")
+    if p.startswith("uploads/"):
+        return f"/tmp/{p}"
+    if p.startswith("/files/") or p.startswith("files/"):
+        p = _relative_file_path(p)
+    return f"{UPLOADS_DIR}/" + p.lstrip("/")
 
 
 def _url_path(path: str) -> str:
@@ -149,87 +147,84 @@ def _print_files(files_obj: Any, as_json: bool) -> None:
     console.print(table)
 
 
-def _raise_http_failure(exc: httpx.HTTPError) -> None:
-    if isinstance(exc, httpx.HTTPStatusError):
-        detail = exc.response.text.strip()
-        msg = f"Steel Files API returned {exc.response.status_code}"
-        if detail:
-            msg += f": {detail}"
-        fail(msg)
-    fail(f"Steel Files API request failed: {exc}")
+def _download_rows(session_id: str) -> list[dict[str, Any]]:
+    downloads = get_client().list_downloads(session_id)
+    rows: list[dict[str, Any]] = []
+    for item in downloads:
+        filename = str(item.get("filename") or item.get("id") or "download")
+        rows.append(
+            {
+                "path": f"/downloads/{filename}",
+                "id": item.get("id"),
+                "size": item.get("size"),
+                "lastModified": item.get("createdAt"),
+            }
+        )
+    return rows
 
 
-def _upload(
-    endpoint: str,
+def _find_download(session_id: str, remote_path: str) -> dict[str, Any] | None:
+    needle = remote_path.strip()
+    if needle.startswith("/downloads/"):
+        needle = needle[len("/downloads/") :]
+    if needle.startswith("downloads/"):
+        needle = needle[len("downloads/") :]
+    needle_name = Path(needle).name
+    for item in get_client().list_downloads(session_id):
+        if needle and needle == str(item.get("id") or ""):
+            return item
+        if needle_name and needle_name == str(item.get("filename") or ""):
+            return item
+    return None
+
+
+def _upload_session_file(
+    session_id: str,
     source: str,
     remote_path: str | None,
 ) -> dict[str, Any]:
-    """Upload local bytes, an absolute URL, or a global file path via multipart."""
+    """Upload local bytes into a Browserbase session."""
     local = Path(source).expanduser()
-    opened = None
+    if _is_url(source):
+        fail("Browserbase session uploads require a local file path; URL uploads are not supported.")
+    if not local.exists():
+        fail(f"Upload source does not exist: {local}")
+    if not local.is_file():
+        fail(f"Upload source is not a file: {local}")
+    filename = Path(remote_path).name if remote_path else local.name
+    if not filename:
+        fail("Remote upload path must include a filename.")
     try:
-        multipart: dict[str, Any] = {}
-        if local.exists():
-            if not local.is_file():
-                fail(f"Upload source is not a file: {local}")
-            opened = local.open("rb")
-            multipart["file"] = (local.name, opened)
-        else:
-            # Steel accepts an absolute URL or a global file path string here.
-            multipart["file"] = (None, source)
-            if not _is_url(source) and not source.strip():
-                fail("Upload source cannot be empty.")
-        if remote_path:
-            multipart["path"] = (None, remote_path)
-        response = httpx.post(
-            endpoint,
-            headers=_headers(),
-            files=multipart,
-            timeout=120,
-        )
-        response.raise_for_status()
-        return response.json()
-    except httpx.HTTPError as exc:
-        _raise_http_failure(exc)
-        raise AssertionError("unreachable")
-    finally:
-        if opened is not None:
-            opened.close()
-
-
-def _download(endpoint: str, output_path: Path) -> None:
-    try:
-        with httpx.stream("GET", endpoint, headers=_headers(), timeout=120) as response:
-            response.raise_for_status()
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with output_path.open("wb") as fh:
-                for chunk in response.iter_bytes():
-                    fh.write(chunk)
-    except httpx.HTTPError as exc:
-        _raise_http_failure(exc)
-
-
-def _delete(endpoint: str) -> None:
-    try:
-        response = httpx.delete(endpoint, headers=_headers(), timeout=60)
-        response.raise_for_status()
-    except httpx.HTTPError as exc:
-        _raise_http_failure(exc)
+        get_client().upload_session_file(session_id, local, filename=filename)
+    except BrowserbaseError as exc:
+        fail(str(exc))
+    remote = f"{UPLOADS_DIR}/{filename}"
+    stat = local.stat()
+    return {
+        "path": remote,
+        "size": stat.st_size,
+        "lastModified": datetime.fromtimestamp(stat.st_mtime).astimezone().isoformat(),
+    }
 
 
 def cmd_session_files_list(opts: Options, as_json: bool) -> None:
     state = _session_state_or_fail(opts)
-    files = get_client().sessions.files.list(state.session_id)
-    _print_files(files, as_json)
+    try:
+        rows = [*state.uploaded_files, *_download_rows(state.session_id)]
+    except BrowserbaseError as exc:
+        fail(str(exc))
+        return
+    _print_files(rows, as_json)
 
 
 def cmd_session_file_upload(opts: Options, source: str, path: str | None) -> None:
     state = _session_state_or_fail(opts)
-    uploaded = _upload(
-        f"{_base_url()}/v1/sessions/{state.session_id}/files",
-        source,
-        path,
-    )
+    uploaded = _upload_session_file(state.session_id, source, path)
+    state.uploaded_files = [
+        item for item in state.uploaded_files if item.get("path") != uploaded.get("path")
+    ]
+    state.uploaded_files.append(uploaded)
+    state.save()
     _print_file(uploaded)
     info("  use with file input: " + _session_file_path(str(uploaded.get("path", ""))))
 
@@ -240,52 +235,63 @@ def cmd_session_file_download(
     output: str | None,
 ) -> None:
     state = _session_state_or_fail(opts)
-    out_path = Path(output).expanduser() if output else _default_output_path(remote_path)
-    _download(
-        f"{_base_url()}/v1/sessions/{state.session_id}/files/{_url_path(remote_path)}",
-        out_path,
-    )
+    try:
+        download = _find_download(state.session_id, remote_path)
+        if not download:
+            fail(f"No Browserbase download found for '{remote_path}'.")
+            return
+        filename = str(download.get("filename") or download.get("id") or "download")
+        out_path = Path(output).expanduser() if output else _default_output_path(filename)
+        get_client().download_file(str(download["id"]), out_path)
+    except BrowserbaseError as exc:
+        fail(str(exc))
+        return
     success(f"Downloaded [bold]{remote_path}[/bold] → [bold]{out_path}[/bold]")
 
 
 def cmd_session_file_archive(opts: Options, output: str | None) -> None:
     state = _session_state_or_fail(opts)
     out_path = Path(output).expanduser() if output else Path(f"{opts.session}-files.zip")
-    _download(f"{_base_url()}/v1/sessions/{state.session_id}/files.zip", out_path)
+    try:
+        get_client().download_session_archive(state.session_id, out_path)
+    except BrowserbaseError as exc:
+        fail(str(exc))
     success(f"Downloaded session archive → [bold]{out_path}[/bold]")
 
 
 def cmd_session_file_delete(opts: Options, remote_path: str) -> None:
     state = _session_state_or_fail(opts)
-    _delete(f"{_base_url()}/v1/sessions/{state.session_id}/files/{_url_path(remote_path)}")
-    success(f"Deleted [bold]{remote_path}[/bold] from session '{opts.session}'.")
+    path = _session_file_path(remote_path)
+    before = len(state.uploaded_files)
+    state.uploaded_files = [item for item in state.uploaded_files if item.get("path") != path]
+    state.save()
+    if len(state.uploaded_files) == before:
+        info(f"No tracked upload [bold]{remote_path}[/bold] in session '{opts.session}'.")
+    else:
+        success(f"Forgot tracked upload [bold]{remote_path}[/bold] from session '{opts.session}'.")
 
 
 def cmd_session_files_clear(opts: Options) -> None:
     state = _session_state_or_fail(opts)
-    _delete(f"{_base_url()}/v1/sessions/{state.session_id}/files")
-    success(f"Deleted all files from session '{opts.session}'.")
+    state.uploaded_files = []
+    state.save()
+    success(f"Cleared tracked uploads for session '{opts.session}'.")
 
 
 def cmd_global_files_list(as_json: bool) -> None:
-    files = get_client().files.list()
-    _print_files(files, as_json)
+    fail("Browserbase does not provide provider-global file storage.")
 
 
 def cmd_global_file_upload(source: str, path: str | None) -> None:
-    uploaded = _upload(f"{_base_url()}/v1/files", source, path)
-    _print_file(uploaded)
+    fail("Browserbase does not provide provider-global file storage.")
 
 
 def cmd_global_file_download(remote_path: str, output: str | None) -> None:
-    out_path = Path(output).expanduser() if output else _default_output_path(remote_path)
-    _download(f"{_base_url()}/v1/files/{_url_path(remote_path)}", out_path)
-    success(f"Downloaded [bold]{remote_path}[/bold] → [bold]{out_path}[/bold]")
+    fail("Browserbase does not provide provider-global file storage.")
 
 
 def cmd_global_file_delete(remote_path: str) -> None:
-    _delete(f"{_base_url()}/v1/files/{_url_path(remote_path)}")
-    success(f"Deleted [bold]{remote_path}[/bold] from global storage.")
+    fail("Browserbase does not provide provider-global file storage.")
 
 
 def cmd_file_input(opts: Options, ref: str, paths: list[str]) -> None:

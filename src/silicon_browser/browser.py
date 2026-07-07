@@ -1,9 +1,9 @@
-"""Playwright connection over Steel's remote CDP endpoint.
+"""Playwright connection over the provider's remote CDP endpoint.
 
-Every command opens a short-lived CDP connection to the (already running) Steel
-browser, does its work, persists any state changes, and disconnects. Closing the
-Playwright connection does **not** end the Steel session — that only happens on
-an explicit ``close``/``release`` or when the session timeout elapses.
+Every command opens a short-lived CDP connection to the already running cloud
+browser, does its work, persists any state changes, and disconnects. Browserbase
+sessions are created with keep-alive enabled, so disconnecting does not end the
+session; explicit ``close``/``release`` or timeout does.
 """
 
 from __future__ import annotations
@@ -34,6 +34,9 @@ class Connection:
 
 
 def _cdp_url(state: SessionState) -> str:
+    if state.provider == "browserbase":
+        return state.websocket_url
+
     key = get_api_key()
     base = state.websocket_url
     override = get_connect_url()
@@ -71,7 +74,7 @@ def connect(state: SessionState) -> Iterator[Connection]:
             browser = p.chromium.connect_over_cdp(_cdp_url(state))
         except Exception as exc:  # noqa: BLE001
             raise BrowserError(
-                f"Could not connect to the Steel session ({state.session_id}). "
+                f"Could not connect to the browser session ({state.session_id}). "
                 "It may have expired — run `silicon-browser open <url>` to start a "
                 f"new one.\n  underlying error: {exc}"
             ) from exc
