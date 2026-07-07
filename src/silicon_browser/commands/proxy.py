@@ -24,10 +24,10 @@ from ..session import swap_session_proxy
 from ..state import SessionState
 
 
-def cmd_proxy_connect(opts: Options, location_spec: str) -> None:
+def cmd_proxy_connect(opts: Options, location_spec: str, any_city: bool = False) -> None:
     """Route the current session through a location (this session only)."""
     try:
-        location = parse_location(location_spec)
+        location = parse_location(location_spec, allow_unknown_city=any_city)
         had_session = SessionState.load(opts.session) is not None
         st = swap_session_proxy(opts, location)
     except (ProxyError, GlassError) as exc:
@@ -64,7 +64,7 @@ def cmd_proxy_disconnect(opts: Options) -> None:
         success("Override dropped; session now runs without a proxy.")
 
 
-def cmd_proxy_set_location(opts: Options, location_spec: str | None, clear: bool) -> None:
+def cmd_proxy_set_location(opts: Options, location_spec: str | None, clear: bool, any_city: bool = False) -> None:
     """Set the location of this silicon's assigned browser profile.
 
     The location follows the profile, so it applies to every silicon that
@@ -82,7 +82,7 @@ def cmd_proxy_set_location(opts: Options, location_spec: str | None, clear: bool
         fail("Give a location (e.g. `proxy set-location in-mumbai`) or --clear.")
         return
     try:
-        location = parse_location(location_spec)
+        location = parse_location(location_spec, allow_unknown_city=any_city)
         entry = set_assigned_profile_location(location)
     except (ProxyError, GlassError) as exc:
         fail(str(exc))
@@ -95,7 +95,7 @@ def cmd_proxy_set_location(opts: Options, location_spec: str | None, clear: bool
     )
 
 
-def cmd_proxy_set_default(opts: Options, location_spec: str | None, clear: bool) -> None:
+def cmd_proxy_set_default(opts: Options, location_spec: str | None, clear: bool, any_city: bool = False) -> None:
     """Permanently set (or clear) the team default proxy location."""
     if clear:
         try:
@@ -109,7 +109,7 @@ def cmd_proxy_set_default(opts: Options, location_spec: str | None, clear: bool)
         fail("Give a location (e.g. `proxy set-default us-ny-newyork`) or --clear.")
         return
     try:
-        location = parse_location(location_spec)
+        location = parse_location(location_spec, allow_unknown_city=any_city)
         set_default_location(location)
     except (ProxyError, GlassError) as exc:
         fail(str(exc))
@@ -119,6 +119,31 @@ def cmd_proxy_set_default(opts: Options, location_spec: str | None, clear: bool)
         f"Default proxy location set to [bold]{location}[/bold] (saved to {scope}). "
         "Applies to profile-less sessions; live ones keep their proxy until closed."
     )
+
+
+def cmd_proxy_locations(opts: Options, country: str | None) -> None:
+    """List valid location tokens (countries, or one country's cities)."""
+    from .. import locations as loc
+
+    if country:
+        code = country.strip().lower()
+        if not loc.is_country(code):
+            fail(f"'{code}' is not a known country. Run `proxy locations` for the list.")
+            return
+        cities = loc.known_cities(code)
+        info(f"[bold]{loc.country_name(code)}[/bold] ({code})")
+        if cities:
+            info(f"  country-wide: [cyan]{code}[/cyan]")
+            for c in cities:
+                info(f"  [cyan]{code}-{c}[/cyan]")
+        else:
+            info(f"  [cyan]{code}[/cyan]  [dim](no cities listed; country-wide only)[/dim]")
+        return
+    info("[bold]Countries[/bold] (use `proxy locations <code>` for a country's cities):")
+    for code in sorted(loc.GEO_COUNTRIES):
+        ncity = len(loc.known_cities(code))
+        suffix = f"  [dim]{ncity} cities[/dim]" if ncity else ""
+        info(f"  [cyan]{code}[/cyan]  {loc.country_name(code)}{suffix}")
 
 
 def cmd_proxy_status(opts: Options) -> None:

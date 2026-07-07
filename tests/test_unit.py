@@ -518,3 +518,36 @@ def test_session_state_proxy_fields_roundtrip():
     path.write_text(json.dumps(raw))
     legacy = SessionState.load("s")
     assert legacy is not None and legacy.proxy_location == ""
+
+
+def test_parse_location_validates_country_and_city():
+    from silicon_browser.proxy import ProxyError, parse_location
+
+    # Valid: known country + known city.
+    assert str(parse_location("in-mumbai")) == "in-mumbai"
+    assert str(parse_location("in-bengaluru")) == "in-bengaluru"
+    assert str(parse_location("in")) == "in"  # country-only always fine
+
+    # Unknown country -> rejected.
+    with pytest.raises(ProxyError, match="not a known country"):
+        parse_location("xx-somewhere")
+
+    # Unknown city (in-una) -> rejected with a helpful message.
+    with pytest.raises(ProxyError, match="isn't a known Bright Data city"):
+        parse_location("in-una")
+    # bangalore (wrong spelling) is caught too.
+    with pytest.raises(ProxyError, match="isn't a known Bright Data city"):
+        parse_location("in-bangalore")
+
+    # --any-city bypass allows an uncurated city.
+    assert str(parse_location("in-una", allow_unknown_city=True)) == "in-una"
+
+
+def test_cli_dataset_matches_glass_snapshot():
+    # Guards against the CLI dataset silently drifting from a sane baseline.
+    from silicon_browser import locations
+
+    assert locations.is_country("in") and locations.is_country("us")
+    assert "bengaluru" in locations.known_cities("in")
+    assert "bangalore" not in locations.known_cities("in")
+    assert locations.country_name("in") == "India"

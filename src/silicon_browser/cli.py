@@ -360,9 +360,19 @@ def profile_delete(ctx: typer.Context, name: str):
 def proxy_connect(
     ctx: typer.Context,
     location: str = typer.Argument(..., help="country[-state][-city], e.g. de or us-ny-newyork."),
+    any_city: bool = typer.Option(False, "--any-city", help="Allow a city not in the known list."),
 ):
     """Route the current session through a location, vpn-style (this session only)."""
-    proxy_cmds.cmd_proxy_connect(_opts(ctx), location)
+    proxy_cmds.cmd_proxy_connect(_opts(ctx), location, any_city)
+
+
+@proxy_app.command("locations")
+def proxy_locations(
+    ctx: typer.Context,
+    country: Optional[str] = typer.Argument(None, help="Country code to list its cities (e.g. in)."),
+):
+    """List valid proxy locations (countries, or one country's cities)."""
+    proxy_cmds.cmd_proxy_locations(_opts(ctx), country)
 
 
 @proxy_app.command("disconnect")
@@ -382,10 +392,11 @@ def proxy_set_location(
     ctx: typer.Context,
     location: Optional[str] = typer.Argument(None, help="country[-state][-city], e.g. in-mumbai."),
     clear: bool = typer.Option(False, "--clear", help="Clear the profile's location."),
+    any_city: bool = typer.Option(False, "--any-city", help="Allow a city not in the known list."),
 ):
     """Set the location of this silicon's assigned browser profile (applies to
     every silicon that shares the profile)."""
-    proxy_cmds.cmd_proxy_set_location(_opts(ctx), location, clear)
+    proxy_cmds.cmd_proxy_set_location(_opts(ctx), location, clear, any_city)
 
 
 @proxy_app.command("set-default")
@@ -393,9 +404,10 @@ def proxy_set_default(
     ctx: typer.Context,
     location: Optional[str] = typer.Argument(None, help="country[-state][-city]."),
     clear: bool = typer.Option(False, "--clear", help="Remove the default location."),
+    any_city: bool = typer.Option(False, "--any-city", help="Allow a city not in the known list."),
 ):
     """Permanently set the team default proxy location (profile-less sessions)."""
-    proxy_cmds.cmd_proxy_set_default(_opts(ctx), location, clear)
+    proxy_cmds.cmd_proxy_set_default(_opts(ctx), location, clear, any_city)
 
 
 def run() -> None:

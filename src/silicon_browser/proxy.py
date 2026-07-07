@@ -65,7 +65,7 @@ class Location:
         )
 
 
-def parse_location(spec: str) -> Location:
+def parse_location(spec: str, *, allow_unknown_city: bool = False) -> Location:
     """Parse ``country[-state][-city]`` (e.g. ``us``, ``us-ny-newyork``).
 
     A two-letter token after the country is a state code; a longer token is a
@@ -97,6 +97,27 @@ def parse_location(spec: str) -> Location:
                 f"Too many parts in location '{spec}'. "
                 "Expected country[-state][-city], e.g. us-ny-newyork."
             )
+
+    # Validate against the known dataset so Bright Data doesn't silently fail
+    # on a country/city it has no peers for.
+    from . import locations as _loc
+
+    if not _loc.is_country(country):
+        raise ProxyError(
+            f"'{country}' is not a known country. Run `silicon-browser proxy "
+            "locations` to see valid countries."
+        )
+    if city and not allow_unknown_city and city not in _loc.known_cities(country):
+        cities = _loc.known_cities(country)
+        hint = (", ".join(cities[:12]) + ("…" if len(cities) > 12 else "")) if cities else "(none listed)"
+        raise ProxyError(
+            f"'{city}' isn't a known Bright Data city for '{country}' "
+            f"({_loc.country_name(country)}). Bright Data may have no peers there "
+            "and the session would fail to route.\n"
+            f"  Known cities: {hint}\n"
+            f"  Or use country-only '{country}', or pass --any-city to try it anyway."
+        )
+
     return Location(country=country, state=state, city=city)
 
 
