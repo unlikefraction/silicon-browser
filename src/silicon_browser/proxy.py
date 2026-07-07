@@ -103,19 +103,22 @@ def parse_location(spec: str, *, allow_unknown_city: bool = False) -> Location:
     from . import locations as _loc
 
     if not _loc.is_country(country):
+        valid = ", ".join(
+            f"{code} ({_loc.country_name(code)})" for code in sorted(_loc.GEO_COUNTRIES)
+        )
         raise ProxyError(
-            f"'{country}' is not a known country. Run `silicon-browser proxy "
-            "locations` to see valid countries."
+            f"'{country}' is not a known country.\n"
+            f"  Valid countries: {valid}"
         )
     if city and not allow_unknown_city and city not in _loc.known_cities(country):
         cities = _loc.known_cities(country)
-        hint = (", ".join(cities[:12]) + ("…" if len(cities) > 12 else "")) if cities else "(none listed)"
+        listed = ", ".join(f"{country}-{c}" for c in cities) if cities else "(none listed)"
         raise ProxyError(
             f"'{city}' isn't a known Bright Data city for '{country}' "
             f"({_loc.country_name(country)}). Bright Data may have no peers there "
             "and the session would fail to route.\n"
-            f"  Known cities: {hint}\n"
-            f"  Or use country-only '{country}', or pass --any-city to try it anyway."
+            f"  Valid options for '{country}': {country} (country-wide), {listed}\n"
+            f"  Or pass --any-city to try '{spec}' anyway."
         )
 
     return Location(country=country, state=state, city=city)
