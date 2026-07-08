@@ -239,6 +239,20 @@ def test_share_url_adds_interaction_params(monkeypatch):
     )
 
 
+def test_share_without_existing_session_requires_new(monkeypatch):
+    from silicon_browser.config import Options
+    from silicon_browser.commands import share
+
+    created = []
+    monkeypatch.setattr(share, "get_live_state", lambda _name: None)
+    monkeypatch.setattr(share, "create_session", lambda *args, **kwargs: created.append(1))
+
+    with pytest.raises(SystemExit):
+        share.cmd_share(Options(session="missing"), None, False, False)
+
+    assert created == []
+
+
 def test_build_create_kwargs():
     from silicon_browser.config import Options
     from silicon_browser.session import _build_create_kwargs

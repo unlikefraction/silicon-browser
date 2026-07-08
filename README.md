@@ -143,10 +143,10 @@ Provider-global file storage is not available on Browserbase.
 Generate a shareable link to watch — or take control of — the live cloud browser:
 
 ```bash
-silicon-browser share                      # interactive link, expires in 120 min
+silicon-browser share                      # current session link, expires in 120 min
 silicon-browser share --expiry 30          # custom expiry (minutes)
 silicon-browser share --view-only          # watch only, no control
-silicon-browser share --new --expiry 120   # fresh session dedicated to the link
+silicon-browser share --new --expiry 120   # fresh blank session dedicated to the link
 ```
 
 The link's lifetime is the remote session timeout, so the expiry is enforced
@@ -160,6 +160,10 @@ working. The default is **120 minutes** (clamped to Browserbase's maximum if hig
 Because the provider fixes a session's timeout at creation, `share` on an *existing*
 session reports that session's real expiry; use `--new` to mint a fresh session
 with exactly the expiry you ask for.
+
+If there is no active local session, `share` fails instead of silently creating
+an `about:blank` link. Open a page first, or pass `--new` when you explicitly
+want a fresh blank shared browser.
 
 ## Profiles
 

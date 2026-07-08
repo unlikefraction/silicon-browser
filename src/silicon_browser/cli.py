@@ -326,7 +326,7 @@ def share(
     ctx: typer.Context,
     expiry: Optional[int] = typer.Option(None, "--expiry", "-e", help="Minutes (default 120)."),
     view_only: bool = typer.Option(False, "--view-only", help="Disable take-control."),
-    new: bool = typer.Option(False, "--new", help="Force a fresh session for this link."),
+    new: bool = typer.Option(False, "--new", help="Create a fresh blank session for this link."),
 ):
     """Generate a remote browser access link with an expiry (default 120 min)."""
     share_cmd.cmd_share(_opts(ctx), expiry, view_only, new)

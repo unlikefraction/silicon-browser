@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from ..browserbase_client import get_client
 from ..config import Options
-from ..output import console, info, success, warn
+from ..output import console, fail, info, success, warn
 from ..session import create_session, get_live_state
 from ..viewer import build_session_viewer_url
 
@@ -76,7 +76,7 @@ def cmd_share(
             datetime.now(timezone.utc)
             + timedelta(milliseconds=state.timeout_ms or expiry * 60_000)
         )
-    else:
+    elif new:
         state = create_session(
             opts, timeout_ms=expiry * 60 * 1000, warn_on_clamp=True
         )
@@ -86,6 +86,11 @@ def cmd_share(
         expires_at = _parse_dt(state.expires_at) or (
             datetime.now(timezone.utc)
             + timedelta(milliseconds=state.timeout_ms or expiry * 60_000)
+        )
+    else:
+        fail(
+            f"No active session named '{opts.session}' to share. "
+            "Open a page first, or pass --new to create a fresh blank shared session."
         )
 
     link = _share_url(state.session_id, interactive=not view_only)
