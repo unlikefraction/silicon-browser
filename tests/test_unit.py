@@ -274,6 +274,22 @@ def test_profile_roundtrip():
     assert profiles.delete_profile("p1") is False
 
 
+def test_profile_context_prefers_glass_assigned(monkeypatch):
+    from silicon_browser import profiles, proxy_config
+    from silicon_browser.session import _profile_context_id
+
+    # The local profile already has its own context…
+    profiles.save_browserbase_context_id("silicon", "ctx_local")
+    # …but Glass assigned a team context: it wins and is saved locally.
+    monkeypatch.setattr(proxy_config, "assigned_browserbase_context_id", lambda: "ctx_team")
+    assert _profile_context_id("silicon") == "ctx_team"
+    assert profiles.load_browserbase_context_id("silicon") == "ctx_team"
+
+    # No assignment → the saved local id is used as before.
+    monkeypatch.setattr(proxy_config, "assigned_browserbase_context_id", lambda: "")
+    assert _profile_context_id("silicon") == "ctx_team"
+
+
 def test_interactive_url():
     from silicon_browser.commands.share import _interactive_url
 
@@ -607,7 +623,7 @@ def test_resolve_precedence_profile_over_default(_standalone, monkeypatch):
     # Craft a resolved config as Glass would return it.
     cfg = ProxyConfig(
         default=Location("de"),
-        assigned=AssignedProfile("p1", "team-browser", Location("in", city="mumbai"), "stick1"),
+        assigned=AssignedProfile("p1", "team-browser", location=Location("in", city="mumbai"), session_id="stick1"),
     )
     monkeypatch.setattr(proxy_config, "load_config", lambda: cfg)
 
@@ -638,7 +654,7 @@ def test_resolve_falls_back_to_default(_standalone, monkeypatch):
     from silicon_browser.proxy_config import AssignedProfile
     monkeypatch.setattr(proxy_config, "load_config",
                         lambda: ProxyConfig(default=Location("de"),
-                                            assigned=AssignedProfile("p1", "x", None, "")))
+                                            assigned=AssignedProfile("p1", "x", location=None, session_id="")))
     assert proxy_config.resolve_for_session().source == "default"
 
     # Nothing configured -> no proxy.

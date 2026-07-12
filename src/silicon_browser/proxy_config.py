@@ -47,10 +47,16 @@ _CACHE_FILE = HOME_DIR / "proxy-cache.json"  # last successful Glass fetch
 
 @dataclass
 class AssignedProfile:
-    """This silicon's assigned browser profile and its (optional) location."""
+    """This silicon's assigned browser profile and its (optional) location.
+
+    ``provider`` records which provider minted ``profile_id``; when it is
+    ``"browserbase"`` the id is a Browserbase context id this install adopts
+    for its persistent sessions.
+    """
 
     profile_id: str
     name: str = ""
+    provider: str = ""
     location: Location | None = None
     session_id: str = ""
 
@@ -73,6 +79,7 @@ class ProxyConfig:
             assigned = {
                 "profile_id": self.assigned.profile_id,
                 "name": self.assigned.name,
+                "provider": self.assigned.provider,
                 "location": self.assigned.location.as_dict() if self.assigned.location else None,
                 "session_id": self.assigned.session_id,
             }
@@ -90,6 +97,7 @@ class ProxyConfig:
             assigned = AssignedProfile(
                 profile_id=str(raw.get("profile_id") or ""),
                 name=str(raw.get("name") or ""),
+                provider=str(raw.get("provider") or ""),
                 location=Location.from_dict(raw.get("location") or {}),
                 session_id=str(raw.get("session_id") or ""),
             )
@@ -180,6 +188,28 @@ def clear_assigned_profile_location() -> None:
         )
     glass_request("DELETE", f"{BROWSER_PROXY_PATH}/profile")
     _refresh_cache_best_effort()
+
+
+def assigned_browserbase_context_id() -> str:
+    """The Browserbase context id Glass assigned to this silicon, or ``""``.
+
+    Glass-managed installs only. Falls back to the cached config when Glass is
+    unreachable and never raises: adopting the team profile is best-effort and
+    must not add a hard Glass dependency to session creation (the fail-closed
+    proxy check in :func:`resolve_for_session` still runs separately).
+    """
+    if not is_glass_managed():
+        return ""
+    config: ProxyConfig | None
+    try:
+        config = load_config()
+    except GlassError:
+        config = load_cached_config()
+    if config is None or config.assigned is None:
+        return ""
+    if config.assigned.provider != "browserbase":
+        return ""
+    return config.assigned.profile_id.strip()
 
 
 def _refresh_cache_best_effort() -> None:

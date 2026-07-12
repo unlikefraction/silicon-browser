@@ -58,7 +58,14 @@ def _external_proxy(proxy_url: str) -> dict:
 
 
 def _profile_context_id(profile: str | None) -> str | None:
-    """Return or create the Browserbase context id backing a local profile."""
+    """Return or create the Browserbase context id backing a local profile.
+
+    On Glass-managed installs the team-assigned context (created through the
+    Glass browser-profile setup flow) takes precedence over a locally-minted
+    one, so silicons browse with the identity the operator signed in there.
+    The adopted id is saved locally for offline reuse; the superseded local
+    context is left untouched provider-side.
+    """
     if not profile:
         return None
 
@@ -66,8 +73,14 @@ def _profile_context_id(profile: str | None) -> str | None:
         load_browserbase_context_id,
         save_browserbase_context_id,
     )
+    from .proxy_config import assigned_browserbase_context_id
 
     context_id = load_browserbase_context_id(profile)
+    assigned = assigned_browserbase_context_id()
+    if assigned:
+        if assigned != context_id:
+            save_browserbase_context_id(profile, assigned)
+        return assigned
     if context_id:
         return context_id
 
