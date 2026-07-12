@@ -165,6 +165,16 @@ If there is no active local session, `share` fails instead of silently creating
 an `about:blank` link. Open a page first, or pass `--new` when you explicitly
 want a fresh blank shared browser.
 
+## Glass session archives
+
+On a Glass-managed Silicon, each Browserbase session is registered with Glass
+when it starts. Closing, replacing, timing out, or completing the session queues
+an asynchronous archive: Glass copies every recorded tab and HLS segment, the
+provider session metadata, browser logs, and downloaded files into private S3
+storage. Team operators can watch live sessions and replay completed sessions
+from the team's Browser page in Glass. Standalone installations continue to use
+Browserbase directly and do not attempt a Glass archive.
+
 ## Profiles
 
 A profile maps a local name to a Browserbase Context, so cookies, storage, and
@@ -191,6 +201,10 @@ silicon-browser proxy set-location us-ny  # assigned profile, shared by its sili
 silicon-browser proxy set-default de      # profile-less fallback
 ```
 
+If a configured proxy tunnel fails during browser startup or navigation,
+Silicon Browser warns and retries the open once in a replacement session without
+a proxy. That fallback session uses its direct IP.
+
 ## Configuration
 
 | Variable | Purpose |
@@ -199,7 +213,6 @@ silicon-browser proxy set-default de      # profile-less fallback
 | `SILICON_BROWSER_PROJECT_ID` / `BROWSERBASE_PROJECT_ID` | Optional Browserbase project id |
 | `SILICON_BROWSER_BASE_URL` / `BROWSERBASE_BASE_URL` | Override the Browserbase API base URL |
 | `SILICON_BROWSER_INTERFACE_URL` | Override the branded share-link host (default `https://browser.teamofsilicons.com`) |
-| `SILICON_BROWSER_CONNECT_URL` | Legacy CDP connect-host override for old sessions |
 | `SILICON_BROWSER_HOME` | State directory (default `~/.silicon-browser`) |
 
 `silicon-browser login` writes `SILICON_BROWSER_API_KEY` to `$SILICON_BROWSER_HOME/config.env`

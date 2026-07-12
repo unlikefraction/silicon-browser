@@ -1,7 +1,6 @@
 """Unit tests for pure logic (no network / no provider calls)."""
 
 import os
-import re
 
 import pytest
 
@@ -46,12 +45,14 @@ def test_state_roundtrip():
         debug_url="https://d/player",
         refs={"e1": {"xpath": "/html/body/a[1]", "role": "link", "name": "Home"}},
         active_tab=2,
+        tabs=[{"index": 0, "title": "Example Domain", "url": "https://example.com/"}],
     )
     st.save()
     loaded = SessionState.load("work")
     assert loaded is not None
     assert loaded.session_id == "abc"
     assert loaded.active_tab == 2
+    assert loaded.tabs[0]["title"] == "Example Domain"
     assert loaded.refs["e1"]["xpath"] == "/html/body/a[1]"
     assert "work" in SessionState.list_names()
     SessionState.delete("work")
@@ -68,7 +69,6 @@ def test_api_key_prefers_neutral_env(monkeypatch):
     from silicon_browser import config
 
     monkeypatch.setenv("BROWSERBASE_API_KEY", "bb-key")
-    monkeypatch.setenv("STEEL_API_KEY", "legacy-key")
     monkeypatch.setenv("SILICON_BROWSER_API_KEY", "neutral-key")
     assert config.get_api_key() == "neutral-key"
 
@@ -83,7 +83,6 @@ def test_api_key_prefers_neutral_env(monkeypatch):
 def test_api_key_falls_back_to_glass(monkeypatch):
     from silicon_browser import config, glass
 
-    monkeypatch.delenv("STEEL_API_KEY", raising=False)
     monkeypatch.delenv("BROWSERBASE_API_KEY", raising=False)
     monkeypatch.delenv("SILICON_BROWSER_API_KEY", raising=False)
     monkeypatch.setattr(glass, "fetch_api_key_from_glass", lambda: "glass-key")
@@ -95,7 +94,6 @@ def test_api_key_falls_back_to_glass(monkeypatch):
 def test_api_key_missing_everywhere(monkeypatch):
     from silicon_browser import config, glass
 
-    monkeypatch.delenv("STEEL_API_KEY", raising=False)
     monkeypatch.delenv("BROWSERBASE_API_KEY", raising=False)
     monkeypatch.delenv("SILICON_BROWSER_API_KEY", raising=False)
     monkeypatch.setattr(glass, "fetch_api_key_from_glass", lambda: "")
@@ -180,6 +178,90 @@ def test_fetch_api_key_from_glass_is_best_effort(tmp_path, monkeypatch):
     assert glass.fetch_api_key_from_glass() == ""
 
 
+def test_browser_session_lifecycle_is_reported_to_glass(monkeypatch):
+    import httpx
+
+    from silicon_browser import glass
+    from silicon_browser.state import SessionState
+
+    requests = []
+    monkeypatch.setattr(
+        glass,
+        "_load_identity",
+        lambda: ("https://glass.example.com", "silicon-key"),
+    )
+
+    def fake_request(method, url, headers=None, json=None, timeout=None):
+        requests.append((method, url, headers, json))
+        return httpx.Response(200, json={}, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx, "request", fake_request)
+    state = SessionState(
+        name="research",
+        session_id="bb-session",
+        websocket_url="wss://browserbase.example",
+        session_viewer_url="https://browser.example/s/bb-session",
+        profile="work",
+        proxy_location="us",
+        proxy_source="profile",
+        created_at="2026-07-11T09:00:00Z",
+        tabs=[{"index": 0, "title": "Example Domain", "url": "https://example.com/"}],
+    )
+
+    assert glass.report_browser_session(
+        state,
+        initial_url="https://example.com",
+        final_url="https://example.com/home",
+        title="Example",
+    )
+    assert glass.complete_browser_session(state, ended_at="2026-07-11T10:00:00Z")
+
+    assert requests[0][0:2] == (
+        "POST",
+        "https://glass.example.com/api/v1/silicons/me/browser-sessions",
+    )
+    assert requests[0][3]["provider_session_id"] == "bb-session"
+    assert requests[0][3]["title"] == "Example"
+    assert requests[0][3]["tabs"][0]["title"] == "Example Domain"
+    assert requests[1][1].endswith(
+        "/api/v1/silicons/me/browser-sessions/bb-session/complete"
+    )
+    assert requests[1][3]["ended_at"] == "2026-07-11T10:00:00Z"
+    assert requests[1][3]["tabs"][0]["url"] == "https://example.com/"
+
+
+def test_tab_metadata_captures_titles_and_urls():
+    from silicon_browser.browser import _tab_metadata
+
+    class Page:
+        def __init__(self, title, url):
+            self._title = title
+            self.url = url
+
+        def title(self):
+            return self._title
+
+    context = type(
+        "Context",
+        (),
+        {
+            "pages": [
+                Page("Example Domain", "https://example.com/"),
+                Page("IANA-managed Reserved Domains", "https://www.iana.org/help/example-domains"),
+            ]
+        },
+    )()
+
+    assert _tab_metadata(context) == [
+        {"index": 0, "title": "Example Domain", "url": "https://example.com/"},
+        {
+            "index": 1,
+            "title": "IANA-managed Reserved Domains",
+            "url": "https://www.iana.org/help/example-domains",
+        },
+    ]
+
+
 def test_profile_roundtrip():
     from silicon_browser import profiles
 
@@ -190,27 +272,6 @@ def test_profile_roundtrip():
     assert "p1" in profiles.list_profiles()
     assert profiles.delete_profile("p1") is True
     assert profiles.delete_profile("p1") is False
-
-
-def test_normalize_context():
-    from silicon_browser import profiles
-
-    raw = {
-        "cookies": [{"name": "a", "value": "1"}],
-        "local_storage": {"example.com": {"k": "v"}},
-        "session_storage": {"https://x.com": {"s": "1"}},
-        # camelCase alias duplicates the SDK echoes — must be dropped.
-        "localStorage": {"example.com": {"k": "v"}},
-        "indexedDB": {},
-    }
-    out = profiles.normalize_context(raw)
-    assert set(out.keys()) <= {"cookies", "indexed_db", "local_storage", "session_storage"}
-    assert "localStorage" not in out
-    # bare host rewritten to full origin; existing origin preserved.
-    assert out["local_storage"] == {"https://example.com": {"k": "v"}}
-    assert out["session_storage"] == {"https://x.com": {"s": "1"}}
-    # empty values dropped.
-    assert "indexed_db" not in out
 
 
 def test_interactive_url():
@@ -280,12 +341,140 @@ def test_browserbase_timeout_clamps():
     assert _timeout_seconds(10 * 60 * 60 * 1000, False) == 6 * 60 * 60
 
 
+def test_create_session_can_explicitly_bypass_proxy(monkeypatch):
+    from silicon_browser import session
+    from silicon_browser.config import Options
+
+    class FakeClient:
+        def __init__(self):
+            self.payloads = []
+
+        def create_session(self, payload):
+            self.payloads.append(dict(payload))
+            return {"id": "direct", "connectUrl": "wss://direct"}
+
+        def get_debug_urls(self, session_id):
+            return {}
+
+    client = FakeClient()
+    monkeypatch.setattr(session, "get_client", lambda: client)
+    monkeypatch.setattr(session, "_profile_context_id", lambda profile: None)
+    monkeypatch.setattr(
+        session,
+        "_resolve_proxy",
+        lambda opts, override: pytest.fail("proxy resolution should be bypassed"),
+    )
+
+    state = session.create_session(
+        Options(session="s", proxy="http://proxy.example:8080"),
+        without_proxy=True,
+    )
+
+    assert len(client.payloads) == 1
+    assert "proxies" not in client.payloads[0]
+    assert state.session_id == "direct"
+    assert state.proxy_location == ""
+    assert state.proxy_source == ""
+    assert state.proxy_session_id == ""
+
+
 def test_normalize_url():
     from silicon_browser.commands.navigate import _normalize_url
 
     assert _normalize_url("example.com") == "https://example.com"
     assert _normalize_url("https://x.com") == "https://x.com"
     assert _normalize_url("about:blank") == "about:blank"
+
+
+def test_proxy_tunnel_failure_detection():
+    from silicon_browser.proxy import is_proxy_tunnel_failure
+
+    assert is_proxy_tunnel_failure(RuntimeError("net::ERR_TUNNEL_CONNECTION_FAILED"))
+    assert is_proxy_tunnel_failure(RuntimeError("Proxy tunnel failed"))
+    assert is_proxy_tunnel_failure(RuntimeError("ERR_PROXY_CONNECTION_FAILED"))
+    assert not is_proxy_tunnel_failure(RuntimeError("net::ERR_NAME_NOT_RESOLVED"))
+
+
+def test_open_retries_without_proxy_after_tunnel_failure(monkeypatch):
+    from silicon_browser.commands import navigate
+    from silicon_browser.config import Options
+    from silicon_browser.state import SessionState
+
+    opts = Options(session="s")
+    proxied = SessionState(
+        name="s",
+        session_id="proxied",
+        websocket_url="wss://proxied",
+        timeout_ms=120_000,
+        proxy_location="us",
+        proxy_source="default",
+    )
+    direct = SessionState(
+        name="s",
+        session_id="direct",
+        websocket_url="wss://direct",
+    )
+    navigated = []
+    created = []
+    released = []
+
+    monkeypatch.setattr(navigate, "ensure_session", lambda *args, **kwargs: proxied)
+
+    def fake_navigate(state, target):
+        navigated.append((state.session_id, target))
+        if state is proxied:
+            raise RuntimeError("net::ERR_TUNNEL_CONNECTION_FAILED")
+        return "Example", target
+
+    def fake_create(opts, **kwargs):
+        created.append(kwargs)
+        return direct
+
+    monkeypatch.setattr(navigate, "_navigate", fake_navigate)
+    monkeypatch.setattr(navigate, "create_session", fake_create)
+    monkeypatch.setattr(navigate, "release_session", lambda name: released.append(name))
+
+    navigate.cmd_open(opts, "example.com")
+
+    assert navigated == [
+        ("proxied", "https://example.com"),
+        ("direct", "https://example.com"),
+    ]
+    assert created == [{"timeout_ms": 120_000, "without_proxy": True}]
+    assert released == ["s"]
+
+
+def test_open_retries_without_proxy_when_session_startup_tunnel_fails(monkeypatch):
+    from silicon_browser.commands import navigate
+    from silicon_browser.config import Options
+    from silicon_browser.state import SessionState
+
+    opts = Options(session="s", proxy="http://proxy.example:8080")
+    direct = SessionState(
+        name="s",
+        session_id="direct",
+        websocket_url="wss://direct",
+    )
+    created = []
+
+    def fail_start(*args, **kwargs):
+        raise RuntimeError("Proxy tunnel failed")
+
+    monkeypatch.setattr(navigate, "ensure_session", fail_start)
+    monkeypatch.setattr(
+        navigate,
+        "create_session",
+        lambda opts, **kwargs: created.append(kwargs) or direct,
+    )
+    monkeypatch.setattr(
+        navigate,
+        "_navigate",
+        lambda state, target: ("Example", target),
+    )
+
+    navigate.cmd_open(opts, "example.com", timeout_minutes=2)
+
+    assert created == [{"timeout_ms": 120_000, "without_proxy": True}]
 
 
 def test_file_path_helpers():

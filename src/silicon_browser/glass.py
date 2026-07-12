@@ -25,6 +25,7 @@ GLASS_CONFIG_NAME = ".glass.json"
 GLASS_CONFIG_ENV = "SILICON_GLASS_CONFIG"
 PROVIDER_KEYS_PATH = "/api/v1/silicons/me/provider-keys"
 BROWSER_PROXY_PATH = "/api/v1/silicons/me/browser-proxy"
+BROWSER_SESSIONS_PATH = "/api/v1/silicons/me/browser-sessions"
 SILICON_ME_PATH = "/api/v1/silicons/me"
 _TIMEOUT_SECONDS = 15.0
 
@@ -32,7 +33,6 @@ _TIMEOUT_SECONDS = 15.0
 _BROWSER_KEY_NAMES = (
     "SILICON_BROWSER_API_KEY",
     "BROWSERBASE_API_KEY",
-    "STEEL_API_KEY",
 )
 _BROWSERBASE_CONFIG_NAMES = (
     "BROWSERBASE_PROJECT_ID",
@@ -149,3 +149,54 @@ def fetch_api_key_from_glass() -> str:
         if isinstance(value, str) and value.strip():
             return value.strip()
     return ""
+
+
+def report_browser_session(
+    state,
+    *,
+    initial_url: str = "",
+    final_url: str = "",
+    title: str = "",
+) -> bool:
+    """Best-effort registration of a live browser session with Glass."""
+    payload = {
+        "provider_session_id": state.session_id,
+        "session_name": state.name,
+        "profile_name": state.profile or "",
+        "viewer_url": state.session_viewer_url,
+        "proxy_location": state.proxy_location,
+        "proxy_source": state.proxy_source,
+        "created_at": state.created_at,
+        "initial_url": initial_url,
+        "final_url": final_url,
+        "title": title,
+        "tabs": state.tabs,
+    }
+    try:
+        glass_request("POST", BROWSER_SESSIONS_PATH, payload)
+        return True
+    except GlassError:
+        return False
+
+
+def complete_browser_session(state, *, ended_at: str = "") -> bool:
+    """Best-effort request for Glass to archive a completed provider session."""
+    payload = {
+        "session_name": state.name,
+        "profile_name": state.profile or "",
+        "viewer_url": state.session_viewer_url,
+        "proxy_location": state.proxy_location,
+        "proxy_source": state.proxy_source,
+        "created_at": state.created_at,
+        "ended_at": ended_at,
+        "tabs": state.tabs,
+    }
+    try:
+        glass_request(
+            "POST",
+            f"{BROWSER_SESSIONS_PATH}/{state.session_id}/complete",
+            payload,
+        )
+        return True
+    except GlassError:
+        return False

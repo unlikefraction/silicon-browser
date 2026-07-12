@@ -6,11 +6,13 @@ import os
 
 import typer
 
+from ..browser import connect
 from ..browserbase_client import get_client
 from ..config import Options, SILICON_BROWSER_API_KEY_ENV, get_api_key, save_api_key
 from ..output import fail, info, success, warn
-from ..session import release_session
-from ._common import page_for
+from ..proxy import is_proxy_tunnel_failure
+from ..session import create_session, ensure_session, release_session
+from ..state import SessionState
 
 
 def _normalize_url(url: str) -> str:
@@ -19,14 +21,48 @@ def _normalize_url(url: str) -> str:
     return url
 
 
+def _navigate(state: SessionState, target: str) -> tuple[str, str]:
+    """Navigate one session and return its title and final URL."""
+    with connect(state) as conn:
+        conn.page.goto(target, wait_until="domcontentloaded")
+        return conn.page.title(), conn.page.url
+
+
 def cmd_open(opts: Options, url: str, timeout_minutes: int | None = None) -> None:
     target = _normalize_url(url)
     timeout_ms = timeout_minutes * 60 * 1000 if timeout_minutes is not None else None
-    with page_for(opts, create=True, timeout_ms=timeout_ms) as conn:
-        conn.page.goto(target, wait_until="domcontentloaded")
-        title = conn.page.title()
-        final_url = conn.page.url
+    try:
+        state = ensure_session(opts, timeout_ms=timeout_ms)
+    except Exception as exc:
+        if not is_proxy_tunnel_failure(exc):
+            raise
+        warn(
+            "Proxy tunnel failed while starting the browser; opening without "
+            "a proxy. The replacement session will use its direct IP."
+        )
+        state = create_session(opts, timeout_ms=timeout_ms, without_proxy=True)
+    try:
+        title, final_url = _navigate(state, target)
+    except Exception as exc:
+        has_proxy = bool(state.proxy_location or state.proxy_source == "manual")
+        if not has_proxy or not is_proxy_tunnel_failure(exc):
+            raise
+        warn(
+            "Proxy tunnel failed; opening without a proxy. "
+            "The replacement session will use its direct IP."
+        )
+        fallback_timeout_ms = state.timeout_ms or timeout_ms
+        release_session(opts.session)
+        state = create_session(
+            opts,
+            timeout_ms=fallback_timeout_ms,
+            without_proxy=True,
+        )
+        title, final_url = _navigate(state, target)
     success(f"Opened [bold]{final_url}[/bold]")
+    from ..glass import report_browser_session
+
+    report_browser_session(state, initial_url=target, final_url=final_url, title=title)
     if title:
         info(f"  title: {title}")
     info(f"  session: {opts.session}")

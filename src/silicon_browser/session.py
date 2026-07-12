@@ -63,7 +63,6 @@ def _profile_context_id(profile: str | None) -> str | None:
         return None
 
     from .profiles import (
-        has_legacy_context,
         load_browserbase_context_id,
         save_browserbase_context_id,
     )
@@ -71,12 +70,6 @@ def _profile_context_id(profile: str | None) -> str | None:
     context_id = load_browserbase_context_id(profile)
     if context_id:
         return context_id
-
-    if has_legacy_context(profile):
-        warn(
-            f"Profile '{profile}' was saved for the previous provider and cannot "
-            "be restored directly into Browserbase; creating a fresh Browserbase context."
-        )
 
     context = get_client().create_context()
     context_id = str(context.get("id") or "").strip()
@@ -144,6 +137,7 @@ def create_session(
     *,
     override_location: Location | None = None,
     context_override: dict | None = None,
+    without_proxy: bool = False,
 ) -> SessionState:
     """Create a fresh Browserbase session and persist its state locally."""
     timeout_seconds = _timeout_seconds(
@@ -152,10 +146,12 @@ def create_session(
     )
     profile = None if opts.incognito else opts.profile
     context_id = _profile_context_id(profile)
-    resolved = _resolve_proxy(opts, override_location)
+    resolved = None if without_proxy else _resolve_proxy(opts, override_location)
 
     payload = _build_create_kwargs(opts, timeout_seconds * 1000, context_id)
-    if resolved is not None:
+    if without_proxy:
+        payload.pop("proxies", None)
+    elif resolved is not None:
         payload["proxies"] = [_external_proxy(resolved.proxy_url)]
 
     if opts.user_agent:
@@ -184,10 +180,17 @@ def create_session(
         active_tab=0,
         refs={},
         proxy_location=str(resolved.location) if resolved else "",
-        proxy_source=resolved.source if resolved else ("manual" if opts.proxy else ""),
+        proxy_source=(
+            resolved.source
+            if resolved
+            else ("manual" if opts.proxy and not without_proxy else "")
+        ),
         proxy_session_id=resolved.session_id if resolved else "",
     )
     st.save()
+    from .glass import report_browser_session
+
+    report_browser_session(st)
     return st
 
 
@@ -210,6 +213,9 @@ def get_live_state(name: str) -> SessionState | None:
         return st  # Network hiccup: assume usable, let CDP connect decide.
     status = str(remote.get("status") or "").upper()
     if status not in {"PENDING", "RUNNING"}:
+        from .glass import complete_browser_session
+
+        complete_browser_session(st, ended_at=str(remote.get("endedAt") or ""))
         SessionState.delete(name)
         return None
     if remote.get("connectUrl"):
@@ -264,6 +270,9 @@ def swap_session_proxy(
             get_client().release_session(old.session_id)
         except Exception:  # noqa: BLE001
             pass
+        from .glass import complete_browser_session
+
+        complete_browser_session(old)
     return st
 
 
@@ -288,5 +297,8 @@ def release_session(name: str) -> bool:
         get_client().release_session(st.session_id)
     except Exception:
         pass
+    from .glass import complete_browser_session
+
+    complete_browser_session(st)
     SessionState.delete(name)
     return True

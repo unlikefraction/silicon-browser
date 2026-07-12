@@ -14,7 +14,6 @@ from typing import Iterator
 
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
-from .config import get_api_key, get_connect_url
 from .state import SessionState
 
 NAV_TIMEOUT_MS = 30_000
@@ -33,25 +32,6 @@ class Connection:
     state: SessionState
 
 
-def _cdp_url(state: SessionState) -> str:
-    if state.provider == "browserbase":
-        return state.websocket_url
-
-    key = get_api_key()
-    base = state.websocket_url
-    override = get_connect_url()
-    if override:
-        # Replace just the scheme+host for self-hosted Steel, keep the query.
-        from urllib.parse import urlparse, urlunparse
-
-        ws = urlparse(base)
-        ov = urlparse(override)
-        base = urlunparse((ov.scheme or ws.scheme, ov.netloc, ws.path,
-                           ws.params, ws.query, ws.fragment))
-    sep = "&" if "?" in base else "?"
-    return f"{base}{sep}apiKey={key}"
-
-
 def _active_page(context: BrowserContext, state: SessionState) -> Page:
     pages = context.pages
     if not pages:
@@ -63,6 +43,22 @@ def _active_page(context: BrowserContext, state: SessionState) -> Page:
     return pages[idx]
 
 
+def _tab_metadata(context: BrowserContext) -> list[dict[str, object]]:
+    """Capture stable, serializable metadata for every open browser tab."""
+    tabs: list[dict[str, object]] = []
+    for index, page in enumerate(context.pages):
+        try:
+            title = page.title().strip()
+        except Exception:  # noqa: BLE001
+            title = ""
+        try:
+            url = str(page.url or "").strip()
+        except Exception:  # noqa: BLE001
+            url = ""
+        tabs.append({"index": index, "title": title, "url": url})
+    return tabs
+
+
 @contextmanager
 def connect(state: SessionState) -> Iterator[Connection]:
     """Connect to the session's remote browser and yield the active page.
@@ -71,7 +67,7 @@ def connect(state: SessionState) -> Iterator[Connection]:
     """
     with sync_playwright() as p:
         try:
-            browser = p.chromium.connect_over_cdp(_cdp_url(state))
+            browser = p.chromium.connect_over_cdp(state.websocket_url)
         except Exception as exc:  # noqa: BLE001
             raise BrowserError(
                 f"Could not connect to the browser session ({state.session_id}). "
@@ -87,6 +83,7 @@ def connect(state: SessionState) -> Iterator[Connection]:
         page = _active_page(context, state)
         try:
             yield Connection(browser=browser, context=context, page=page, state=state)
+            state.tabs = _tab_metadata(context)
             state.save()
         finally:
             try:

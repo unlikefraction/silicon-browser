@@ -3,9 +3,6 @@
 For Browserbase, a profile is a local name for a Browserbase Context ID. The
 context stores the browser user-data directory provider-side so cookies,
 localStorage, IndexedDB, and login state can be reused across sessions.
-
-Older local Steel context JSON is still readable by the pure helpers below, but
-new sessions use Browserbase contexts.
 """
 
 from __future__ import annotations
@@ -26,34 +23,6 @@ _CONTEXT_ID_KEY = "browserbase_context_id"
 def _path(name: str) -> Path:
     safe = _SAFE.sub("_", name) or "default"
     return _PROFILES_DIR / f"{safe}.json"
-
-
-# Only these keys are valid for session creation; the SDK response also echoes
-# camelCase aliases (localStorage, etc.) which must NOT be sent back on create.
-_CONTEXT_KEYS = ("cookies", "indexed_db", "local_storage", "session_storage")
-_STORAGE_KEYS = ("local_storage", "session_storage")
-
-
-def _as_origin(key: str) -> str:
-    """Normalize storage keys from bare hosts to full origins."""
-    if "://" in key:
-        return key
-    return f"https://{key}"
-
-
-def normalize_context(raw: dict[str, Any]) -> dict[str, Any]:
-    """Make an older captured context safe for local storage.
-
-    - Drops the camelCase alias duplicates the SDK echoes.
-    - Rewrites localStorage/sessionStorage origin keys from bare host
-      (``example.com``) to a full origin (``https://example.com``).
-    """
-    out: dict[str, Any] = {k: raw[k] for k in _CONTEXT_KEYS if raw.get(k)}
-    for sk in _STORAGE_KEYS:
-        store = out.get(sk)
-        if isinstance(store, dict):
-            out[sk] = {_as_origin(origin): kv for origin, kv in store.items()}
-    return out
 
 
 def load_context(name: str) -> dict[str, Any] | None:
@@ -92,12 +61,6 @@ def save_browserbase_context_id(name: str, context_id: str) -> None:
             _CONTEXT_ID_KEY: context_id,
         },
     )
-
-
-def has_legacy_context(name: str) -> bool:
-    """Whether a profile file exists but is not a Browserbase context mapping."""
-    raw = load_context(name)
-    return isinstance(raw, dict) and raw.get("provider") != _PROVIDER
 
 
 def list_profiles() -> list[str]:

@@ -41,6 +41,8 @@ class SessionState:
     created_at: str = ""
     expires_at: str = ""
     active_tab: int = 0
+    # Last observed browser tabs, reported to Glass when the session completes.
+    tabs: list[dict[str, Any]] = field(default_factory=list)
     # Proxy this session was created with (display/swap bookkeeping; the URL
     # itself is rebuilt from credentials on demand and never stored).
     proxy_location: str = ""   # "us-ny-newyork"; "" = no managed proxy

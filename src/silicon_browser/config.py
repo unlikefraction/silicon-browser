@@ -35,17 +35,11 @@ def ensure_dirs() -> None:
 # ---------------------------------------------------------------------------
 SILICON_BROWSER_API_KEY_ENV = "SILICON_BROWSER_API_KEY"
 SILICON_BROWSER_BASE_URL_ENV = "SILICON_BROWSER_BASE_URL"
-SILICON_BROWSER_CONNECT_URL_ENV = "SILICON_BROWSER_CONNECT_URL"
 SILICON_BROWSER_PROJECT_ID_ENV = "SILICON_BROWSER_PROJECT_ID"
 
 BROWSERBASE_API_KEY_ENV = "BROWSERBASE_API_KEY"
 BROWSERBASE_BASE_URL_ENV = "BROWSERBASE_BASE_URL"
 BROWSERBASE_PROJECT_ID_ENV = "BROWSERBASE_PROJECT_ID"
-
-# Legacy Steel names remain for old session/connect-url compatibility only.
-STEEL_API_KEY_ENV = "STEEL_API_KEY"
-STEEL_BASE_URL_ENV = "STEEL_BASE_URL"
-STEEL_CONNECT_URL_ENV = "STEEL_CONNECT_URL"
 
 DEFAULT_DIMENSIONS = {"width": 1280, "height": 800}
 
@@ -71,8 +65,7 @@ def get_api_key() -> str:
             f"{SILICON_BROWSER_API_KEY_ENV} is not set. Run `silicon-browser login` to enter "
             "and save your Browserbase key (or set BROWSERBASE_API_KEY / a .env file). "
             "On a silicon box, run from a folder containing .glass.json so the key "
-            "can be fetched from Glass. STEEL_API_KEY is no longer accepted for "
-            "Browserbase sessions."
+            "can be fetched from Glass."
         )
     return key
 
@@ -117,15 +110,6 @@ def get_base_url() -> str | None:
     return (
         os.environ.get(SILICON_BROWSER_BASE_URL_ENV, "").strip()
         or os.environ.get(BROWSERBASE_BASE_URL_ENV, "").strip()
-        or None
-    )
-
-
-def get_connect_url() -> str | None:
-    """Legacy override for Steel/self-hosted CDP hosts. None = provider URL."""
-    return (
-        os.environ.get(SILICON_BROWSER_CONNECT_URL_ENV, "").strip()
-        or os.environ.get(STEEL_CONNECT_URL_ENV, "").strip()
         or None
     )
 

@@ -36,6 +36,22 @@ class ProxyError(Exception):
     """Raised for proxy configuration problems surfaced to the user."""
 
 
+def is_proxy_tunnel_failure(exc: BaseException) -> bool:
+    """Return whether an error indicates that the configured proxy could not connect."""
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "err_tunnel_connection_failed",
+            "err_proxy_connection_failed",
+            "proxy tunnel failed",
+            "proxy connection failed",
+            "tunnel failed",
+            "tunneling socket could not be established",
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # Locations
 # ---------------------------------------------------------------------------
