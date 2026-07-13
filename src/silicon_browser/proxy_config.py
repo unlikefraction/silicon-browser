@@ -67,6 +67,9 @@ class ProxyConfig:
 
     default: Location | None = None
     assigned: AssignedProfile | None = None
+    # Browserbase region the team chose (latency co-location); "" = provider
+    # default. Independent of the proxy exit location.
+    region: str = ""
 
     def has_any(self) -> bool:
         return self.default is not None or (
@@ -86,6 +89,7 @@ class ProxyConfig:
         return {
             "default": self.default.as_dict() if self.default else None,
             "assigned_profile": assigned,
+            "region": self.region,
         }
 
     @classmethod
@@ -101,7 +105,7 @@ class ProxyConfig:
                 location=Location.from_dict(raw.get("location") or {}),
                 session_id=str(raw.get("session_id") or ""),
             )
-        return cls(default=default, assigned=assigned)
+        return cls(default=default, assigned=assigned, region=str(data.get("region") or ""))
 
 
 def is_glass_managed() -> bool:
@@ -188,6 +192,23 @@ def clear_assigned_profile_location() -> None:
         )
     glass_request("DELETE", f"{BROWSER_PROXY_PATH}/profile")
     _refresh_cache_best_effort()
+
+
+def load_region() -> str:
+    """The team's chosen Browserbase region for this silicon, best-effort.
+
+    Glass-managed installs only; falls back to the cached config when Glass is
+    unreachable and never raises — co-locating the session is an optimization,
+    not a requirement (empty → Browserbase picks its default region).
+    """
+    if not is_glass_managed():
+        return ""
+    config: ProxyConfig | None
+    try:
+        config = load_config()
+    except GlassError:
+        config = load_cached_config()
+    return config.region.strip() if config else ""
 
 
 def assigned_browserbase_context_id() -> str:

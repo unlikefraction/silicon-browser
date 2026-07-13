@@ -615,6 +615,15 @@ def test_config_from_dict_parses_assigned_profile():
     assert cfg.has_any() is True
 
 
+def test_config_parses_region_and_roundtrips():
+    from silicon_browser.proxy_config import ProxyConfig
+
+    cfg = ProxyConfig.from_dict({"region": "ap-southeast-1"})
+    assert cfg.region == "ap-southeast-1"
+    assert cfg.as_dict()["region"] == "ap-southeast-1"
+    assert ProxyConfig.from_dict({}).region == ""
+
+
 def test_resolve_precedence_profile_over_default(_standalone, monkeypatch):
     from silicon_browser import proxy_config
     from silicon_browser.proxy import Location

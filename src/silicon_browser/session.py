@@ -167,6 +167,13 @@ def create_session(
     elif resolved is not None:
         payload["proxies"] = [_external_proxy(resolved.proxy_url)]
 
+    # Co-locate the session in the team's chosen Browserbase region (latency).
+    from .proxy_config import load_region
+
+    region = load_region()
+    if region:
+        payload["region"] = region
+
     if opts.user_agent:
         warn("Browserbase sessions do not support this CLI's --user-agent option; ignoring it.")
 

@@ -1,3 +1,3 @@
 """Silicon Browser — terminal-native cloud browser CLI for AI agents."""
 
-__version__ = "1.0.6"
+__version__ = "1.0.7"
