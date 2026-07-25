@@ -10,6 +10,10 @@ links.
 ## How it works
 
 - Each named session is a cloud browser, driven over CDP via Playwright.
+- On Glass-managed Silicons, Glass automatically adopts the assigned persisted
+  context and owns its single canonical provider session. Multiple Silicons can
+  work concurrently through isolated, heartbeated tab leases without starting
+  competing sessions against the same context.
 - The browser lives remotely and persists between commands; Silicon Browser
   keeps a small local state file per session (`~/.silicon-browser/sessions/<name>.json`)
   recording the session id, active tab, and the last snapshot's `@ref → element` map.
@@ -58,6 +62,10 @@ Resolution order (first wins): `SILICON_BROWSER_API_KEY` env var →
 `BROWSERBASE_API_KEY` env var → project-local `./.env` →
 saved `~/.silicon-browser/config.env`.
 
+Glass-managed Silicons with an assigned context do not need a local Browserbase
+key. They acquire the canonical connect URL from Glass using `.glass.json`.
+Provider credentials remain in Glass.
+
 > Browserbase caps session/link lifetimes at 6 hours; Silicon Browser clamps
 > higher requested values automatically and tells you when it does.
 
@@ -104,7 +112,7 @@ silicon-browser close                    # release the cloud browser
 | `share [--expiry min] [--view-only] [--new]` | **Remote access link** (see below) |
 | `status` / `sessions` | Inspect sessions |
 | `profile list\|save <name>\|delete <name>` | Persistent identities |
-| `proxy current\|status\|connect\|disconnect` | Inspect or change proxy routing |
+| `proxy current\|status` | Inspect provider-neutral network egress |
 | `close` | Release the cloud browser |
 | `login [--key ...]` | Enter & save your provider API key (prompts if no `--key`) |
 | `install` | Verify credentials |
@@ -135,7 +143,7 @@ Provider-global file storage is not available on Browserbase.
 ### Global options
 
 `--session/-s <name>` (parallel sessions) · `--profile <name>` ·
-`--incognito` · `--proxy <url>` · `--location <country[-state][-city]>` ·
+`--incognito` · `--proxy <url>` ·
 `--user-agent <ua>` · `--solve-captcha`
 
 ## Remote access links
@@ -167,13 +175,13 @@ want a fresh blank shared browser.
 
 ## Glass session archives
 
-On a Glass-managed Silicon, each Browserbase session is registered with Glass
-when it starts. Closing, replacing, timing out, or completing the session queues
-an asynchronous archive: Glass copies every recorded tab and HLS segment, the
-provider session metadata, browser logs, and downloaded files into private S3
+On a Glass-managed Silicon, Glass registers the canonical Browserbase session
+when it creates it. Closing the final tab lease, timing out, or rolling over the
+session queues an asynchronous archive: Glass copies every recorded tab and HLS
+segment, provider metadata, browser logs, and downloaded files into private S3
 storage. Team operators can watch live sessions and replay completed sessions
 from the team's Browser page in Glass. Standalone installations continue to use
-Browserbase directly and do not attempt a Glass archive.
+Browserbase directly.
 
 ## Profiles
 
@@ -186,30 +194,43 @@ silicon-browser --profile work close             # context is saved on close
 silicon-browser profile list
 ```
 
-## Proxies
+On Glass-managed silicons, the assigned Browserbase profile is used
+automatically, including when `--profile` is omitted. A CLI profile name is
+only needed for standalone installs or to select a locally named profile.
 
-On Glass-managed silicons, proxy locations are resolved from Glass: assigned
-browser profile location first, then team default. A session-scoped location
-override is vpn-style and leaves the profile/default unchanged.
+Glass is authoritative for managed contexts. If Glass or Browserbase cannot
+verify the canonical session, Silicon Browser fails closed instead of creating
+a second context writer. Tabs belonging to other Silicons are excluded from
+listing, selection, snapshots, refs, and close operations.
+
+Silicon Browser also detects common login walls (login URLs and password forms),
+records the authentication state in Glass, and surfaces the live-view URL for
+human reauthentication. No browser provider can guarantee that a site will
+never revoke a session or apply bot/risk controls; this design keeps identity
+stable and makes recovery explicit instead of attempting to bypass those controls.
+
+## Network egress
+
+Glass supports three provider-neutral modes for newly created canonical
+sessions: direct provider networking, Browserbase-managed egress, or one
+standard external proxy URL stored in Glass's encrypted provider-key store.
+The mode is fixed for the provider session and never silently changes during a
+tunnel failure.
 
 ```bash
-silicon-browser proxy status              # configured default/profile + session use
-silicon-browser proxy current             # just the current session's proxy
-silicon-browser proxy connect in-mumbai   # this session only
-silicon-browser proxy disconnect          # back to profile/default routing
-silicon-browser proxy set-location us-ny  # assigned profile, shared by its silicons
-silicon-browser proxy set-default de      # profile-less fallback
+silicon-browser proxy status   # Glass mode, region, context, and session usage
+silicon-browser proxy current  # current session's egress source
 ```
 
-If a configured proxy tunnel fails during browser startup or navigation,
-Silicon Browser warns and retries the open once in a replacement session without
-a proxy. That fallback session uses its direct IP.
+Standalone sessions may still use an explicit `--proxy <url>`. Managed contexts
+ignore per-command proxy overrides because Glass must keep one stable network
+identity for every participant sharing the canonical session.
 
 ## Configuration
 
 | Variable | Purpose |
 |---|---|
-| `SILICON_BROWSER_API_KEY` / `BROWSERBASE_API_KEY` | Browserbase API key (required) |
+| `SILICON_BROWSER_API_KEY` / `BROWSERBASE_API_KEY` | Browserbase API key (standalone sessions only) |
 | `SILICON_BROWSER_PROJECT_ID` / `BROWSERBASE_PROJECT_ID` | Optional Browserbase project id |
 | `SILICON_BROWSER_BASE_URL` / `BROWSERBASE_BASE_URL` | Override the Browserbase API base URL |
 | `SILICON_BROWSER_INTERFACE_URL` | Override the branded share-link host (default `https://browser.teamofsilicons.com`) |

@@ -69,8 +69,9 @@ def cmd_share(
                 "Reusing the existing session; its timeout was fixed when it "
                 "started. Use `--new` to create a fresh session with this expiry."
             )
-        state.debug_url = _debug_url(state.session_id, state.debug_url)
-        state.session_viewer_url = build_session_viewer_url(state.session_id)
+        if not state.managed_by_glass:
+            state.debug_url = _debug_url(state.session_id, state.debug_url)
+            state.session_viewer_url = build_session_viewer_url(state.session_id)
         state.save()
         expires_at = _parse_dt(state.expires_at) or (
             datetime.now(timezone.utc)
@@ -80,8 +81,9 @@ def cmd_share(
         state = create_session(
             opts, timeout_ms=expiry * 60 * 1000, warn_on_clamp=True
         )
-        state.debug_url = _debug_url(state.session_id, state.debug_url)
-        state.session_viewer_url = build_session_viewer_url(state.session_id)
+        if not state.managed_by_glass:
+            state.debug_url = _debug_url(state.session_id, state.debug_url)
+            state.session_viewer_url = build_session_viewer_url(state.session_id)
         state.save()
         expires_at = _parse_dt(state.expires_at) or (
             datetime.now(timezone.utc)
@@ -96,6 +98,11 @@ def cmd_share(
     link = _share_url(state.session_id, interactive=not view_only)
     mode = "view-only" if view_only else "interactive (take control)"
 
+    if state.managed_by_glass:
+        warn(
+            "This is a viewer for the canonical shared browser session and may "
+            "include tabs leased to other Silicons using the same Context."
+        )
     success("Remote browser access link generated")
     console.print()
     console.print(f"  [bold cyan]{link}[/bold cyan]")

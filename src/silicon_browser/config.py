@@ -131,8 +131,7 @@ class Options:
     profile: str | None = None
     incognito: bool = False
     proxy: str | None = None
-    # Session-scoped proxy location "country[-state][-city]"; profile-pinned
-    # proxy locations are managed via `silicon-browser proxy set-location`.
+    # Legacy programmatic field. The CLI no longer exposes geo-specific routes.
     location: str | None = None
     user_agent: str | None = None
     solve_captcha: bool = False

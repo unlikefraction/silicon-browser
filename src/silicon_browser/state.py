@@ -41,16 +41,30 @@ class SessionState:
     created_at: str = ""
     expires_at: str = ""
     active_tab: int = 0
+    # Glass-managed sessions share one provider browser per persisted context.
+    # This local session owns only the tabs represented by these leases.
+    managed_by_glass: bool = False
+    registry_id: str = ""
+    generation: int = 0
+    active_tab_ref: str = ""
+    tab_leases: list[dict[str, Any]] = field(default_factory=list)
     # Last observed browser tabs, reported to Glass when the session completes.
     tabs: list[dict[str, Any]] = field(default_factory=list)
-    # Proxy this session was created with (display/swap bookkeeping; the URL
-    # itself is rebuilt from credentials on demand and never stored).
-    proxy_location: str = ""   # "us-ny-newyork"; "" = no managed proxy
-    proxy_source: str = ""     # "override" | "profile" | "default" | "manual"
-    proxy_session_id: str = ""  # Bright Data stickiness token in use
+    # Legacy-compatible, secret-free egress bookkeeping.
+    proxy_location: str = ""
+    proxy_source: str = ""     # "browserbase" | "external" | "manual"
+    proxy_session_id: str = ""  # legacy field retained for old state files
     uploaded_files: list[dict[str, Any]] = field(default_factory=list)
     # ref ("e1") -> {"xpath": "...", "role": "...", "name": "..."}
     refs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Accessibility refs are page-specific. Keep a separate map for each
+    # leased tab and mirror the active tab's map through ``refs`` for backward
+    # compatibility with the command implementations.
+    refs_by_tab: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
+    auth_state: str = "unknown"
+    auth_url: str = ""
+    auth_detail: str = ""
+    auth_checked_at: str = ""
 
     # -- persistence ----------------------------------------------------------
     def save(self) -> None:

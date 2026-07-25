@@ -1,120 +1,119 @@
-"""Where proxy locations live and how they resolve for a session.
+"""Provider-neutral browser identity, region, and egress resolution.
 
-Locations are **browser-profile based**: a silicon browses from the location
-of whichever browser profile it is assigned (resolved server-side by Glass),
-falling back to a single team default for profile-less/incognito sessions.
-
-On a Glass-managed silicon box, Glass is the source of truth:
-``GET /api/v1/silicons/me/browser-proxy`` returns this silicon's resolved
-config (team default + its assigned profile's location). The last successful
-fetch is cached locally so we can fail *closed*: if Glass is unreachable and
-the cache says a proxy was configured, we refuse to start a session rather
-than leak the box's real IP. If the cache says no proxy (or there's no cache),
-sessions start proxy-less with a warning.
-
-Standalone installs (no ``.glass.json``) keep a simple local default in
-``~/.silicon-browser/proxy.json``.
+On Glass-managed installs the live Glass response is authoritative. Its
+secret-free portion is cached only so status output can remain useful; session
+creation fails closed whenever Glass cannot confirm current egress or context
+assignment. Standalone installs default to direct networking and may use the
+CLI's explicit ``--proxy URL`` override.
 """
 
 from __future__ import annotations
 
 import json
-import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .config import HOME_DIR
-from .glass import (
-    BROWSER_PROXY_PATH,
-    PROVIDER_KEYS_PATH,
-    GlassError,
-    find_glass_config,
-    glass_request,
-)
-from .proxy import (
-    BrightDataCredentials,
-    Location,
-    ProxyError,
-    build_proxy_url,
-    get_credentials,
-    mint_session_id,
-)
+from .glass import BROWSER_PROXY_PATH, GlassError, find_glass_config, glass_request
+from .proxy import ProxyError
 
-_LOCAL_FILE = HOME_DIR / "proxy.json"        # standalone source of truth
-_CACHE_FILE = HOME_DIR / "proxy-cache.json"  # last successful Glass fetch
+_LOCAL_FILE = HOME_DIR / "egress.json"
+_CACHE_FILE = HOME_DIR / "egress-cache.json"
+EGRESS_MODES = {"direct", "browserbase", "external"}
 
 
 @dataclass
 class AssignedProfile:
-    """This silicon's assigned browser profile and its (optional) location.
-
-    ``provider`` records which provider minted ``profile_id``; when it is
-    ``"browserbase"`` the id is a Browserbase context id this install adopts
-    for its persistent sessions.
-    """
+    """The provider profile/context assigned to this silicon."""
 
     profile_id: str
     name: str = ""
-    provider: str = ""
-    location: Location | None = None
-    session_id: str = ""
+    provider: str = "browserbase"
+
+
+@dataclass
+class EgressConfig:
+    """How new provider sessions should reach the network."""
+
+    mode: str = "direct"
+    configured: bool = True
+    proxy_url: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "EgressConfig":
+        mode = str(data.get("mode") or "direct").strip().lower()
+        if mode not in EGRESS_MODES:
+            mode = "direct"
+        return cls(
+            mode=mode,
+            configured=bool(data.get("configured", mode != "external")),
+            proxy_url=str(data.get("proxy_url") or "").strip(),
+        )
+
+    def as_dict(self, *, include_secret: bool = False) -> dict[str, Any]:
+        out = {"mode": self.mode, "configured": self.configured}
+        if include_secret and self.proxy_url:
+            out["proxy_url"] = self.proxy_url
+        return out
 
 
 @dataclass
 class ProxyConfig:
-    """Resolved browser-proxy picture for this silicon/install."""
+    """Compatibility name for the complete browser runtime configuration."""
 
-    default: Location | None = None
     assigned: AssignedProfile | None = None
-    # Browserbase region the team chose (latency co-location); "" = provider
-    # default. Independent of the proxy exit location.
     region: str = ""
+    egress: EgressConfig = field(default_factory=EgressConfig)
 
     def has_any(self) -> bool:
-        return self.default is not None or (
-            self.assigned is not None and self.assigned.location is not None
-        )
+        return self.egress.mode != "direct"
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(self, *, include_secret: bool = False) -> dict[str, Any]:
         assigned = None
         if self.assigned is not None:
             assigned = {
                 "profile_id": self.assigned.profile_id,
                 "name": self.assigned.name,
                 "provider": self.assigned.provider,
-                "location": self.assigned.location.as_dict() if self.assigned.location else None,
-                "session_id": self.assigned.session_id,
             }
         return {
-            "default": self.default.as_dict() if self.default else None,
             "assigned_profile": assigned,
             "region": self.region,
+            "egress": self.egress.as_dict(include_secret=include_secret),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProxyConfig":
-        default = Location.from_dict(data.get("default") or {})
         assigned = None
         raw = data.get("assigned_profile")
         if isinstance(raw, dict) and raw.get("profile_id"):
             assigned = AssignedProfile(
                 profile_id=str(raw.get("profile_id") or ""),
                 name=str(raw.get("name") or ""),
-                provider=str(raw.get("provider") or ""),
-                location=Location.from_dict(raw.get("location") or {}),
-                session_id=str(raw.get("session_id") or ""),
+                provider=str(raw.get("provider") or "browserbase").lower(),
             )
-        return cls(default=default, assigned=assigned, region=str(data.get("region") or ""))
+        egress_raw = data.get("egress")
+        return cls(
+            assigned=assigned,
+            region=str(data.get("region") or ""),
+            egress=EgressConfig.from_dict(
+                egress_raw if isinstance(egress_raw, dict) else {}
+            ),
+        )
+
+
+@dataclass(frozen=True)
+class ResolvedEgress:
+    mode: str
+    proxy_url: str = ""
+    source: str = "glass"
 
 
 def is_glass_managed() -> bool:
     return find_glass_config() is not None
 
 
-# ---------------------------------------------------------------------------
-# Load / store
-# ---------------------------------------------------------------------------
 def _read_json(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
@@ -130,98 +129,34 @@ def _write_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def load_config() -> ProxyConfig:
-    """Fetch this silicon's resolved proxy config (Glass on silicon boxes, else
-    local). Glass mode raises :class:`GlassError` on failure."""
+    """Load live Glass configuration, or local standalone defaults."""
     if is_glass_managed():
-        data = glass_request("GET", BROWSER_PROXY_PATH)
-        config = ProxyConfig.from_dict(data or {})
-        _write_json(_CACHE_FILE, config.as_dict())
+        config = ProxyConfig.from_dict(glass_request("GET", BROWSER_PROXY_PATH) or {})
+        # Never cache an external proxy URL or any other egress secret.
+        _write_json(_CACHE_FILE, config.as_dict(include_secret=False))
         return config
     return ProxyConfig.from_dict(_read_json(_LOCAL_FILE) or {})
 
 
 def load_cached_config() -> ProxyConfig | None:
-    """The last config successfully fetched from Glass, if any."""
     data = _read_json(_CACHE_FILE)
     return ProxyConfig.from_dict(data) if data is not None else None
 
 
-def set_default_location(location: Location | None) -> None:
-    """Permanently set (or clear) the team default proxy location."""
-    if is_glass_managed():
-        if location is None:
-            glass_request("DELETE", f"{BROWSER_PROXY_PATH}/default")
-        else:
-            glass_request("PUT", f"{BROWSER_PROXY_PATH}/default", location.as_dict())
-        _refresh_cache_best_effort()
-        return
-    data = _read_json(_LOCAL_FILE) or {}
-    data["default"] = location.as_dict() if location else None
-    _write_json(_LOCAL_FILE, data)
-
-
-def set_assigned_profile_location(location: Location) -> AssignedProfile:
-    """Set the location of THIS silicon's assigned browser profile (Glass only).
-
-    The location follows the profile, so it applies to every silicon that
-    shares it. Raises :class:`ProxyError` if the silicon has no assigned
-    profile, or :class:`GlassError` on transport failure.
-    """
-    if not is_glass_managed():
-        raise ProxyError(
-            "Setting a profile location requires Glass; this is a standalone "
-            "install. Use `proxy set-default` for the local default instead."
-        )
-    try:
-        glass_request("PUT", f"{BROWSER_PROXY_PATH}/profile", location.as_dict())
-    except GlassError as exc:
-        # Glass returns 400 with a clear message when no profile is assigned.
-        raise ProxyError(str(exc)) from exc
-    _refresh_cache_best_effort()
-    config = load_config()
-    if config.assigned is None:
-        raise ProxyError("No browser profile is assigned to this silicon.")
-    return config.assigned
-
-
-def clear_assigned_profile_location() -> None:
-    """Clear this silicon's assigned browser profile's location (Glass only)."""
-    if not is_glass_managed():
-        raise ProxyError(
-            "Profile locations require Glass; use `proxy set-default` locally."
-        )
-    glass_request("DELETE", f"{BROWSER_PROXY_PATH}/profile")
-    _refresh_cache_best_effort()
-
-
 def load_region() -> str:
-    """The team's chosen Browserbase region for this silicon, best-effort.
-
-    Glass-managed installs only; falls back to the cached config when Glass is
-    unreachable and never raises — co-locating the session is an optimization,
-    not a requirement (empty → Browserbase picks its default region).
-    """
     if not is_glass_managed():
         return ""
-    config: ProxyConfig | None
     try:
-        config = load_config()
+        return load_config().region.strip()
     except GlassError:
-        config = load_cached_config()
-    return config.region.strip() if config else ""
+        cached = load_cached_config()
+        return cached.region.strip() if cached else ""
 
 
 def assigned_browserbase_context_id() -> str:
-    """The Browserbase context id Glass assigned to this silicon, or ``""``.
-
-    Glass-managed installs only. Falls back to the cached config when Glass is
-    unreachable and never raises: adopting the team profile is best-effort and
-    must not add a hard Glass dependency to session creation (the fail-closed
-    proxy check in :func:`resolve_for_session` still runs separately).
-    """
+    """Best-effort context lookup for compatibility/status code paths."""
     if not is_glass_managed():
         return ""
-    config: ProxyConfig | None
     try:
         config = load_config()
     except GlassError:
@@ -233,117 +168,31 @@ def assigned_browserbase_context_id() -> str:
     return config.assigned.profile_id.strip()
 
 
-def _refresh_cache_best_effort() -> None:
-    try:
-        config = ProxyConfig.from_dict(glass_request("GET", BROWSER_PROXY_PATH) or {})
-        _write_json(_CACHE_FILE, config.as_dict())
-    except GlassError:
-        pass
+def resolve_for_session() -> ResolvedEgress | None:
+    """Resolve provider-neutral egress for a directly created session.
 
-
-# ---------------------------------------------------------------------------
-# Resolution for session creation
-# ---------------------------------------------------------------------------
-@dataclass(frozen=True)
-class ResolvedProxy:
-    """What a new session should use, and why."""
-
-    proxy_url: str
-    location: Location
-    source: str  # "override" | "profile" | "default"
-    session_id: str = ""
-
-
-def _ensure_credentials() -> BrightDataCredentials:
-    """Bright Data credentials from env, falling back to a Glass fetch."""
-    creds = get_credentials()
-    if creds is None and is_glass_managed():
-        try:
-            keys = (glass_request("GET", PROVIDER_KEYS_PATH) or {}).get("keys") or {}
-            for name, value in keys.items():
-                if name.startswith("BRIGHTDATA_") and isinstance(value, str):
-                    os.environ.setdefault(name, value.strip())
-        except GlassError:
-            pass
-        creds = get_credentials()
-    if creds is None:
-        raise ProxyError(
-            "A proxy location is configured but Bright Data credentials are missing "
-            "(BRIGHTDATA_CUSTOMER_ID / BRIGHTDATA_ZONE / BRIGHTDATA_ZONE_PASSWORD). "
-            "Refusing to start an unproxied session. Configure the keys in Glass "
-            "or your environment, or clear the proxy location."
-        )
-    return creds
-
-
-def credentials_available() -> bool:
-    try:
-        _ensure_credentials()
-        return True
-    except ProxyError:
-        return False
-
-
-def resolve_for_session(override: Location | None = None) -> ResolvedProxy | None:
-    """Decide the proxy for a new session, failing closed when Glass is down.
-
-    Precedence: ``override`` (vpn-style, session-scoped) > this silicon's
-    assigned browser profile's location > team default. Returns None when no
-    proxy is configured anywhere.
+    Glass unavailability is a hard failure: silently falling back to another
+    network route changes the browser fingerprint and may expose an unexpected
+    address. Managed canonical sessions do not call this function because
+    Glass already applied egress while creating the provider session.
     """
-    config: ProxyConfig
-    degraded = False
     try:
         config = load_config()
     except GlassError as exc:
-        cached = load_cached_config()
-        if cached is None:
+        raise ProxyError(
+            f"Glass is unreachable ({exc}); cannot verify browser egress. "
+            "Refusing to start a session."
+        ) from exc
+    egress = config.egress
+    if egress.mode == "direct":
+        return None
+    if egress.mode == "browserbase":
+        return ResolvedEgress(mode="browserbase")
+    if egress.mode == "external":
+        if not egress.configured or not egress.proxy_url:
             raise ProxyError(
-                f"Glass is unreachable ({exc}) and no local proxy-config cache "
-                "exists. Cannot verify whether a proxy is required; refusing to "
-                "start. Retry when Glass is reachable."
-            ) from exc
-        if override is not None or cached.has_any():
-            raise ProxyError(
-                f"Glass is unreachable ({exc}) and the last-known config has a "
-                "proxy configured. Refusing to start a session that would leak "
-                "the real IP. Retry when Glass is reachable."
-            ) from exc
-        config = cached
-        degraded = True
-
-    if override is not None:
-        creds = _ensure_credentials()
-        sid = mint_session_id()
-        return ResolvedProxy(
-            proxy_url=build_proxy_url(creds, override, sid),
-            location=override,
-            source="override",
-            session_id=sid,
-        )
-
-    if config.assigned is not None and config.assigned.location is not None:
-        creds = _ensure_credentials()
-        sid = config.assigned.session_id or mint_session_id()
-        return ResolvedProxy(
-            proxy_url=build_proxy_url(creds, config.assigned.location, sid),
-            location=config.assigned.location,
-            source="profile",
-            session_id=sid,
-        )
-
-    if config.default is not None:
-        creds = _ensure_credentials()
-        sid = mint_session_id()  # per-session sticky within the session only
-        return ResolvedProxy(
-            proxy_url=build_proxy_url(creds, config.default, sid),
-            location=config.default,
-            source="default",
-            session_id=sid,
-        )
-
-    if degraded:
-        from .output import warn
-
-        warn("Glass unreachable; proceeding without a proxy (none was configured).")
-    return None
+                "External browser egress is selected in Glass but its generic "
+                "proxy URL is not configured."
+            )
+        return ResolvedEgress(mode="external", proxy_url=egress.proxy_url)
+    raise ProxyError(f"Unsupported browser egress mode: {egress.mode}.")

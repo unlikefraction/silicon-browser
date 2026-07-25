@@ -7,10 +7,12 @@ from typing import Optional
 import typer
 
 from . import __version__
+from .browser import BrowserError
 from .config import ConfigError, Options
 from .glass import GlassError
 from .output import fail
 from .proxy import ProxyError
+from .session import SessionError
 from .commands import files as file_cmds
 from .commands import inspect as inspect_cmds
 from .commands import interact as interact_cmds
@@ -29,7 +31,7 @@ app = typer.Typer(
 get_app = typer.Typer(help="Extract data from an element by @ref.", no_args_is_help=True)
 tab_app = typer.Typer(help="Manage browser tabs.", no_args_is_help=True)
 profile_app = typer.Typer(help="Manage persistent profiles.", no_args_is_help=True)
-proxy_app = typer.Typer(help="Manage proxy locations (Bright Data residential).", no_args_is_help=True)
+proxy_app = typer.Typer(help="Inspect provider-neutral browser egress.", no_args_is_help=True)
 file_app = typer.Typer(help="Manage remote browser files.", no_args_is_help=True)
 file_session_app = typer.Typer(help="Manage files in the current browser session.", no_args_is_help=True)
 file_global_app = typer.Typer(help="Legacy global file commands; unsupported on Browserbase.", no_args_is_help=True)
@@ -65,10 +67,6 @@ def main(
     ),
     incognito: bool = typer.Option(False, "--incognito", help="Ephemeral session."),
     proxy: Optional[str] = typer.Option(None, "--proxy", help="Proxy URL."),
-    location: Optional[str] = typer.Option(
-        None, "--location",
-        help="Session-scoped proxy location country[-state][-city], e.g. us-ny-newyork.",
-    ),
     user_agent: Optional[str] = typer.Option(None, "--user-agent", help="Custom UA."),
     solve_captcha: bool = typer.Option(False, "--solve-captcha", help="Auto-solve CAPTCHAs."),
     _v: bool = typer.Option(False, "--version", callback=_version, is_eager=True),
@@ -78,7 +76,6 @@ def main(
         profile=profile,
         incognito=incognito,
         proxy=proxy,
-        location=location,
         user_agent=user_agent,
         solve_captcha=solve_captcha,
     )
@@ -363,32 +360,7 @@ def profile_delete(ctx: typer.Context, name: str):
     manage_cmds.cmd_profile_delete(_opts(ctx), name)
 
 
-# --- proxy -------------------------------------------------------------------
-@proxy_app.command("connect")
-def proxy_connect(
-    ctx: typer.Context,
-    location: str = typer.Argument(..., help="country[-state][-city], e.g. de or us-ny-newyork."),
-    any_city: bool = typer.Option(False, "--any-city", help="Allow a city not in the known list."),
-):
-    """Route the current session through a location, vpn-style (this session only)."""
-    proxy_cmds.cmd_proxy_connect(_opts(ctx), location, any_city)
-
-
-@proxy_app.command("locations")
-def proxy_locations(
-    ctx: typer.Context,
-    country: Optional[str] = typer.Argument(None, help="Country code to list its cities (e.g. in)."),
-):
-    """List valid proxy locations (countries, or one country's cities)."""
-    proxy_cmds.cmd_proxy_locations(_opts(ctx), country)
-
-
-@proxy_app.command("disconnect")
-def proxy_disconnect(ctx: typer.Context):
-    """Drop the session's location override (back to profile/default routing)."""
-    proxy_cmds.cmd_proxy_disconnect(_opts(ctx))
-
-
+# --- browser egress ----------------------------------------------------------
 @proxy_app.command("current")
 def proxy_current(ctx: typer.Context):
     """Show what proxy the current session is using."""
@@ -397,37 +369,14 @@ def proxy_current(ctx: typer.Context):
 
 @proxy_app.command("status")
 def proxy_status(ctx: typer.Context):
-    """Show configured proxy locations and what the current session uses."""
+    """Show configured egress and what the current session uses."""
     proxy_cmds.cmd_proxy_status(_opts(ctx))
-
-
-@proxy_app.command("set-location")
-def proxy_set_location(
-    ctx: typer.Context,
-    location: Optional[str] = typer.Argument(None, help="country[-state][-city], e.g. in-mumbai."),
-    clear: bool = typer.Option(False, "--clear", help="Clear the profile's location."),
-    any_city: bool = typer.Option(False, "--any-city", help="Allow a city not in the known list."),
-):
-    """Set the location of this silicon's assigned browser profile (applies to
-    every silicon that shares the profile)."""
-    proxy_cmds.cmd_proxy_set_location(_opts(ctx), location, clear, any_city)
-
-
-@proxy_app.command("set-default")
-def proxy_set_default(
-    ctx: typer.Context,
-    location: Optional[str] = typer.Argument(None, help="country[-state][-city]."),
-    clear: bool = typer.Option(False, "--clear", help="Remove the default location."),
-    any_city: bool = typer.Option(False, "--any-city", help="Allow a city not in the known list."),
-):
-    """Permanently set the team default proxy location (profile-less sessions)."""
-    proxy_cmds.cmd_proxy_set_default(_opts(ctx), location, clear, any_city)
 
 
 def run() -> None:
     try:
         app()
-    except (ConfigError, ProxyError, GlassError) as exc:
+    except (BrowserError, ConfigError, GlassError, ProxyError, SessionError) as exc:
         fail(str(exc))
 
 

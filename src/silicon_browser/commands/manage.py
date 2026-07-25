@@ -18,7 +18,7 @@ def _fmt_local(dt: datetime) -> str:
 
 
 def cmd_status(opts: Options) -> None:
-    state = SessionState.load(opts.session)
+    state = get_live_state(opts.session)
     if state is None:
         info(f"No session named '{opts.session}'.")
         return
@@ -27,21 +27,32 @@ def cmd_status(opts: Options) -> None:
         info(f"  profile: {state.profile}")
     if state.context_id:
         info(f"  context: {state.context_id}")
-    try:
-        remote = get_client().get_session(state.session_id)
-        info(f"  status:  {remote.get('status', '-')}")
-        expires = str(remote.get("expiresAt") or state.expires_at or "")
+    if state.managed_by_glass:
+        info(f"  status:  canonical generation {state.generation}")
+        info(f"  registry: {state.registry_id}")
+        info(f"  tab leases: {len(state.tab_leases)}")
+        if state.auth_state == "reauth_required":
+            warn(f"  auth: reauthentication required at {state.auth_url or 'current page'}")
+        else:
+            info(f"  auth: {state.auth_state}")
+        expires = state.expires_at
+    else:
+        try:
+            remote = get_client().get_session(state.session_id)
+            info(f"  status:  {remote.get('status', '-')}")
+            expires = str(remote.get("expiresAt") or state.expires_at or "")
+            if remote.get("proxyBytes") is not None:
+                info(f"  proxy bytes: {remote.get('proxyBytes')}")
+        except Exception as exc:  # noqa: BLE001
+            expires = state.expires_at
+            warn(f"Could not reach Browserbase for live details: {exc}")
+    if expires:
         try:
             expires_at = datetime.fromisoformat(expires.replace("Z", "+00:00"))
             info(f"  expires: {_fmt_local(expires_at)}")
         except ValueError:
-            if expires:
-                info(f"  expires: {expires}")
-        if remote.get("proxyBytes") is not None:
-            info(f"  proxy bytes: {remote.get('proxyBytes')}")
-    except Exception as exc:  # noqa: BLE001
-        warn(f"Could not reach Browserbase for live details: {exc}")
-    info(f"  proxy:   {describe_session_proxy(state, opts.session).split(': ', 1)[1]}")
+            info(f"  expires: {expires}")
+    info(f"  egress:  {describe_session_proxy(state, opts.session).split(': ', 1)[1]}")
     info(f"  viewer:  {state.session_viewer_url}")
 
 

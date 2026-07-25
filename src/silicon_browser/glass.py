@@ -1,7 +1,8 @@
-"""Glass integration: provider keys and browser-proxy config.
+"""Glass integration: browser runtime, identity, and provider configuration.
 
-On a provisioned silicon box, Glass is the single source of truth for
-provider secrets and proxy locations; nothing sensitive is stored on disk.
+On a provisioned silicon box, Glass is the single source of truth for browser
+context assignment, canonical provider sessions, tab leases, and egress.
+Nothing sensitive is stored on disk.
 The stemcell exports the keys into the environment of the processes it
 spawns, but a manual shell (e.g. an SSH session) never inherits them. This
 module lets the CLI talk to Glass itself using the silicon's identity file
@@ -26,6 +27,7 @@ GLASS_CONFIG_ENV = "SILICON_GLASS_CONFIG"
 PROVIDER_KEYS_PATH = "/api/v1/silicons/me/provider-keys"
 BROWSER_PROXY_PATH = "/api/v1/silicons/me/browser-proxy"
 BROWSER_SESSIONS_PATH = "/api/v1/silicons/me/browser-sessions"
+BROWSER_RUNTIME_PATH = "/api/v1/silicons/me/browser-runtime"
 SILICON_ME_PATH = "/api/v1/silicons/me"
 _TIMEOUT_SECONDS = 15.0
 
@@ -38,15 +40,13 @@ _BROWSERBASE_CONFIG_NAMES = (
     "BROWSERBASE_PROJECT_ID",
     "SILICON_BROWSER_PROJECT_ID",
 )
-_BRIGHTDATA_KEY_NAMES = (
-    "BRIGHTDATA_CUSTOMER_ID",
-    "BRIGHTDATA_ZONE",
-    "BRIGHTDATA_ZONE_PASSWORD",
-)
-
-
 class GlassError(Exception):
     """Glass was needed but could not be reached or refused the request."""
+
+    def __init__(self, message: str, *, status_code: int = 0, detail: str = ""):
+        super().__init__(message)
+        self.status_code = status_code
+        self.detail = detail
 
 
 def find_glass_config(start: Path | None = None) -> Path | None:
@@ -112,7 +112,9 @@ def glass_request(method: str, path: str, json_body: dict | None = None) -> dict
             pass
         raise GlassError(
             f"Glass rejected {method} {path}: {exc.response.status_code}"
-            + (f" ({detail})" if detail else "")
+            + (f" ({detail})" if detail else ""),
+            status_code=exc.response.status_code,
+            detail=detail,
         ) from exc
     except httpx.HTTPError as exc:
         raise GlassError(f"Could not reach Glass: {exc}") from exc
@@ -130,16 +132,14 @@ def fetch_api_key_from_glass() -> str:
     """Fetch this silicon's browser provider API key from Glass.
 
     Best-effort: returns "" on any failure so the caller can fall through to
-    its normal missing-key error. The secret is never written to disk. As a
-    side effect, exports any Bright Data proxy credentials found in the same
-    response into ``os.environ`` so proxy support works in manual shells too.
+    its normal missing-key error. The secret is never written to disk.
     """
     try:
         keys = (glass_request("GET", PROVIDER_KEYS_PATH) or {}).get("keys") or {}
     except GlassError:
         return ""
 
-    for name in (*_BROWSERBASE_CONFIG_NAMES, *_BRIGHTDATA_KEY_NAMES):
+    for name in _BROWSERBASE_CONFIG_NAMES:
         value = keys.get(name)
         if isinstance(value, str) and value.strip() and not os.environ.get(name):
             os.environ[name] = value.strip()
@@ -151,6 +151,61 @@ def fetch_api_key_from_glass() -> str:
     return ""
 
 
+def acquire_browser_tab(
+    session_name: str,
+    client_tab_id: str,
+) -> dict:
+    """Acquire one tab lease in the assigned context's canonical session."""
+    return glass_request(
+        "POST",
+        f"{BROWSER_RUNTIME_PATH}/acquire",
+        {
+            "session_name": session_name,
+            "client_tab_id": client_tab_id,
+        },
+    )
+
+
+def heartbeat_browser_tab(
+    lease_id: str,
+    *,
+    title: str = "",
+    url: str = "",
+    auth_state: str = "",
+    auth_url: str = "",
+    auth_detail: str = "",
+) -> dict:
+    """Renew a tab lease and optionally report page/authentication state."""
+    payload = {"title": title, "url": url}
+    if auth_state:
+        payload.update(
+            {
+                "auth_state": auth_state,
+                "auth_url": auth_url,
+                "auth_detail": auth_detail,
+            }
+        )
+    return glass_request(
+        "POST",
+        f"{BROWSER_RUNTIME_PATH}/leases/{lease_id}/heartbeat",
+        payload,
+    )
+
+
+def release_browser_tab(
+    lease_id: str,
+    *,
+    title: str = "",
+    url: str = "",
+) -> dict:
+    """Release one owned tab without affecting other clients' leases."""
+    return glass_request(
+        "POST",
+        f"{BROWSER_RUNTIME_PATH}/leases/{lease_id}/release",
+        {"title": title, "url": url},
+    )
+
+
 def report_browser_session(
     state,
     *,
@@ -159,6 +214,8 @@ def report_browser_session(
     title: str = "",
 ) -> bool:
     """Best-effort registration of a live browser session with Glass."""
+    if getattr(state, "managed_by_glass", False):
+        return True
     payload = {
         "provider_session_id": state.session_id,
         "session_name": state.name,
@@ -181,6 +238,8 @@ def report_browser_session(
 
 def complete_browser_session(state, *, ended_at: str = "") -> bool:
     """Best-effort request for Glass to archive a completed provider session."""
+    if getattr(state, "managed_by_glass", False):
+        return True
     payload = {
         "session_name": state.name,
         "profile_name": state.profile or "",

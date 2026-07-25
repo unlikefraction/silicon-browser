@@ -10,8 +10,7 @@ from ..browser import connect
 from ..browserbase_client import get_client
 from ..config import Options, SILICON_BROWSER_API_KEY_ENV, get_api_key, save_api_key
 from ..output import fail, info, success, warn
-from ..proxy import is_proxy_tunnel_failure
-from ..session import create_session, ensure_session, release_session
+from ..session import ensure_session, release_session
 from ..state import SessionState
 
 
@@ -31,34 +30,8 @@ def _navigate(state: SessionState, target: str) -> tuple[str, str]:
 def cmd_open(opts: Options, url: str, timeout_minutes: int | None = None) -> None:
     target = _normalize_url(url)
     timeout_ms = timeout_minutes * 60 * 1000 if timeout_minutes is not None else None
-    try:
-        state = ensure_session(opts, timeout_ms=timeout_ms)
-    except Exception as exc:
-        if not is_proxy_tunnel_failure(exc):
-            raise
-        warn(
-            "Proxy tunnel failed while starting the browser; opening without "
-            "a proxy. The replacement session will use its direct IP."
-        )
-        state = create_session(opts, timeout_ms=timeout_ms, without_proxy=True)
-    try:
-        title, final_url = _navigate(state, target)
-    except Exception as exc:
-        has_proxy = bool(state.proxy_location or state.proxy_source == "manual")
-        if not has_proxy or not is_proxy_tunnel_failure(exc):
-            raise
-        warn(
-            "Proxy tunnel failed; opening without a proxy. "
-            "The replacement session will use its direct IP."
-        )
-        fallback_timeout_ms = state.timeout_ms or timeout_ms
-        release_session(opts.session)
-        state = create_session(
-            opts,
-            timeout_ms=fallback_timeout_ms,
-            without_proxy=True,
-        )
-        title, final_url = _navigate(state, target)
+    state = ensure_session(opts, timeout_ms=timeout_ms)
+    title, final_url = _navigate(state, target)
     success(f"Opened [bold]{final_url}[/bold]")
     from ..glass import report_browser_session
 
@@ -104,6 +77,24 @@ def cmd_login(opts: Options, key: str | None) -> None:
 
 def cmd_install(opts: Options) -> None:
     """No local Chrome to download; verify connectivity and credentials."""
+    from ..proxy_config import is_glass_managed, load_config
+
+    if is_glass_managed():
+        try:
+            config = load_config()
+        except Exception as exc:  # noqa: BLE001
+            fail(f"Could not verify Glass browser configuration: {exc}")
+            return
+        success("Glass browser coordination is reachable.")
+        if config.assigned:
+            info(
+                "  assigned context: "
+                f"{config.assigned.name or config.assigned.profile_id}"
+            )
+        else:
+            warn("  no persisted browser context is assigned to this Silicon")
+        info(f"  egress: {config.egress.mode}")
+        return
     try:
         key = get_api_key()
     except Exception as exc:  # ConfigError

@@ -1,6 +1,6 @@
 [project]
 name = "silicon-browser"
-version = "1.0.7"
+version = "1.0.8"
 description = "Terminal-native cloud browser CLI for AI agents."
 readme = "README.md"
 requires-python = ">=3.10"

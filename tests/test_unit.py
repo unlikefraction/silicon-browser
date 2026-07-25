@@ -142,21 +142,17 @@ def test_fetch_api_key_from_glass(tmp_path, monkeypatch):
                 "keys": {
                     "BROWSERBASE_API_KEY": "bb-from-glass",
                     "BROWSERBASE_PROJECT_ID": "proj-123",
-                    "BRIGHTDATA_ZONE": "resi1",
                 }
             },
             request=httpx.Request(method, url),
         )
 
     monkeypatch.setattr(httpx, "request", fake_request)
-    monkeypatch.delenv("BRIGHTDATA_ZONE", raising=False)
     monkeypatch.delenv("BROWSERBASE_PROJECT_ID", raising=False)
     assert glass.fetch_api_key_from_glass() == "bb-from-glass"
     assert seen["method"] == "GET"
     assert seen["url"] == "https://glass.example.com/api/v1/silicons/me/provider-keys"
     assert seen["headers"]["X-Silicon-Key"] == "scs_live_x"
-    # Bright Data creds ride along into the environment for proxy support.
-    assert os.environ["BRIGHTDATA_ZONE"] == "resi1"
     assert os.environ["BROWSERBASE_PROJECT_ID"] == "proj-123"
 
 
@@ -290,6 +286,24 @@ def test_profile_context_prefers_glass_assigned(monkeypatch):
     assert _profile_context_id("silicon") == "ctx_team"
 
 
+def test_profile_context_uses_glass_assignment_without_cli_profile(monkeypatch):
+    from silicon_browser import proxy_config
+    from silicon_browser.session import _profile_context_id
+
+    monkeypatch.setattr(proxy_config, "assigned_browserbase_context_id", lambda: "ctx_team")
+
+    assert _profile_context_id(None) == "ctx_team"
+
+
+def test_profile_context_without_assignment_or_name_is_ephemeral(monkeypatch):
+    from silicon_browser import proxy_config
+    from silicon_browser.session import _profile_context_id
+
+    monkeypatch.setattr(proxy_config, "assigned_browserbase_context_id", lambda: "")
+
+    assert _profile_context_id(None) is None
+
+
 def test_interactive_url():
     from silicon_browser.commands.share import _interactive_url
 
@@ -349,6 +363,115 @@ def test_build_create_kwargs():
     assert "proxies" not in bare
 
 
+def test_create_session_honors_context_override(monkeypatch):
+    from silicon_browser import session
+    from silicon_browser.config import Options
+
+    class FakeClient:
+        def __init__(self):
+            self.payloads = []
+
+        def create_session(self, payload):
+            self.payloads.append(dict(payload))
+            return {"id": "replacement", "connectUrl": "wss://replacement"}
+
+        def get_debug_urls(self, session_id):
+            return {}
+
+    client = FakeClient()
+    monkeypatch.setattr(session, "get_client", lambda: client)
+    monkeypatch.setattr(
+        session,
+        "_profile_context_id",
+        lambda profile: pytest.fail("profile lookup should be bypassed by the override"),
+    )
+    monkeypatch.setattr(session, "_resolve_egress", lambda opts: None)
+    monkeypatch.setattr(session, "load_region", lambda: "", raising=False)
+
+    state = session.create_session(
+        Options(session="s"),
+        context_override={"browserbase_context_id": "ctx-assigned"},
+    )
+
+    assert client.payloads[0]["browserSettings"]["context"] == {
+        "id": "ctx-assigned",
+        "persist": True,
+    }
+    assert state.context_id == "ctx-assigned"
+
+
+def test_ensure_session_replaces_live_session_with_wrong_context(monkeypatch):
+    from silicon_browser import session
+    from silicon_browser.config import Options
+    from silicon_browser.state import SessionState
+
+    existing = SessionState(
+        name="s",
+        session_id="old",
+        websocket_url="wss://old",
+        context_id="ctx-old",
+    )
+    replacement = SessionState(
+        name="s",
+        session_id="new",
+        websocket_url="wss://new",
+        context_id="ctx-assigned",
+    )
+    released = []
+    created = []
+
+    monkeypatch.setattr(session, "_profile_context_id", lambda profile: "ctx-assigned")
+    monkeypatch.setattr(session, "get_live_state", lambda name: existing)
+    monkeypatch.setattr(session, "release_session", lambda name: released.append(name) or True)
+    monkeypatch.setattr(
+        session,
+        "create_session",
+        lambda opts, timeout_ms=None, **kwargs: created.append((timeout_ms, kwargs))
+        or replacement,
+    )
+
+    result = session.ensure_session(Options(session="s"), timeout_ms=120_000)
+
+    assert result is replacement
+    assert released == ["s"]
+    assert created == [
+        (120_000, {"context_override": {"browserbase_context_id": "ctx-assigned"}})
+    ]
+
+
+def test_ensure_session_adopts_registry_after_releasing_legacy_writer(monkeypatch):
+    from silicon_browser import proxy_config, session
+    from silicon_browser.config import Options
+    from silicon_browser.state import SessionState
+
+    existing = SessionState(
+        name="s",
+        session_id="legacy",
+        websocket_url="wss://legacy",
+        context_id="ctx-assigned",
+    )
+    replacement = SessionState(
+        name="s",
+        session_id="canonical",
+        websocket_url="wss://canonical",
+        context_id="ctx-assigned",
+        managed_by_glass=True,
+    )
+    released = []
+    slept = []
+
+    monkeypatch.setattr(session, "_profile_context_id", lambda profile: "ctx-assigned")
+    monkeypatch.setattr(session, "get_live_state", lambda name: existing)
+    monkeypatch.setattr(proxy_config, "is_glass_managed", lambda: True)
+    monkeypatch.setattr(session, "release_session", lambda name: released.append(name) or True)
+    monkeypatch.setattr(session.time, "sleep", lambda seconds: slept.append(seconds))
+    monkeypatch.setattr(session, "create_session", lambda opts, timeout_ms=None: replacement)
+
+    assert session.ensure_session(Options(session="s")) is replacement
+    assert released == ["s"]
+    assert slept == [session.CONTEXT_SETTLE_SECONDS]
+
+
 def test_browserbase_timeout_clamps():
     from silicon_browser.session import _timeout_seconds
 
@@ -377,8 +500,8 @@ def test_create_session_can_explicitly_bypass_proxy(monkeypatch):
     monkeypatch.setattr(session, "_profile_context_id", lambda profile: None)
     monkeypatch.setattr(
         session,
-        "_resolve_proxy",
-        lambda opts, override: pytest.fail("proxy resolution should be bypassed"),
+        "_resolve_egress",
+        lambda opts: pytest.fail("egress resolution should be bypassed"),
     )
 
     state = session.create_session(
@@ -411,7 +534,7 @@ def test_proxy_tunnel_failure_detection():
     assert not is_proxy_tunnel_failure(RuntimeError("net::ERR_NAME_NOT_RESOLVED"))
 
 
-def test_open_retries_without_proxy_after_tunnel_failure(monkeypatch):
+def test_open_never_silently_changes_egress_after_tunnel_failure(monkeypatch):
     from silicon_browser.commands import navigate
     from silicon_browser.config import Options
     from silicon_browser.state import SessionState
@@ -422,75 +545,35 @@ def test_open_retries_without_proxy_after_tunnel_failure(monkeypatch):
         session_id="proxied",
         websocket_url="wss://proxied",
         timeout_ms=120_000,
-        proxy_location="us",
-        proxy_source="default",
+        proxy_source="external",
     )
-    direct = SessionState(
-        name="s",
-        session_id="direct",
-        websocket_url="wss://direct",
-    )
-    navigated = []
-    created = []
-    released = []
 
     monkeypatch.setattr(navigate, "ensure_session", lambda *args, **kwargs: proxied)
-
-    def fake_navigate(state, target):
-        navigated.append((state.session_id, target))
-        if state is proxied:
-            raise RuntimeError("net::ERR_TUNNEL_CONNECTION_FAILED")
-        return "Example", target
-
-    def fake_create(opts, **kwargs):
-        created.append(kwargs)
-        return direct
-
-    monkeypatch.setattr(navigate, "_navigate", fake_navigate)
-    monkeypatch.setattr(navigate, "create_session", fake_create)
-    monkeypatch.setattr(navigate, "release_session", lambda name: released.append(name))
-
-    navigate.cmd_open(opts, "example.com")
-
-    assert navigated == [
-        ("proxied", "https://example.com"),
-        ("direct", "https://example.com"),
-    ]
-    assert created == [{"timeout_ms": 120_000, "without_proxy": True}]
-    assert released == ["s"]
-
-
-def test_open_retries_without_proxy_when_session_startup_tunnel_fails(monkeypatch):
-    from silicon_browser.commands import navigate
-    from silicon_browser.config import Options
-    from silicon_browser.state import SessionState
-
-    opts = Options(session="s", proxy="http://proxy.example:8080")
-    direct = SessionState(
-        name="s",
-        session_id="direct",
-        websocket_url="wss://direct",
-    )
-    created = []
-
-    def fail_start(*args, **kwargs):
-        raise RuntimeError("Proxy tunnel failed")
-
-    monkeypatch.setattr(navigate, "ensure_session", fail_start)
-    monkeypatch.setattr(
-        navigate,
-        "create_session",
-        lambda opts, **kwargs: created.append(kwargs) or direct,
-    )
     monkeypatch.setattr(
         navigate,
         "_navigate",
-        lambda state, target: ("Example", target),
+        lambda state, target: (_ for _ in ()).throw(
+            RuntimeError("net::ERR_TUNNEL_CONNECTION_FAILED")
+        ),
     )
 
-    navigate.cmd_open(opts, "example.com", timeout_minutes=2)
+    with pytest.raises(RuntimeError, match="ERR_TUNNEL_CONNECTION_FAILED"):
+        navigate.cmd_open(opts, "example.com")
 
-    assert created == [{"timeout_ms": 120_000, "without_proxy": True}]
+
+def test_open_never_silently_retries_startup_without_proxy(monkeypatch):
+    from silicon_browser.commands import navigate
+    from silicon_browser.config import Options
+
+    opts = Options(session="s", proxy="http://proxy.example:8080")
+    monkeypatch.setattr(
+        navigate,
+        "ensure_session",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("Proxy tunnel failed")),
+    )
+
+    with pytest.raises(RuntimeError, match="Proxy tunnel failed"):
+        navigate.cmd_open(opts, "example.com", timeout_minutes=2)
 
 
 def test_file_path_helpers():
@@ -539,79 +622,56 @@ def test_files_data_accepts_pydantic_aliases():
 
 
 # ---------------------------------------------------------------------------
-# Proxy: locations, Bright Data URLs, config resolution
+# Provider-neutral egress resolution
 # ---------------------------------------------------------------------------
-def test_parse_location():
-    from silicon_browser.proxy import Location, ProxyError, parse_location
+def test_egress_config_parses_supported_modes():
+    from silicon_browser.proxy_config import EgressConfig
 
-    assert parse_location("us") == Location("us")
-    assert parse_location("US-NY") == Location("us", state="ny")
-    assert parse_location("us-newyork") == Location("us", city="newyork")
-    assert parse_location("us-ny-newyork") == Location("us", "ny", "newyork")
-    assert str(parse_location("us-ny-newyork")) == "us-ny-newyork"
-
-    for bad in ("", "usa", "us-ny-newyork-extra", "u$", "us-new york"):
-        with pytest.raises(ProxyError):
-            parse_location(bad)
-
-
-def test_build_proxy_url():
-    from silicon_browser.proxy import BrightDataCredentials, Location, build_proxy_url
-
-    creds = BrightDataCredentials("cust1", "resi1", "pw")
-    url = build_proxy_url(creds, Location("us", "ny", "newyork"), "abc123")
-    assert url == (
-        "http://brd-customer-cust1-zone-resi1-country-us-state-ny"
-        "-city-newyork-session-abc123:pw@brd.superproxy.io:33335"
+    assert EgressConfig.from_dict({}).mode == "direct"
+    assert EgressConfig.from_dict({"mode": "browserbase"}).mode == "browserbase"
+    external = EgressConfig.from_dict(
+        {
+            "mode": "external",
+            "configured": True,
+            "proxy_url": "http://user:pass@proxy.example:8080",
+        }
     )
-    # Country-only, no session id -> rotating IPs in-country.
-    assert build_proxy_url(creds, Location("de")) == (
-        "http://brd-customer-cust1-zone-resi1-country-de:pw@brd.superproxy.io:33335"
-    )
+    assert external.mode == "external"
+    assert external.configured is True
+    assert external.proxy_url.endswith("proxy.example:8080")
 
 
 @pytest.fixture
 def _standalone(monkeypatch, tmp_path):
-    """No .glass.json anywhere + Bright Data creds in env."""
+    """No .glass.json anywhere."""
     from silicon_browser import glass
 
     monkeypatch.setenv(glass.GLASS_CONFIG_ENV, str(tmp_path / "missing.json"))
-    monkeypatch.setenv("BRIGHTDATA_CUSTOMER_ID", "cust1")
-    monkeypatch.setenv("BRIGHTDATA_ZONE", "resi1")
-    monkeypatch.setenv("BRIGHTDATA_ZONE_PASSWORD", "pw")
 
 
-def test_local_default_roundtrip(_standalone):
+def test_standalone_defaults_to_direct_egress(_standalone):
     from silicon_browser import proxy_config
-    from silicon_browser.proxy import Location
 
     assert not proxy_config.is_glass_managed()
     assert proxy_config.load_config().has_any() is False
-
-    proxy_config.set_default_location(Location("de"))
-    config = proxy_config.load_config()
-    assert str(config.default) == "de"
-    assert config.assigned is None
-
-    proxy_config.set_default_location(None)
-    assert proxy_config.load_config().has_any() is False
+    assert proxy_config.resolve_for_session() is None
 
 
 def test_config_from_dict_parses_assigned_profile():
     from silicon_browser.proxy_config import ProxyConfig
 
     cfg = ProxyConfig.from_dict({
-        "default": {"country": "de"},
         "assigned_profile": {
-            "profile_id": "p1", "name": "team-browser",
-            "location": {"country": "in", "city": "mumbai"}, "session_id": "abc",
+            "profile_id": "p1",
+            "name": "team-browser",
+            "provider": "browserbase",
         },
+        "egress": {"mode": "browserbase", "configured": True},
     })
-    assert str(cfg.default) == "de"
     assert cfg.assigned.profile_id == "p1"
     assert cfg.assigned.name == "team-browser"
-    assert str(cfg.assigned.location) == "in-mumbai"
-    assert cfg.assigned.session_id == "abc"
+    assert cfg.assigned.provider == "browserbase"
+    assert cfg.egress.mode == "browserbase"
     assert cfg.has_any() is True
 
 
@@ -624,62 +684,50 @@ def test_config_parses_region_and_roundtrips():
     assert ProxyConfig.from_dict({}).region == ""
 
 
-def test_resolve_precedence_profile_over_default(_standalone, monkeypatch):
+def test_resolve_browserbase_egress(_standalone, monkeypatch):
     from silicon_browser import proxy_config
-    from silicon_browser.proxy import Location
-    from silicon_browser.proxy_config import AssignedProfile, ProxyConfig
+    from silicon_browser.proxy_config import EgressConfig, ProxyConfig
 
-    # Craft a resolved config as Glass would return it.
-    cfg = ProxyConfig(
-        default=Location("de"),
-        assigned=AssignedProfile("p1", "team-browser", location=Location("in", city="mumbai"), session_id="stick1"),
-    )
+    cfg = ProxyConfig(egress=EgressConfig(mode="browserbase", configured=True))
     monkeypatch.setattr(proxy_config, "load_config", lambda: cfg)
-
-    # Assigned profile beats the default; keeps its sticky id.
     r = proxy_config.resolve_for_session()
-    assert r.source == "profile" and str(r.location) == "in-mumbai"
-    assert r.session_id == "stick1"
-    assert "-session-stick1" in r.proxy_url
-
-    # Session override beats everything.
-    r = proxy_config.resolve_for_session(Location("jp"))
-    assert r.source == "override" and str(r.location) == "jp"
+    assert r.mode == "browserbase"
+    assert r.proxy_url == ""
 
 
-def test_resolve_falls_back_to_default(_standalone, monkeypatch):
+def test_resolve_external_egress(_standalone, monkeypatch):
     from silicon_browser import proxy_config
-    from silicon_browser.proxy import Location
-    from silicon_browser.proxy_config import ProxyConfig
+    from silicon_browser.proxy_config import EgressConfig, ProxyConfig
 
-    # No assigned profile -> team default; fresh session id each time.
-    monkeypatch.setattr(proxy_config, "load_config", lambda: ProxyConfig(default=Location("de")))
-    r1 = proxy_config.resolve_for_session()
-    r2 = proxy_config.resolve_for_session()
-    assert r1.source == "default" and str(r1.location) == "de"
-    assert r1.session_id != r2.session_id
-
-    # Assigned profile with no location -> still falls back to default.
-    from silicon_browser.proxy_config import AssignedProfile
-    monkeypatch.setattr(proxy_config, "load_config",
-                        lambda: ProxyConfig(default=Location("de"),
-                                            assigned=AssignedProfile("p1", "x", location=None, session_id="")))
-    assert proxy_config.resolve_for_session().source == "default"
-
-    # Nothing configured -> no proxy.
-    monkeypatch.setattr(proxy_config, "load_config", lambda: ProxyConfig())
-    assert proxy_config.resolve_for_session() is None
+    monkeypatch.setattr(
+        proxy_config,
+        "load_config",
+        lambda: ProxyConfig(
+            egress=EgressConfig(
+                mode="external",
+                configured=True,
+                proxy_url="http://proxy.example:8080",
+            )
+        ),
+    )
+    resolved = proxy_config.resolve_for_session()
+    assert resolved.mode == "external"
+    assert resolved.proxy_url == "http://proxy.example:8080"
 
 
-def test_resolve_requires_credentials(_standalone, monkeypatch):
+def test_resolve_external_requires_generic_url(_standalone, monkeypatch):
     from silicon_browser import proxy_config
-    from silicon_browser.proxy import Location, ProxyError
-    from silicon_browser.proxy_config import ProxyConfig
+    from silicon_browser.proxy import ProxyError
+    from silicon_browser.proxy_config import EgressConfig, ProxyConfig
 
-    monkeypatch.setattr(proxy_config, "load_config", lambda: ProxyConfig(default=Location("de")))
-    for name in ("BRIGHTDATA_CUSTOMER_ID", "BRIGHTDATA_ZONE", "BRIGHTDATA_ZONE_PASSWORD"):
-        monkeypatch.delenv(name)
-    with pytest.raises(ProxyError, match="credentials are missing"):
+    monkeypatch.setattr(
+        proxy_config,
+        "load_config",
+        lambda: ProxyConfig(
+            egress=EgressConfig(mode="external", configured=False)
+        ),
+    )
+    with pytest.raises(ProxyError, match="generic proxy URL"):
         proxy_config.resolve_for_session()
 
 
@@ -698,18 +746,17 @@ def test_fail_closed_when_glass_down(tmp_path, monkeypatch):
 
     monkeypatch.setattr(httpx, "request", down)
 
-    # Glass down + no cache -> refuse (can't tell if a proxy is required).
-    with pytest.raises(ProxyError, match="no local proxy-config cache"):
+    # A cache is status-only: session creation always requires live Glass so a
+    # route/context change can never happen silently.
+    with pytest.raises(ProxyError, match="cannot verify browser egress"):
         proxy_config.resolve_for_session()
 
-    # Glass down + cache has a proxy -> refuse (fail closed).
-    proxy_config._write_json(proxy_config._CACHE_FILE, {"default": {"country": "de"}, "assigned_profile": None})
+    proxy_config._write_json(
+        proxy_config._CACHE_FILE,
+        {"assigned_profile": None, "egress": {"mode": "direct"}},
+    )
     with pytest.raises(ProxyError, match="Refusing to start"):
         proxy_config.resolve_for_session()
-
-    # Glass down + cache says nothing configured -> proceed unproxied.
-    proxy_config._write_json(proxy_config._CACHE_FILE, {"default": None, "assigned_profile": None})
-    assert proxy_config.resolve_for_session() is None
 
 
 def test_glass_config_fetch_updates_cache(tmp_path, monkeypatch):
@@ -725,19 +772,30 @@ def test_glass_config_fetch_updates_cache(tmp_path, monkeypatch):
         assert url.endswith("/api/v1/silicons/me/browser-proxy")
         return httpx.Response(
             200,
-            json={"default": {"country": "de"},
-                  "assigned_profile": {"profile_id": "p1", "name": "b",
-                                       "location": {"country": "us", "state": "ny"}, "session_id": "abc"}},
+            json={
+                "assigned_profile": {
+                    "profile_id": "p1",
+                    "name": "b",
+                    "provider": "browserbase",
+                },
+                "region": "ap-southeast-1",
+                "egress": {
+                    "mode": "external",
+                    "configured": True,
+                    "proxy_url": "http://user:pass@proxy.example:8080",
+                },
+            },
             request=httpx.Request(method, url),
         )
 
     monkeypatch.setattr(httpx, "request", fake_request)
     config = proxy_config.load_config()
-    assert str(config.default) == "de"
-    assert config.assigned.session_id == "abc"
-    assert str(config.assigned.location) == "us-ny"
+    assert config.assigned.profile_id == "p1"
+    assert config.egress.proxy_url.endswith("proxy.example:8080")
     cached = proxy_config.load_cached_config()
-    assert cached is not None and str(cached.default) == "de"
+    assert cached is not None
+    assert cached.egress.mode == "external"
+    assert cached.egress.proxy_url == ""  # secrets are never cached
 
 
 def test_session_state_proxy_fields_roundtrip():
@@ -774,11 +832,9 @@ def test_describe_session_proxy():
         name="s",
         session_id="x",
         websocket_url="wss://x",
-        proxy_location="in-mumbai",
-        proxy_source="profile",
-        proxy_session_id="stick1",
+        managed_by_glass=True,
     )
-    assert describe_session_proxy(st, "s") == "session 's': in-mumbai ([dim]profile, ip:stick1[/dim])"
+    assert "Glass-managed canonical egress" in describe_session_proxy(st, "s")
 
     manual = SessionState(
         name="s",
@@ -786,38 +842,202 @@ def test_describe_session_proxy():
         websocket_url="wss://x",
         proxy_source="manual",
     )
-    assert "manual --proxy URL" in describe_session_proxy(manual, "s")
+    assert "external --proxy URL" in describe_session_proxy(manual, "s")
     assert "http://" not in describe_session_proxy(manual, "s")
 
 
-def test_parse_location_validates_country_and_city():
-    from silicon_browser.proxy import ProxyError, parse_location
+def test_managed_session_state_roundtrip_keeps_tab_leases_and_refs():
+    from silicon_browser.state import SessionState
 
-    # Valid: known country + known city.
-    assert str(parse_location("in-mumbai")) == "in-mumbai"
-    assert str(parse_location("in-bengaluru")) == "in-bengaluru"
-    assert str(parse_location("in")) == "in"  # country-only always fine
+    st = SessionState(
+        name="shared",
+        session_id="provider-session",
+        websocket_url="wss://connect",
+        managed_by_glass=True,
+        registry_id="registry-1",
+        generation=3,
+        active_tab_ref="tab-a",
+        tab_leases=[
+            {
+                "lease_id": "lease-a",
+                "client_tab_id": "client-a",
+                "tab_ref": "tab-a",
+            }
+        ],
+        refs_by_tab={"tab-a": {"e1": {"xpath": "/html/body/a"}}},
+    )
+    st.save()
+    loaded = SessionState.load("shared")
+    assert loaded.managed_by_glass is True
+    assert loaded.registry_id == "registry-1"
+    assert loaded.tab_leases[0]["lease_id"] == "lease-a"
+    assert loaded.refs_by_tab["tab-a"]["e1"]["xpath"] == "/html/body/a"
 
-    # Unknown country -> rejected.
-    with pytest.raises(ProxyError, match="not a known country"):
-        parse_location("xx-somewhere")
 
-    # Unknown city (in-una) -> rejected with a helpful message.
-    with pytest.raises(ProxyError, match="isn't a known Bright Data city"):
-        parse_location("in-una")
-    # bangalore (wrong spelling) is caught too.
-    with pytest.raises(ProxyError, match="isn't a known Bright Data city"):
-        parse_location("in-bangalore")
+def _runtime_payload(*, lease_id="lease-a", tab_ref="tab-a", client_tab_id="client-a"):
+    return {
+        "managed": True,
+        "registry_id": "registry-1",
+        "generation": 1,
+        "provider": "browserbase",
+        "provider_profile_id": "context-1",
+        "provider_session_id": "provider-session",
+        "connect_url": "wss://connect.example/provider-session",
+        "viewer_url": "https://live.example/provider-session",
+        "status": "live",
+        "created_at": "2026-07-17T00:00:00Z",
+        "expires_at": "2026-07-17T06:00:00Z",
+        "auth": {"state": "unknown", "url": "", "detail": ""},
+        "lease": {
+            "lease_id": lease_id,
+            "client_session_name": "default",
+            "client_tab_id": client_tab_id,
+            "tab_ref": tab_ref,
+            "expires_at": "2026-07-17T00:30:00Z",
+        },
+    }
 
-    # --any-city bypass allows an uncurated city.
-    assert str(parse_location("in-una", allow_unknown_city=True)) == "in-una"
+
+def test_managed_session_is_acquired_from_glass_without_provider_client(monkeypatch):
+    from silicon_browser import glass, session
+    from silicon_browser.config import Options
+    from silicon_browser.proxy_config import AssignedProfile
+
+    monkeypatch.setattr(
+        session,
+        "_glass_assignment_for",
+        lambda opts: AssignedProfile("context-1", "Team browser", "browserbase"),
+    )
+    monkeypatch.setattr(glass, "acquire_browser_tab", lambda *args: _runtime_payload())
+    monkeypatch.setattr(
+        session,
+        "get_client",
+        lambda: pytest.fail("managed sessions must not use a local provider key"),
+    )
+
+    state = session.create_session(Options(session="default"))
+    assert state.managed_by_glass is True
+    assert state.registry_id == "registry-1"
+    assert state.context_id == "context-1"
+    assert state.session_id == "provider-session"
+    assert state.tab_leases[0]["lease_id"] == "lease-a"
 
 
-def test_cli_dataset_matches_glass_snapshot():
-    # Guards against the CLI dataset silently drifting from a sane baseline.
-    from silicon_browser import locations
+def test_managed_session_heartbeats_every_owned_tab(monkeypatch):
+    from silicon_browser import glass
+    from silicon_browser.session import refresh_managed_session
+    from silicon_browser.state import SessionState
 
-    assert locations.is_country("in") and locations.is_country("us")
-    assert "bengaluru" in locations.known_cities("in")
-    assert "bangalore" not in locations.known_cities("in")
-    assert locations.country_name("in") == "India"
+    state = SessionState(
+        name="default",
+        session_id="provider-session",
+        websocket_url="wss://connect.example/provider-session",
+        managed_by_glass=True,
+        active_tab_ref="tab-a",
+        tab_leases=[
+            {"lease_id": "lease-a", "client_tab_id": "client-a", "tab_ref": "tab-a"},
+            {"lease_id": "lease-b", "client_tab_id": "client-b", "tab_ref": "tab-b"},
+        ],
+        tabs=[
+            {"tab_ref": "tab-a", "title": "A", "url": "https://a.example"},
+            {"tab_ref": "tab-b", "title": "B", "url": "https://b.example"},
+        ],
+    )
+    calls = []
+
+    def heartbeat(lease_id, **kwargs):
+        calls.append((lease_id, kwargs["title"], kwargs["url"]))
+        suffix = lease_id[-1]
+        return _runtime_payload(
+            lease_id=lease_id,
+            tab_ref=f"tab-{suffix}",
+            client_tab_id=f"client-{suffix}",
+        )
+
+    monkeypatch.setattr(glass, "heartbeat_browser_tab", heartbeat)
+    refreshed = refresh_managed_session(state)
+    assert refreshed is state
+    assert calls == [
+        ("lease-a", "A", "https://a.example"),
+        ("lease-b", "B", "https://b.example"),
+    ]
+    assert len(state.tab_leases) == 2
+
+
+def test_managed_release_closes_and_releases_only_owned_tabs(monkeypatch):
+    from silicon_browser import browser, glass, session
+    from silicon_browser.state import SessionState
+
+    state = SessionState(
+        name="default",
+        session_id="provider-session",
+        websocket_url="wss://connect.example/provider-session",
+        managed_by_glass=True,
+        tab_leases=[
+            {"lease_id": "lease-a", "tab_ref": "tab-a"},
+            {"lease_id": "lease-b", "tab_ref": "tab-b"},
+        ],
+    )
+    state.save()
+    closed = []
+    released = []
+    monkeypatch.setattr(browser, "close_owned_pages", lambda st: closed.append(st.name))
+    monkeypatch.setattr(
+        glass,
+        "release_browser_tab",
+        lambda lease_id, **kwargs: released.append(lease_id) or {"released": True},
+    )
+    monkeypatch.setattr(
+        session,
+        "get_client",
+        lambda: pytest.fail("managed close must not release the provider directly"),
+    )
+
+    assert session.release_session("default") is True
+    assert closed == ["default"]
+    assert released == ["lease-a", "lease-b"]
+    assert SessionState.load("default") is None
+
+
+def test_activate_tab_preserves_per_tab_refs():
+    from silicon_browser.browser import activate_tab
+    from silicon_browser.state import SessionState
+
+    state = SessionState(
+        name="default",
+        session_id="provider-session",
+        websocket_url="wss://connect",
+        managed_by_glass=True,
+        active_tab_ref="tab-a",
+        refs={"e1": {"xpath": "/a"}},
+        refs_by_tab={"tab-b": {"e2": {"xpath": "/b"}}},
+    )
+    activate_tab(state, "tab-b", 1)
+    assert state.refs_by_tab["tab-a"]["e1"]["xpath"] == "/a"
+    assert state.refs["e2"]["xpath"] == "/b"
+    assert state.active_tab == 1
+
+
+def test_owned_pages_excludes_other_silicons_tabs():
+    from silicon_browser.browser import owned_pages
+    from silicon_browser.state import SessionState
+
+    class Page:
+        def __init__(self, tab_ref):
+            self.tab_ref = tab_ref
+
+        def evaluate(self, expression):
+            return self.tab_ref
+
+    own = Page("tab-a")
+    other = Page("tab-other")
+    unowned = Page("")
+    context = type("Context", (), {"pages": [own, other, unowned]})()
+    state = SessionState(
+        name="default",
+        session_id="provider-session",
+        websocket_url="wss://connect",
+        managed_by_glass=True,
+        tab_leases=[{"lease_id": "lease-a", "tab_ref": "tab-a"}],
+    )
+    assert owned_pages(context, state) == [own]
