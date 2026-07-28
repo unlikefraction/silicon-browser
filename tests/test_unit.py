@@ -328,6 +328,11 @@ def test_share_url_adds_interaction_params(monkeypatch):
         _share_url("sess_123", False)
         == "https://browser.teamofsilicons.com/s/sess_123?interactive=false"
     )
+    assert (
+        _share_url("sess_123", True, "target-a")
+        == "https://browser.teamofsilicons.com/s/sess_123"
+        "?interactive=true&target=target-a"
+    )
 
 
 def test_share_without_existing_session_requires_new(monkeypatch):
@@ -862,6 +867,7 @@ def test_managed_session_state_roundtrip_keeps_tab_leases_and_refs():
                 "lease_id": "lease-a",
                 "client_tab_id": "client-a",
                 "tab_ref": "tab-a",
+                "target_id": "target-a",
             }
         ],
         refs_by_tab={"tab-a": {"e1": {"xpath": "/html/body/a"}}},
@@ -871,6 +877,7 @@ def test_managed_session_state_roundtrip_keeps_tab_leases_and_refs():
     assert loaded.managed_by_glass is True
     assert loaded.registry_id == "registry-1"
     assert loaded.tab_leases[0]["lease_id"] == "lease-a"
+    assert loaded.tab_leases[0]["target_id"] == "target-a"
     assert loaded.refs_by_tab["tab-a"]["e1"]["xpath"] == "/html/body/a"
 
 
@@ -964,6 +971,40 @@ def test_managed_session_heartbeats_every_owned_tab(monkeypatch):
     assert len(state.tab_leases) == 2
 
 
+def test_managed_runtime_refresh_preserves_local_target_binding():
+    from silicon_browser.session import _update_managed_runtime
+    from silicon_browser.state import SessionState
+
+    state = SessionState(
+        name="default",
+        session_id="provider-session",
+        websocket_url="wss://connect.example/provider-session",
+        managed_by_glass=True,
+        active_tab_ref="tab-a",
+        tab_leases=[
+            {
+                "lease_id": "lease-a",
+                "client_tab_id": "client-a",
+                "tab_ref": "tab-a",
+                "target_id": "target-a",
+            }
+        ],
+    )
+
+    _update_managed_runtime(state, _runtime_payload())
+
+    assert state.tab_leases == [
+        {
+            "lease_id": "lease-a",
+            "client_session_name": "default",
+            "client_tab_id": "client-a",
+            "tab_ref": "tab-a",
+            "target_id": "target-a",
+            "expires_at": "2026-07-17T00:30:00Z",
+        }
+    ]
+
+
 def test_managed_release_closes_and_releases_only_owned_tabs(monkeypatch):
     from silicon_browser import browser, glass, session
     from silicon_browser.state import SessionState
@@ -1041,3 +1082,180 @@ def test_owned_pages_excludes_other_silicons_tabs():
         tab_leases=[{"lease_id": "lease-a", "tab_ref": "tab-a"}],
     )
     assert owned_pages(context, state) == [own]
+
+
+def test_owned_page_survives_lost_window_name_when_target_is_stable():
+    from silicon_browser.browser import _active_page, active_target_id, owned_pages
+    from silicon_browser.state import SessionState
+
+    class Page:
+        def __init__(self, target_id, tab_ref=""):
+            self.target_id = target_id
+            self.tab_ref = tab_ref
+
+        def evaluate(self, expression):
+            return self.tab_ref
+
+    class CDPSession:
+        def __init__(self, target_id):
+            self.target_id = target_id
+
+        def send(self, method):
+            assert method == "Target.getTargetInfo"
+            return {"targetInfo": {"targetId": self.target_id}}
+
+        def detach(self):
+            pass
+
+    class Context:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def new_cdp_session(self, page):
+            return CDPSession(page.target_id)
+
+        def new_page(self):
+            pytest.fail("stable target ownership must not create a replacement blank page")
+
+    aws = Page("target-a")  # Chrome/AWS cleared window.name during navigation.
+    other = Page("target-other", "tab-a")  # A stale/spoofed DOM marker is ignored.
+    context = Context([aws, other])
+    state = SessionState(
+        name="default",
+        session_id="provider-session",
+        websocket_url="wss://connect",
+        managed_by_glass=True,
+        active_tab_ref="tab-a",
+        tab_leases=[
+            {
+                "lease_id": "lease-a",
+                "tab_ref": "tab-a",
+                "target_id": "target-a",
+            }
+        ],
+    )
+
+    assert owned_pages(context, state) == [aws]
+    assert _active_page(context, state) is aws
+    assert active_target_id(state) == "target-a"
+
+
+def test_legacy_window_name_is_migrated_to_target_id_once():
+    from silicon_browser.browser import owned_pages
+    from silicon_browser.state import SessionState
+
+    class Page:
+        def __init__(self, target_id, tab_ref):
+            self.target_id = target_id
+            self.tab_ref = tab_ref
+
+        def evaluate(self, expression):
+            return self.tab_ref
+
+    class CDPSession:
+        def __init__(self, target_id):
+            self.target_id = target_id
+
+        def send(self, method):
+            return {"targetInfo": {"targetId": self.target_id}}
+
+        def detach(self):
+            pass
+
+    class Context:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def new_cdp_session(self, page):
+            return CDPSession(page.target_id)
+
+    legacy = Page("target-a", "tab-a")
+    context = Context([legacy])
+    state = SessionState(
+        name="default",
+        session_id="provider-session",
+        websocket_url="wss://connect",
+        managed_by_glass=True,
+        tab_leases=[{"lease_id": "lease-a", "tab_ref": "tab-a"}],
+    )
+
+    assert owned_pages(context, state) == [legacy]
+    assert state.tab_leases[0]["target_id"] == "target-a"
+
+    # Once bound, changing the page-controlled marker cannot transfer ownership.
+    legacy.tab_ref = "tab-other"
+    assert owned_pages(context, state) == [legacy]
+
+
+def test_popup_inherits_ownership_only_from_an_owned_opener(monkeypatch):
+    from silicon_browser import session
+    from silicon_browser.browser import adopt_owned_popups, owned_pages
+    from silicon_browser.state import SessionState
+
+    class Page:
+        def __init__(self, target_id, opener=None):
+            self.target_id = target_id
+            self._opener = opener
+            self.tab_ref = ""
+
+        def evaluate(self, expression, value=None):
+            if value is not None:
+                self.tab_ref = value
+                return None
+            return self.tab_ref
+
+        def opener(self):
+            return self._opener
+
+    class CDPSession:
+        def __init__(self, target_id):
+            self.target_id = target_id
+
+        def send(self, method):
+            return {"targetInfo": {"targetId": self.target_id}}
+
+        def detach(self):
+            pass
+
+    class Context:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def new_cdp_session(self, page):
+            return CDPSession(page.target_id)
+
+    parent = Page("target-parent")
+    popup = Page("target-popup", opener=parent)
+    unrelated = Page("target-unrelated")
+    context = Context([parent, popup, unrelated])
+    state = SessionState(
+        name="default",
+        session_id="provider-session",
+        websocket_url="wss://connect",
+        managed_by_glass=True,
+        active_tab_ref="tab-parent",
+        tab_leases=[
+            {
+                "lease_id": "lease-parent",
+                "tab_ref": "tab-parent",
+                "target_id": "target-parent",
+            }
+        ],
+    )
+
+    def acquire(st):
+        lease = {
+            "lease_id": "lease-popup",
+            "tab_ref": "tab-popup",
+            "target_id": "",
+        }
+        st.tab_leases.append(lease)
+        return lease
+
+    monkeypatch.setattr(session, "acquire_managed_tab", acquire)
+
+    assert adopt_owned_popups(context, state) == [popup]
+    assert owned_pages(context, state) == [parent, popup]
+    assert state.active_tab_ref == "tab-popup"
+    assert state.tab_leases[-1]["target_id"] == "target-popup"
+    assert unrelated not in owned_pages(context, state)

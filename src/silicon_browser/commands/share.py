@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
+from ..browser import active_target_id, connect
 from ..browserbase_client import get_client
 from ..config import Options
 from ..output import console, fail, info, success, warn
@@ -20,8 +21,12 @@ def _interactive_url(debug_url: str, interactive: bool) -> str:
     return f"{debug_url}{sep}interactive=false"
 
 
-def _share_url(session_id: str, interactive: bool) -> str:
-    return build_session_viewer_url(session_id, interactive=interactive)
+def _share_url(session_id: str, interactive: bool, target_id: str = "") -> str:
+    return build_session_viewer_url(
+        session_id,
+        interactive=interactive,
+        target_id=target_id,
+    )
 
 
 def _fmt_local(dt: datetime) -> str:
@@ -95,7 +100,17 @@ def cmd_share(
             "Open a page first, or pass --new to create a fresh blank shared session."
         )
 
-    link = _share_url(state.session_id, interactive=not view_only)
+    target_id = active_target_id(state)
+    if not target_id:
+        # Migrate an already-running pre-target-id session before exposing it.
+        with connect(state):
+            pass
+        target_id = active_target_id(state)
+    link = _share_url(
+        state.session_id,
+        interactive=not view_only,
+        target_id=target_id,
+    )
     mode = "view-only" if view_only else "interactive (take control)"
 
     if state.managed_by_glass:

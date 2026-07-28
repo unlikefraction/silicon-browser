@@ -20,6 +20,14 @@ def get_interface_base_url() -> str:
     return DEFAULT_INTERFACE_URL
 
 
-def build_session_viewer_url(session_id: str, *, interactive: bool = True) -> str:
-    query = urlencode({"interactive": "true" if interactive else "false"})
+def build_session_viewer_url(
+    session_id: str,
+    *,
+    interactive: bool = True,
+    target_id: str = "",
+) -> str:
+    params = {"interactive": "true" if interactive else "false"}
+    if target_id:
+        params["target"] = target_id
+    query = urlencode(params)
     return f"{get_interface_base_url()}/s/{quote(session_id, safe='')}?{query}"

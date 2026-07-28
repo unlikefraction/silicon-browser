@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from ..config import Options
-from ..browser import activate_tab, owned_pages, page_tab_ref, tag_page
+from ..browser import activate_tab, bind_page, owned_pages, page_lease_ref
 from ..output import console, fail, success
 from ..session import acquire_managed_tab
 from ._common import page_for
@@ -30,7 +30,12 @@ def cmd_tab_new(opts: Options, url: str | None) -> None:
         try:
             page = conn.context.new_page()
             if lease is not None:
-                tag_page(page, str(lease.get("tab_ref") or ""))
+                bind_page(
+                    conn.context,
+                    page,
+                    conn.state,
+                    str(lease.get("tab_ref") or ""),
+                )
             if url:
                 page.goto(_normalize_url(url), wait_until="domcontentloaded")
         except Exception:
@@ -50,7 +55,11 @@ def cmd_tab_new(opts: Options, url: str | None) -> None:
         pages = owned_pages(conn.context, conn.state)
         idx = pages.index(page)
         if conn.state.managed_by_glass:
-            activate_tab(conn.state, page_tab_ref(page), idx)
+            activate_tab(
+                conn.state,
+                page_lease_ref(conn.context, page, conn.state),
+                idx,
+            )
         else:
             conn.state.active_tab = idx
             conn.state.refs = {}
@@ -66,7 +75,11 @@ def cmd_tab_select(opts: Options, index: int) -> None:
             return
         page = pages[index]
         if conn.state.managed_by_glass:
-            activate_tab(conn.state, page_tab_ref(page), index)
+            activate_tab(
+                conn.state,
+                page_lease_ref(conn.context, page, conn.state),
+                index,
+            )
         else:
             conn.state.active_tab = index
             conn.state.refs = {}

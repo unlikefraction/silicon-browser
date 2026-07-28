@@ -225,6 +225,10 @@ def _update_managed_runtime(st: SessionState, runtime: dict) -> None:
     replaced = False
     for index, existing in enumerate(st.tab_leases):
         if existing.get("lease_id") == lease_id:
+            # Target identity is learned locally after Playwright creates the
+            # page; Glass heartbeat responses must not erase that binding.
+            if existing.get("target_id"):
+                normalized["target_id"] = str(existing["target_id"])
             st.tab_leases[index] = normalized
             replaced = True
             break

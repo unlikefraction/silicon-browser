@@ -16,7 +16,8 @@ links.
   competing sessions against the same context.
 - The browser lives remotely and persists between commands; Silicon Browser
   keeps a small local state file per session (`~/.silicon-browser/sessions/<name>.json`)
-  recording the session id, active tab, and the last snapshot's `@ref → element` map.
+  recording the session id, stable CDP target binding, active tab, and the last
+  snapshot's `@ref → element` map.
 - Every command opens a short-lived CDP connection, does its work, and disconnects.
   Disconnecting does **not** end the cloud browser — only `close` (or the session
   timeout) does.
@@ -172,6 +173,10 @@ with exactly the expiry you ask for.
 If there is no active local session, `share` fails instead of silently creating
 an `about:blank` link. Open a page first, or pass `--new` when you explicitly
 want a fresh blank shared browser.
+
+Share links are pinned to the active leased CDP target. Cross-origin navigation
+cannot detach the worker from that tab, and popups inherit ownership only when
+their opener belongs to the same local session.
 
 ## Glass session archives
 

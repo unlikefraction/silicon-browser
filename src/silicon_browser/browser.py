@@ -41,8 +41,32 @@ def _lease_tab_refs(state: SessionState) -> set[str]:
     }
 
 
+def _lease_for_ref(state: SessionState, tab_ref: str) -> dict | None:
+    return next(
+        (
+            lease
+            for lease in state.tab_leases
+            if str(lease.get("tab_ref") or "") == tab_ref
+        ),
+        None,
+    )
+
+
+def _lease_for_target(state: SessionState, target_id: str) -> dict | None:
+    if not target_id:
+        return None
+    return next(
+        (
+            lease
+            for lease in state.tab_leases
+            if str(lease.get("target_id") or "") == target_id
+        ),
+        None,
+    )
+
+
 def page_tab_ref(page: Page) -> str:
-    """Read the non-secret ownership marker persisted in ``window.name``."""
+    """Read the legacy ownership marker persisted in ``window.name``."""
     try:
         return str(page.evaluate("() => window.name") or "")
     except Exception:  # noqa: BLE001
@@ -50,15 +74,86 @@ def page_tab_ref(page: Page) -> str:
 
 
 def tag_page(page: Page, tab_ref: str) -> None:
+    """Write the legacy marker used to migrate pre-target-id sessions."""
     page.evaluate("tabRef => { window.name = tabRef; }", tab_ref)
+
+
+def page_target_id(context: BrowserContext, page: Page) -> str:
+    """Return Chrome's stable CDP target id for ``page``.
+
+    Unlike DOM state such as ``window.name``, a target id survives cross-origin
+    navigation and browsing-context-group changes for the lifetime of the tab.
+    """
+    session = None
+    try:
+        session = context.new_cdp_session(page)
+        result = session.send("Target.getTargetInfo")
+        target = result.get("targetInfo") if isinstance(result, dict) else {}
+        return str(target.get("targetId") or "") if isinstance(target, dict) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+    finally:
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def bind_page(
+    context: BrowserContext,
+    page: Page,
+    state: SessionState,
+    tab_ref: str,
+) -> str:
+    """Bind one leased tab to a stable provider target id."""
+    lease = _lease_for_ref(state, tab_ref)
+    if lease is None:
+        raise BrowserError("Cannot bind a browser page without an active tab lease.")
+    target_id = page_target_id(context, page)
+    if not target_id:
+        raise BrowserError("Could not identify the browser page's CDP target.")
+    lease["target_id"] = target_id
+    # Keep writing the old marker for rolling compatibility, but never depend
+    # on it after the stable target binding has been recorded.
+    try:
+        tag_page(page, tab_ref)
+    except Exception:  # noqa: BLE001
+        pass
+    return target_id
+
+
+def page_lease_ref(
+    context: BrowserContext,
+    page: Page,
+    state: SessionState,
+) -> str:
+    """Return the lease ref owning ``page``, migrating legacy markers once."""
+    target_id = page_target_id(context, page)
+    lease = _lease_for_target(state, target_id)
+    if lease is not None:
+        return str(lease.get("tab_ref") or "")
+
+    # Pre-target-id state has no target id. Adopt a matching legacy marker exactly
+    # once; a marker can never override an existing target binding.
+    tab_ref = page_tab_ref(page)
+    lease = _lease_for_ref(state, tab_ref)
+    if lease is None or lease.get("target_id"):
+        return ""
+    if target_id:
+        lease["target_id"] = target_id
+    return tab_ref
 
 
 def owned_pages(context: BrowserContext, state: SessionState) -> list[Page]:
     """Return only this local session's leased pages in browser order."""
     if not state.managed_by_glass:
         return list(context.pages)
-    refs = _lease_tab_refs(state)
-    return [page for page in context.pages if page_tab_ref(page) in refs]
+    return [
+        page
+        for page in context.pages
+        if page_lease_ref(context, page, state) in _lease_tab_refs(state)
+    ]
 
 
 def activate_tab(state: SessionState, tab_ref: str, index: int) -> None:
@@ -77,13 +172,13 @@ def _active_page(context: BrowserContext, state: SessionState) -> Page:
         if not desired and state.tab_leases:
             desired = str(state.tab_leases[0].get("tab_ref") or "")
         for index, page in enumerate(pages):
-            if page_tab_ref(page) == desired:
+            if page_lease_ref(context, page, state) == desired:
                 activate_tab(state, desired, index)
                 return page
         if not desired:
             raise BrowserError("This managed browser session has no active tab lease.")
         page = context.new_page()
-        tag_page(page, desired)
+        bind_page(context, page, state, desired)
         pages = owned_pages(context, state)
         activate_tab(state, desired, pages.index(page))
         return page
@@ -120,13 +215,19 @@ def _tab_metadata(
             url = str(page.url or "").strip()
         except Exception:  # noqa: BLE001
             url = ""
-        tab_ref = page_tab_ref(page) if state and state.managed_by_glass else ""
+        target_id = page_target_id(context, page)
+        tab_ref = (
+            page_lease_ref(context, page, state)
+            if state and state.managed_by_glass
+            else ""
+        )
         lease = lease_by_ref.get(tab_ref, {})
         tabs.append(
             {
                 "index": index,
                 "title": title,
                 "url": url,
+                **({"target_id": target_id} if target_id else {}),
                 **(
                     {
                         "tab_ref": tab_ref,
@@ -139,6 +240,73 @@ def _tab_metadata(
             }
         )
     return tabs
+
+
+def active_target_id(state: SessionState) -> str:
+    """Return the target id that a viewer link should open."""
+    if state.managed_by_glass:
+        lease = _lease_for_ref(state, state.active_tab_ref)
+        return str(lease.get("target_id") or "") if lease is not None else ""
+    if 0 <= state.active_tab < len(state.tabs):
+        return str(state.tabs[state.active_tab].get("target_id") or "")
+    return ""
+
+
+def adopt_owned_popups(
+    context: BrowserContext,
+    state: SessionState,
+) -> list[Page]:
+    """Lease new popup targets whose opener is already owned by this session."""
+    if not state.managed_by_glass:
+        return []
+
+    adopted: list[Page] = []
+    while True:
+        owned = owned_pages(context, state)
+        candidate = None
+        for page in context.pages:
+            if page in owned:
+                continue
+            try:
+                opener = page.opener()
+            except Exception:  # noqa: BLE001
+                opener = None
+            if opener is not None and opener in owned:
+                candidate = page
+                break
+        if candidate is None:
+            break
+
+        from .glass import GlassError, release_browser_tab
+        from .session import acquire_managed_tab
+
+        lease = acquire_managed_tab(state)
+        try:
+            bind_page(
+                context,
+                candidate,
+                state,
+                str(lease.get("tab_ref") or ""),
+            )
+        except Exception:
+            try:
+                release_browser_tab(str(lease.get("lease_id") or ""))
+            except GlassError:
+                pass
+            state.tab_leases = [
+                item
+                for item in state.tab_leases
+                if item.get("lease_id") != lease.get("lease_id")
+            ]
+            raise
+        adopted.append(candidate)
+
+    if adopted:
+        pages = owned_pages(context, state)
+        page = adopted[-1]
+        tab_ref = page_lease_ref(context, page, state)
+        activate_tab(state, tab_ref, pages.index(page))
+    return adopted
 
 
 _AUTH_PATH = re.compile(r"(?:^|[/_.-])(login|log-in|signin|sign-in|auth)(?:[/_.?-]|$)")
@@ -223,6 +391,10 @@ def close_owned_pages(state: SessionState) -> None:
             contexts = browser.contexts
             if not contexts:
                 return
+            try:
+                adopt_owned_popups(contexts[0], state)
+            except Exception:  # noqa: BLE001
+                pass
             for page in owned_pages(contexts[0], state):
                 try:
                     page.close()
@@ -256,9 +428,11 @@ def connect(state: SessionState) -> Iterator[Connection]:
         # Fail loudly rather than hang forever on a stuck navigation/action.
         context.set_default_navigation_timeout(NAV_TIMEOUT_MS)
         context.set_default_timeout(ACTION_TIMEOUT_MS)
+        adopt_owned_popups(context, state)
         page = _active_page(context, state)
         try:
             yield Connection(browser=browser, context=context, page=page, state=state)
+            adopt_owned_popups(context, state)
             page = _active_page(context, state)
             if state.managed_by_glass and state.active_tab_ref:
                 state.refs_by_tab[state.active_tab_ref] = dict(state.refs)
