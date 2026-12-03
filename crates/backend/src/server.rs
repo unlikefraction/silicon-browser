@@ -1489,7 +1489,12 @@ fn available_services(state: &AppState) -> Vec<String> {
 }
 
 fn provider_session(provider: &ProviderBrowserSession) -> Result<ProviderSession, ApiFailure> {
-    validate_provider_browser_session(provider, true).map_err(ApiFailure::from)?;
+    validate_provider_browser_session(provider, true).map_err(|error| {
+        // The API reply stays generic; the exact contract rule (static text,
+        // never a provider URL) goes to the log so a rejection is diagnosable.
+        tracing::warn!(provider_browser_id = %provider.id, error = %error, "browser provider runtime rejected");
+        ApiFailure::from(error)
+    })?;
     let cdp_url = provider
         .cdp_url
         .clone()
@@ -1540,7 +1545,11 @@ fn validate_provider_browser_session(
         None => {}
     }
     match provider.live_url.as_deref() {
-        Some(url) => validate_provider_url(url, &["https"], "live")?,
+        // Since 2026-12-02 Browser Use carries the live-viewer token in the
+        // fragment (https://live.browser-use.com/#...). The fragment is only
+        // read by the viewer page in the user's browser and is never sent to a
+        // server, so the live link alone may carry one.
+        Some(url) => validate_provider_url_with(url, &["https"], "live", FragmentPolicy::Allowed)?,
         None if require_runtime_urls => return Err(provider_contract("provider returned no live endpoint")),
         None => {}
     }
@@ -1556,7 +1565,22 @@ fn validate_provider_cdp_url(value: &str) -> Result<(), ProviderError> {
     validate_provider_url(value, &["wss", "https"], "CDP")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FragmentPolicy {
+    Forbidden,
+    Allowed,
+}
+
 fn validate_provider_url(value: &str, schemes: &[&str], kind: &'static str) -> Result<(), ProviderError> {
+    validate_provider_url_with(value, schemes, kind, FragmentPolicy::Forbidden)
+}
+
+fn validate_provider_url_with(
+    value: &str,
+    schemes: &[&str],
+    kind: &'static str,
+    fragment: FragmentPolicy,
+) -> Result<(), ProviderError> {
     const MAX_PROVIDER_URL_BYTES: usize = 16 * 1024;
     let parsed = if value.len() <= MAX_PROVIDER_URL_BYTES { Url::parse(value).ok() } else { None };
     if parsed.as_ref().is_none_or(|url| {
@@ -1565,7 +1589,7 @@ fn validate_provider_url(value: &str, schemes: &[&str], kind: &'static str) -> R
             || url.host_str().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
-            || url.fragment().is_some()
+            || (fragment == FragmentPolicy::Forbidden && url.fragment().is_some())
             || has_forbidden_host(url)
     }) {
         return Err(provider_contract(match kind {
@@ -2740,6 +2764,16 @@ mod tests {
     }
 
     #[test]
+    fn provider_live_link_may_carry_its_viewer_token_in_the_fragment() {
+        // Browser Use reply shape observed in production on 2026-12-03.
+        let mut browser = fake_provider_browser("8b8fcbac-02b0-4e08-a248-1b29dcc65b13", false);
+        browser.cdp_url = Some("https://8b8fcbac-02b0-4e08-a248-1b29dcc65b13.cdp.browser-use.com?token=signed".into());
+        browser.live_url = Some("https://live.browser-use.com/#wss=signed&token=signed".into());
+        let runtime = provider_session(&browser).expect("live link with a fragment is a valid runtime");
+        assert_eq!(runtime.live_url, "https://live.browser-use.com/#wss=signed&token=signed");
+    }
+
+    #[test]
     fn provider_runtime_validation_rejects_unsafe_ids_and_endpoints() {
         let valid = fake_provider_browser("browser-safe", false);
         assert!(provider_session(&valid).is_ok());
@@ -2766,6 +2800,9 @@ mod tests {
         let mut live_userinfo = valid.clone();
         live_userinfo.live_url = Some("https://user:secret@provider.invalid/live".into());
         invalid.push(live_userinfo);
+        let mut recording_fragment = valid.clone();
+        recording_fragment.recording_url = Some("https://provider.invalid/recording#secret".into());
+        invalid.push(recording_fragment);
         let mut recording_userinfo = valid;
         recording_userinfo.recording_url = Some("https://user:secret@provider.invalid/recording".into());
         invalid.push(recording_userinfo);
