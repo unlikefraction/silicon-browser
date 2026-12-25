@@ -8,8 +8,13 @@ use crate::{Identity, Validate, ValidationError, actor_id};
 /// Normalized union of explicit principals (`@id`) and Browser tags (`tag`).
 ///
 /// Serialization is deliberately a plain string array so it maps directly to
-/// `--access [@c:alice,@si:worker,growth]`.
+/// `--access [c:alice,si:worker]`. Bare account IDs normalize to `@` selectors.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "schema",
+    derive(schemars::JsonSchema),
+    schemars(description = "Accounts, as `c:` or `si:` IDs or as `@` selectors. Answers always hold selectors.")
+)]
 #[serde(transparent)]
 pub struct AccessList(Vec<String>);
 
@@ -54,6 +59,10 @@ impl AccessList {
     }
 
     pub fn allows(&self, identity: &Identity) -> bool {
+        if crate::canonical_account_uuid(&identity.id) {
+            // A mutable ID in a pending grant is never an alias for UUID authority.
+            return self.allows_principal_and_tags(&identity.id, &identity.tags);
+        }
         identity.principal_ids().any(|principal_id| self.allows_principal_and_tags(principal_id, &identity.tags))
     }
 
@@ -134,7 +143,9 @@ fn normalize_entry(value: &str) -> Result<String, ValidationError> {
     if value.is_empty() || has_access_delimiter(value) {
         return Err(invalid_access());
     }
-    if let Some(principal) = value.strip_prefix('@') {
+    if value.starts_with("c:") || value.starts_with("si:") || crate::canonical_account_uuid(value) {
+        canonical_principal(value)
+    } else if let Some(principal) = value.strip_prefix('@') {
         if principal.starts_with('@') {
             return Err(invalid_access());
         }
@@ -181,6 +192,14 @@ mod access_list_tests {
     fn owner_is_first_and_duplicates_are_removed() {
         let access = AccessList::with_owner("si:silicon-1", ["growth", "@si:silicon-1", "growth"]).unwrap();
         assert_eq!(access.as_slice(), ["@si:silicon-1", "growth"]);
+    }
+
+    #[test]
+    fn bare_account_ids_and_uuids_are_explicit_grants() {
+        let uuid = "0080c488-a9e9-4c22-aa91-1c7a639f1d7b";
+        let access = AccessList::new([" c:alice ", "@c:alice", "si:worker", uuid]).unwrap();
+        assert_eq!(access.as_slice(), ["@c:alice", "@si:worker", &format!("@{uuid}")]);
+        access.validate().unwrap();
     }
 
     /// Test group: either an explicit identity or any Browser tag grants access.

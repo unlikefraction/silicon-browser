@@ -1,8 +1,16 @@
-import type { AuthSession } from './types';
+import type { AuthSession, List } from './types';
 
 export class ApiError extends Error {
+  /** The API's fixed error code (docs/API.md), or `network` when no answer arrived. Decide by this, never by the message. */
+  code?: string;
+  details: Record<string, unknown> = {};
+  retryAfterMs?: number;
   constructor(message: string, public authRejected = false, public status?: number) { super(message); }
 }
+interface Envelope<T> { data: T; next_cursor?: string | null }
+/** Starting or ending a browser waits for the provider; reading never takes this long. */
+const READ_TIMEOUT = 20_000, CHANGE_TIMEOUT = 180_000;
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 export function publicError(value: unknown): string {
   const message = value instanceof Error ? value.message : 'Something went wrong. Please try again.';
   return message.replace(/browser[ -]?use|tiny[ -]?fish/gi, 'browser service');
@@ -34,6 +42,9 @@ export class BrowserApi {
   }
   currentSession() { return this.session; }
   async request<T>(path: string, method = 'GET', body?: unknown, session = this.session, idempotencyKey?: string): Promise<T> {
+    return (await this.send<T>(path, method, body, session, idempotencyKey)).data;
+  }
+  private async send<T>(path: string, method: string, body: unknown, session: AuthSession | null, idempotencyKey?: string): Promise<Envelope<T>> {
     if (this.closed) throw new ApiError('This workspace has been closed.');
     const endpoint = `${this.origin}/api/v1${path}`;
     const headers: Record<string, string> = { Accept: 'application/json' };
@@ -41,17 +52,19 @@ export class BrowserApi {
     if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     let response: Response;
-    try { response = await this.fetcher(endpoint, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'omit', cache: 'no-store', redirect: 'error' }); }
-    catch { throw new ApiError('Connection interrupted. A submitted change may have completed. Refresh its status before trying again.'); }
+    try { response = await this.fetcher(endpoint, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), credentials: 'omit', cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(method === 'GET' ? READ_TIMEOUT : CHANGE_TIMEOUT) }); }
+    catch { throw Object.assign(new ApiError(method === 'GET' ? 'Browser could not be reached. Check your connection and try again.' : 'Connection interrupted. A submitted change may have completed. Refresh its status before trying again.'), { code: 'network' }); }
     let envelope;
     try { envelope = await response.json(); } catch { throw new ApiError(`The server returned an unreadable response (${response.status}). Refresh status before repeating a change.`); }
     if (this.closed) throw new ApiError('This workspace has been closed.');
     if (!response.ok) {
       const error = envelope.error || {};
       const fields = Array.isArray(error.fields) ? error.fields.map((field: {field: string; message: string}) => `${field.field}: ${field.message}`).join(' · ') : '';
-      throw new ApiError(publicError(new Error(`${error.message || 'Request failed'}${fields ? ` — ${fields}` : ''}${error.request_id ? ` (Request ${error.request_id})` : ''}`)), response.status === 401 && response.headers.get('x-sb-auth-rejected') === '1', response.status);
+      const failure = new ApiError(publicError(new Error(`${error.message || 'Request failed'}${fields ? ` — ${fields}` : ''}${error.request_id ? ` (Request ${error.request_id})` : ''}`)), response.status === 401 && response.headers.get('x-sb-auth-rejected') === '1', response.status);
+      const wait = Number(error.retry_after_ms ?? Number(response.headers.get('retry-after')) * 1000);
+      throw Object.assign(failure, { code: error.code, details: error.details ?? {}, ...(wait > 0 ? { retryAfterMs: wait } : {}) });
     }
-    return envelope.data as T;
+    return envelope as Envelope<T>;
   }
   private async refresh(session: AuthSession, generation: number) {
     if (!this.session || generation !== this.generation) throw new ApiError('Sign-in changed. Please try again.');
@@ -85,26 +98,42 @@ export class BrowserApi {
     }
     await this.refreshing;
   }
-  async call<T>(path: string, method = 'GET', body?: unknown, idempotencyKey?: string): Promise<T> {
+  /** Signs a request with a fresh token. Only a verified rejection before the API acted permits one replay. */
+  private async signed<T>(path: string, method: string, body?: unknown, idempotencyKey?: string): Promise<Envelope<T>> {
     const session = this.session, generation = this.generation;
     if (!session) throw new ApiError('Sign in to continue.');
+    const settled = <V>(result: V): V => { if (generation !== this.generation) throw new ApiError('Sign-in changed. Please try again.'); return result; };
     if (Date.parse(session.expires_at) <= Date.now() + 60000) await this.refresh(session, generation);
-    if (!this.session || generation !== this.generation) throw new ApiError('Sign-in changed. Please try again.');
-    const sent = this.session;
-    try {
-      const result = await this.request<T>(path, method, body, sent, idempotencyKey);
-      if (generation !== this.generation) throw new ApiError('Sign-in changed. Please try again.');
-      return result;
-    }
+    const sent = settled(this.session);
+    if (!sent) throw new ApiError('Sign-in changed. Please try again.');
+    try { return settled(await this.send<T>(path, method, body, sent, idempotencyKey)); }
     catch (error) {
-      // Only a verified pre-handler auth rejection permits one replay of a mutation.
       if (!(error instanceof ApiError) || !error.authRejected) throw error;
       await this.refresh(sent, generation);
-      if (!this.session || generation !== this.generation) throw new ApiError('Sign-in changed. Please try again.');
-      const result = await this.request<T>(path, method, body, this.session, idempotencyKey);
-      if (generation !== this.generation) throw new ApiError('Sign-in changed. Please try again.');
-      return result;
+      const renewed = settled(this.session);
+      if (!renewed) throw new ApiError('Sign-in changed. Please try again.');
+      return settled(await this.send<T>(path, method, body, renewed, idempotencyKey));
     }
+  }
+  /** One request, sent once: for changes, and wherever a repeat must be the person's decision. */
+  async call<T>(path: string, method = 'GET', body?: unknown, idempotencyKey?: string): Promise<T> {
+    return (await this.signed<T>(path, method, body, idempotencyKey)).data;
+  }
+  /** Reading is safe to repeat, so a lost connection or a busy server gets one more try before anyone is told. */
+  private async reread<T>(path: string): Promise<Envelope<T>> {
+    try { return await this.signed<T>(path, 'GET'); }
+    catch (error) {
+      if (!(error instanceof ApiError) || !(error.code === 'network' || error.status === 429 || error.status === 502 || error.status === 503)) throw error;
+      await pause(Math.min(error.retryAfterMs ?? 800, 5000));
+      return this.signed<T>(path, 'GET');
+    }
+  }
+  async read<T>(path: string): Promise<T> { return (await this.reread<T>(path)).data; }
+  /** One page of a list, or all of it without `limit`. */
+  async list<T>(path: string, { filter, limit, cursor }: { filter?: string; limit?: number; cursor?: string } = {}): Promise<List<T>> {
+    const query = new URLSearchParams({ ...(filter ? { filter } : {}), ...(limit ? { limit: String(limit) } : {}), ...(cursor ? { cursor } : {}) }).toString();
+    const { data, next_cursor } = await this.reread<T[]>(`${path}${query ? `?${query}` : ''}`);
+    return { items: data, next_cursor };
   }
 }
 export function safeHttps(value?: string, disallowedOrigin?: string): string | null {

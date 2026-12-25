@@ -22,6 +22,31 @@ println!("{} profiles", profiles.len());
 # }
 ```
 
+Lists come whole or in pages, and a create can be repeated safely:
+
+```rust,no_run
+# use silicon_browser::{Client, shared::{SessionCreate, SessionTtl}};
+# fn example(client: &Client) -> Result<(), silicon_browser::Error> {
+let mut cursor = None;
+loop {
+    let page = client.sessions_page(Some("is:active"), 50, cursor.as_deref())?;
+    for session in &page.items {
+        println!("{}", session.name);
+    }
+    cursor = page.next_cursor;
+    if cursor.is_none() {
+        break;
+    }
+}
+
+// Call it again with the same key after a lost answer: it returns the same session.
+let request = SessionCreate::incognito("Check prices", "Compare three shops", SessionTtl::Minutes15);
+let session = client.create_session_once(&request, "a-new-uuid-for-each-session")?;
+# let _ = session;
+# Ok(())
+# }
+```
+
 The client has no organization selector. Exchange and refresh requests contain
 only their respective token; the SDK supplies the wire contract-version marker.
 Responses return the identity, tokens, expiry and
@@ -37,5 +62,5 @@ are never reported to the backend.
 Inject `Transport` for local fakes. HTTP redirects are refused. `HttpTransport`
 can recover once from a marked, pre-handler authentication rejection using a
 caller-owned renewal callback; it never owns a refresh token itself. IAM test
-world and OBO delivery methods are retired. See the [HTTP API reference](../../docs/API.md),
+world and OBO delivery methods are retired. See the [interface API guide](../../docs/API.md),
 [CLI reference](../../docs/CLI.md) and [deployment](../../docs/DEPLOYMENT.md).

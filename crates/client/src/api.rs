@@ -21,6 +21,13 @@ pub struct Client {
     transport: Arc<dyn Transport>,
 }
 
+/// Part of a list, newest first. Pass `next_cursor` back to read on; the last page has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+}
+
 impl Client {
     pub fn new(base: impl Into<String>, auth: Auth) -> Result<Self, Error> {
         Self::with_transport(base, auth, Arc::new(HttpTransport::default()))
@@ -113,6 +120,10 @@ impl Client {
         self.get(&with_filter("/api/v1/profiles", filter))
     }
 
+    pub fn profiles_page(&self, limit: usize, cursor: Option<&str>) -> Result<Page<Profile>, Error> {
+        self.page("/api/v1/profiles", None, limit, cursor)
+    }
+
     pub fn profile(&self, profile_id: &str) -> Result<Profile, Error> {
         self.get(&format!("/api/v1/profiles/{}", segment(profile_id)?))
     }
@@ -120,6 +131,13 @@ impl Client {
     pub fn create_profile(&self, request: &ProfileCreate) -> Result<Profile, Error> {
         request.validate().map_err(validation)?;
         self.post("/api/v1/profiles", request)
+    }
+
+    /// Create a profile once, however often this is called with the same key and request.
+    /// Use a fresh key, such as a UUID, for each profile you want.
+    pub fn create_profile_once(&self, request: &ProfileCreate, key: &str) -> Result<Profile, Error> {
+        request.validate().map_err(validation)?;
+        self.post_once("/api/v1/profiles", request, key)
     }
 
     pub fn update_profile(&self, profile_id: &str, request: &ProfileUpdate) -> Result<Profile, Error> {
@@ -138,6 +156,15 @@ impl Client {
         self.get(&with_filter("/api/v1/sessions", filter))
     }
 
+    pub fn sessions_page(
+        &self,
+        filter: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<Session>, Error> {
+        self.page("/api/v1/sessions", filter, limit, cursor)
+    }
+
     pub fn session(&self, session_id: &str) -> Result<Session, Error> {
         self.get(&format!("/api/v1/sessions/{}", segment(session_id)?))
     }
@@ -145,6 +172,14 @@ impl Client {
     pub fn create_session(&self, request: &SessionCreate) -> Result<Session, Error> {
         request.validate().map_err(validation)?;
         self.post("/api/v1/sessions", request)
+    }
+
+    /// Start one session, however often this is called with the same key and request. After a lost
+    /// response, call it again: it returns the session which the first call started. While the
+    /// first call is still running the error's code is `request_in_progress`.
+    pub fn create_session_once(&self, request: &SessionCreate, key: &str) -> Result<Session, Error> {
+        request.validate().map_err(validation)?;
+        self.post_once("/api/v1/sessions", request, key)
     }
 
     pub fn end_session(&self, session_id: &str, request: &SessionEnd) -> Result<Session, Error> {
@@ -182,6 +217,15 @@ impl Client {
         self.get(&with_filter("/api/v1/recordings", filter))
     }
 
+    pub fn recordings_page(
+        &self,
+        filter: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<Recording>, Error> {
+        self.page("/api/v1/recordings", filter, limit, cursor)
+    }
+
     pub fn recording(&self, session_id: &str) -> Result<Recording, Error> {
         self.get(&format!("/api/v1/recordings/{}", segment(session_id)?))
     }
@@ -196,6 +240,10 @@ impl Client {
 
     pub fn usage_list(&self, filter: Option<&str>) -> Result<Vec<Usage>, Error> {
         self.get(&with_filter("/api/v1/usage", filter))
+    }
+
+    pub fn usage_page(&self, filter: Option<&str>, limit: usize, cursor: Option<&str>) -> Result<Page<Usage>, Error> {
+        self.page("/api/v1/usage", filter, limit, cursor)
     }
 
     /// Current capacity of the shared browser-provider account.
@@ -218,6 +266,39 @@ impl Client {
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
         self.send(Method::Get, path, None)
+    }
+
+    fn page<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        filter: Option<&str>,
+        limit: usize,
+        cursor: Option<&str>,
+    ) -> Result<Page<T>, Error> {
+        let mut path = with_filter(path, filter);
+        path.push_str(if path.contains('?') { "&limit=" } else { "?limit=" });
+        path.push_str(&limit.to_string());
+        if let Some(cursor) = cursor {
+            path.push_str("&cursor=");
+            path.push_str(&encode(cursor));
+        }
+        let response = self.transport.send(self.request(Method::Get, &path, None)?)?;
+        let envelope: Envelope<Vec<T>> = decode_envelope(response)?;
+        Ok(Page { items: envelope.data, next_cursor: envelope.next_cursor })
+    }
+
+    fn post_once<I: Serialize + ?Sized, O: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &I,
+        key: &str,
+    ) -> Result<O, Error> {
+        if !(1..=200).contains(&key.len()) || !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(Error::Local("an idempotency key has 1 to 200 visible ASCII characters".into()));
+        }
+        let mut request = self.request(Method::Post, path, Some(json(body)?))?;
+        request.idempotency_key = Some(key.to_owned());
+        decode_response(self.transport.send(request)?)
     }
 
     fn post<I: Serialize + ?Sized, O: DeserializeOwned>(&self, path: &str, body: &I) -> Result<O, Error> {
@@ -303,11 +384,14 @@ fn backend_host_is_loopback(url: &Url) -> bool {
 }
 
 fn decode_response<T: DeserializeOwned>(response: crate::transport::Response) -> Result<T, Error> {
+    decode_envelope(response).map(|envelope| envelope.data)
+}
+
+fn decode_envelope<T: DeserializeOwned>(response: crate::transport::Response) -> Result<Envelope<T>, Error> {
     if !(200..300).contains(&response.status) {
         return Err(crate::decode_error(response.status, &response.body));
     }
-    let envelope: Envelope<T> = serde_json::from_slice(&response.body).map_err(protocol)?;
-    Ok(envelope.data)
+    serde_json::from_slice(&response.body).map_err(protocol)
 }
 
 fn validation(error: ValidationError) -> Error {
@@ -397,6 +481,31 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].bearer.as_deref(), Some("jwt.secret.signature"));
         assert!(requests[0].url.ends_with("filter=name%3Amarket+research+-%3E+is%3Amine"));
+    }
+
+    #[test]
+    fn pages_and_keys_reach_the_wire() {
+        struct Paged(Mutex<Vec<Request>>);
+        impl Transport for Paged {
+            fn send(&self, request: Request) -> Result<Response, Error> {
+                self.0.lock().unwrap().push(request);
+                Ok(Response { status: 200, body: br#"{"data":[],"next_cursor":"next"}"#.to_vec() })
+            }
+        }
+        let transport = Arc::new(Paged(Mutex::default()));
+        let auth = Auth::new("jwt.secret.signature").unwrap();
+        let client = Client::with_transport("https://backend.example", auth, transport.clone()).unwrap();
+        let page = client.sessions_page(Some("is:active"), 20, None).unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("next"));
+        client.profiles_page(5, Some("a+b")).unwrap();
+        let session = SessionCreate::incognito("one", "two", SessionTtl::Minutes15);
+        assert!(client.create_session_once(&session, "key-1").is_err(), "a list is not a session");
+        assert!(client.create_session_once(&session, "two words").is_err());
+        let requests = transport.0.lock().unwrap();
+        assert!(requests[0].url.ends_with("/api/v1/sessions?filter=is%3Aactive&limit=20"));
+        assert!(requests[1].url.ends_with("/api/v1/profiles?limit=5&cursor=a%2Bb"));
+        assert_eq!(requests[2].idempotency_key.as_deref(), Some("key-1"));
+        assert_eq!(requests.len(), 3);
     }
 
     /// Test group: URL normalization cannot reinterpret a caller's ID as a parent endpoint.

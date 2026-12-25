@@ -82,7 +82,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: vercel-labs/agent-browser
-          ref: eb05921bad874cd2a1b4fa5d1149f1ed26576cae
+          ref: e7519957b9067c541825afa21a792fbe1f483047
           path: target/controller-source
       - name: Native Windows ARM64 controller build
         if: matrix.target == 'windows-aarch64'

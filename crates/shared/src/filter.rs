@@ -75,6 +75,10 @@ fn glob_matches(pattern: &str, candidate: &str, prefix_only: bool) -> bool {
 
     let mut offset = 0;
     for (index, part) in parts.iter().enumerate() {
+        if index + 1 == parts.len() && !prefix_only && !ends_with_wildcard && (index > 0 || starts_with_wildcard) {
+            // The last part has to end the text, wherever else it occurs before.
+            return candidate[offset..].ends_with(part);
+        }
         let Some(found) = candidate[offset..].find(part) else {
             return false;
         };
@@ -363,6 +367,17 @@ mod filter_tests {
     use chrono::{TimeZone, Utc};
 
     use super::*;
+
+    #[test]
+    fn a_wildcard_matches_as_much_as_it_needs_to() {
+        let matches = |pattern: &str, text: &str| TextPattern::new(pattern).unwrap().matches(text);
+        for (pattern, text) in [("a*b", "abab"), ("*ab", "ab ab"), ("a*b*c", "abcbc"), ("a*", "a"), ("*", "x")] {
+            assert!(matches(pattern, text), "{pattern} should match {text}");
+        }
+        for (pattern, text) in [("a*b", "abc"), ("a*a", "a"), ("ab*b", "ab"), ("*ab", "abc"), ("a*b", "xab")] {
+            assert!(!matches(pattern, text), "{pattern} should not match {text}");
+        }
+    }
     use crate::{IdentityKind, Money, ProxyLocation, RecordingStatus, SessionTtl, UsageCost, UsageTotal};
 
     fn identity(id: &str) -> Identity {
@@ -382,6 +397,7 @@ mod filter_tests {
             profile_id: Some("profile-1".into()),
             incognito: false,
             location: Some(ProxyLocation { code: "in".into(), name: "India".into(), country: Some("IN".into()) }),
+            language: None,
             name: "Market scan".into(),
             description: "Research browser vendors".into(),
             status: SessionStatus::Active,

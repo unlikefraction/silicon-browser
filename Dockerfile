@@ -5,7 +5,7 @@ COPY . .
 RUN cargo build --locked --release -p silicon-browser-backend
 
 FROM node:24-bookworm-slim AS runtime
-ARG AGENT_BROWSER_VERSION=0.36.0
+ARG AGENT_BROWSER_VERSION=0.42.0
 RUN npm install --global --allow-scripts=agent-browser "agent-browser@${AGENT_BROWSER_VERSION}" \
     && npm cache clean --force \
     && apt-get update \

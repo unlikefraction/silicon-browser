@@ -99,7 +99,7 @@ pub fn ensure_runner(directory: &Path, mut on_event: impl FnMut(SetupEvent)) -> 
         .map_err(|_| Error::Local("could not download the browser controller; retry `browser setup`".into()))?
         .body_mut()
         .with_config()
-        .limit(32 * 1024 * 1024)
+        .limit(64 * 1024 * 1024)
         .read_to_vec()
         .map_err(|_| Error::Local("browser controller download was incomplete".into()))?;
     if format!("{:x}", Sha256::digest(&bytes)) != digest {
@@ -134,30 +134,30 @@ pub fn ensure_runner(directory: &Path, mut on_event: impl FnMut(SetupEvent)) -> 
     result
 }
 
-// Verified against the immutable v0.36.0 GitHub release asset digests.
-// https://github.com/vercel-labs/agent-browser/releases/tag/v0.36.0
+// Verified against the immutable v0.42.0 GitHub release asset digests.
+// https://github.com/vercel-labs/agent-browser/releases/tag/v0.42.0
 fn release_asset(os: &str, arch: &str, musl: bool) -> Result<(&'static str, &'static str), Error> {
     match (os, arch, musl) {
         ("macos", "aarch64", _) => {
-            Ok(("agent-browser-darwin-arm64", "b2106ab39db0838e7b1772f7f26f760518de56d09053150c56f9dddf15af997d"))
+            Ok(("agent-browser-darwin-arm64", "b1b2946c95d218b035262483f2c6193e0f216c155c903bcc532ce47e29d8e72d"))
         }
         ("macos", "x86_64", _) => {
-            Ok(("agent-browser-darwin-x64", "45d9ac061a7d72e61eaff905326e2e19365f4dadb12142ea2f2d76d84689c708"))
+            Ok(("agent-browser-darwin-x64", "802883bc38519e550525f74bb3e7ca692029082bdd2b7c235c26167b130c8d66"))
         }
         ("linux", "aarch64", false) => {
-            Ok(("agent-browser-linux-arm64", "aeb556addca3903601a433de1acad3ace1c9c61d170084bf58d875884599a990"))
+            Ok(("agent-browser-linux-arm64", "a219b10251ecd85e5787d1126dc969d926ac8d2dea325f9d94413907a8856f40"))
         }
         ("linux", "x86_64", false) => {
-            Ok(("agent-browser-linux-x64", "56d15181e51e00213f907fcf39707cfc76bfa804ff20f5a9373661c73f96de5e"))
+            Ok(("agent-browser-linux-x64", "b69e0f5ea76dcb51f8f75da6bcb87c7f4d81f79b5738f1f08bd121b51cb3dc57"))
         }
         ("linux", "aarch64", true) => {
-            Ok(("agent-browser-linux-musl-arm64", "1ca7e003c9cb185f174fc81e51a609db27c77e3bfe00a0edff60688f8cd14f88"))
+            Ok(("agent-browser-linux-musl-arm64", "17e5c6322bbb2166f8e37b5711fa01f3dbd932abc88b1e3df053e54405654411"))
         }
         ("linux", "x86_64", true) => {
-            Ok(("agent-browser-linux-musl-x64", "a20cc2a5202a48f5820372803dedbcd5f556dff7a89421f1b0f2612962b10718"))
+            Ok(("agent-browser-linux-musl-x64", "aa48d29a5dab41c67938bcd2dcbe2a04f90a0f38195bc6e0711c542394ec416d"))
         }
         ("windows", "x86_64", _) => {
-            Ok(("agent-browser-win32-x64.exe", "412ff72737a109e93f5304b0ff76c988fb6f1f451d0fc7e010577922bcc20ff3"))
+            Ok(("agent-browser-win32-x64.exe", "8209f42e604d012f789caa14ae73a57200925608409fa09427b0fd6e4f3adf15"))
         }
         _ => Err(Error::Local("no native browser controller release exists for this platform".into())),
     }
@@ -311,6 +311,6 @@ mod tests {
 
     #[test]
     fn runner_version_is_exactly_pinned() {
-        assert_eq!(AGENT_BROWSER_VERSION, "0.36.0");
+        assert_eq!(AGENT_BROWSER_VERSION, "0.42.0");
     }
 }

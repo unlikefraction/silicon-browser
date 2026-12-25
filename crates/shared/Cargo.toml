@@ -9,8 +9,13 @@ repository.workspace = true
 homepage.workspace = true
 exclude = ["legacy/"]
 
+[features]
+# JSON Schemas of the wire types, from which the backend builds its OpenAPI document.
+schema = ["dep:schemars"]
+
 [dependencies]
 chrono.workspace = true
+schemars = { version = "1.2", features = ["chrono04"], optional = true }
 serde.workspace = true
 thiserror.workspace = true
 url.workspace = true

@@ -4,7 +4,8 @@
 //   SB_PUBLIC_BACKEND_URL=http://127.0.0.1:8091 npx --yes pnpm@10.33.0 build
 //   E2E_SCREENSHOTS=/tmp/browser-screens npx --yes pnpm@10.33.0 e2e      # screenshots are optional
 //
-// Chrome comes from CHROME_PATH, otherwise the installed Google Chrome channel. `E2E_ONLY=<text>` runs matching scenarios.
+// Chrome comes from CHROME_PATH, otherwise the installed Google Chrome channel. `E2E_ONLY=<text>|<text>` runs matching scenarios.
+// Scenarios run four at a time, each in its own browser context with its own mock (scripts/mock-backend.mjs).
 // Every scenario fails on a Content-Security-Policy violation, an uncaught page error, or an unexpected console error.
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir } from 'node:fs/promises';
@@ -12,9 +13,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
+import { ADA, ADA_AUTH, ATLAS, ATLAS_AUTH, ATTEMPT, BACKEND, createBackend, EMPTY, EXTRA_ACCESS, LIVE_GRANT, S1, S2, S3, S4, saved, SLT, STATE } from './mock-backend.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const BACKEND = 'http://127.0.0.1:8091';
 const STORAGE_KEY = `silicon-browser:session:v4:${BACKEND}`;
 const THEME_KEY = 'silicon-browser:theme';
 const REDIRECT_KEY = 'silicon-browser:accounts-attempt';
@@ -22,140 +23,6 @@ const SHOTS = process.env.E2E_SCREENSHOTS ? path.resolve(process.env.E2E_SCREENS
 const ONLY = process.env.E2E_ONLY ?? '';
 const vercel = JSON.parse(await readFile(path.join(root, 'vercel.json'), 'utf8'));
 const CSP = vercel.headers.find(block => block.source === '/(.*)').headers.find(header => header.key === 'Content-Security-Policy').value;
-
-// ---------- fixtures ----------
-const ADA = { id: '11111111-1111-4111-8111-111111111111', name: 'Ada Lovelace', kind: 'carbon' };
-const ATLAS = { id: '33333333-3333-4333-9333-333333333333', name: 'Atlas', kind: 'silicon' };
-const auth = (identity, generation = 1) => ({
-  access_token: `eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIke${identity.kind}${generation}.c2lnbmF0dXJl${generation}`,
-  refresh_token: `sar_${identity.kind}_${generation}`,
-  expires_at: '2099-01-01T00:00:00Z',
-  identity,
-});
-const ADA_AUTH = auth(ADA), ATLAS_AUTH = auth(ATLAS);
-/** The localStorage value BrowserSession writes (historical shape with the `/browser` suffix and org). */
-const saved = (...sessions) => JSON.stringify({ active: `${sessions[0].identity.id}/browser`, sessions: sessions.map(session => ({ ...session, org: { id: 'browser', name: 'Browser' } })) });
-const ATTEMPT = '22222222-2222-4222-8222-222222222222';
-const STATE = `${ATTEMPT}.${'5f'.repeat(32)}`;
-const SLT = 'slt_e2e-Token_0123456789';
-
-const S1 = '0192f6a4-7c1e-7b2a-9d3e-5f1a2b3c4d5e', S2 = '0192f5d1-2a3b-7c4d-8e5f-6a7b8c9d0e1f', S3 = '0192f4b2-9c8d-7e6f-a5b4-c3d2e1f0a9b8', S4 = '0192f7e3-1d2c-7b3a-8f4e-5d6c7b8a9f0e';
-const usage = (seconds, bytesIn, bytesOut, unclassified, micros) => ({ browser_seconds: seconds, proxy_bytes_in: bytesIn, proxy_bytes_out: bytesOut, proxy_bytes_unclassified: unclassified, ...(micros === undefined ? {} : { cost: { total: { micros, currency: 'USD' } } }) });
-const LIVE_GRANT = 'lg_9f2c41d07be35a68';
-const EXTRA_ACCESS = '44444444-4444-4444-8444-444444444444';
-
-function fixtures() {
-  return {
-    sessions: [
-      { id: S1, name: 'Vendor research', description: 'Compare three CRM vendors on pricing, API limits, and support.', status: 'active', initiator_id: ADA.id, participant_ids: [ADA.id, ATLAS.id], started_at: '2026-10-12T09:30:00Z', expires_at: '2026-10-12T10:30:00Z', usage: usage(1260, 520_000_000, 180_000_000, 60_000_000, 12_300) },
-      { id: S2, name: 'Checkout flow audit', description: 'Walk the staging checkout and note every friction point.', status: 'complete', initiator_id: ADA.id, participant_ids: [], started_at: '2026-10-11T14:05:00Z', expires_at: '2026-10-11T15:05:00Z', usage: usage(618, 300_000_000, 130_000_000, 40_000_000, 4_100) },
-      { id: S3, name: 'Supplier onboarding', description: 'Fill the supplier portal forms with the shared test data.', status: 'expired', initiator_id: ADA.id, started_at: '2026-10-10T08:15:00Z', expires_at: '2026-10-10T08:30:00Z', usage: usage(120, 0, 0, 0) },
-      { id: S4, name: 'Price monitor', description: 'Check competitor prices every morning.', status: 'active', initiator_id: ATLAS.id, participant_ids: [], started_at: '2026-10-12T07:00:00Z', expires_at: '2026-10-12T11:00:00Z', usage: usage(300, 1_000_000, 1_000_000, 0, 900) },
-    ],
-    profiles: [
-      { id: 'prf_research', name: 'Research workspace', fingerprint: 'fp_7d1e', location: { code: 'de', name: 'Germany' }, access: [ATLAS.id], owner_id: ADA.id, sessions_run: 4, status: 'active' },
-      { id: 'prf_retail', name: 'Retail checkout', fingerprint: 'fp_2b9a', location: { code: 'us', name: 'United States' }, access: [], owner_id: ADA.id, sessions_run: 12, status: 'retired' },
-    ],
-    locations: [{ code: 'us', name: 'United States' }, { code: 'de', name: 'Germany' }, { code: 'gb', name: 'United Kingdom' }, { code: 'jp', name: 'Japan' }],
-    recordings: [
-      { session_id: S2, owner_id: ADA.id, session_name: 'Checkout flow audit', session_description: 'Walk the staging checkout and note every friction point.', status: 'available', created_at: '2026-10-11T15:06:00Z', duration_seconds: 2580, size_bytes: 48_200_000, briefcase_link: 'https://briefcase.example/recordings/checkout-flow-audit' },
-      { session_id: S1, owner_id: ADA.id, session_name: 'Vendor research', session_description: 'Compare three CRM vendors on pricing, API limits, and support.', status: 'pending', created_at: '2026-10-12T10:31:00Z', duration_seconds: 1260, size_bytes: 0 },
-      { session_id: S3, owner_id: ADA.id, session_name: 'Supplier onboarding', session_description: 'Fill the supplier portal forms with the shared test data.', status: 'failed', created_at: '2026-10-10T08:31:00Z', duration_seconds: 120, size_bytes: 0, delivery_error: 'native_recording_unavailable', briefcase_link: 'http://briefcase.example/insecure' },
-    ],
-    usage: [
-      { session_id: S1, ...usage(1260, 520_000_000, 180_000_000, 60_000_000, 12_300) },
-      { session_id: S2, ...usage(618, 300_000_000, 130_000_000, 40_000_000, 4_100) },
-      { session_id: S3, ...usage(120, 0, 0, 0) },
-    ],
-    limits: { concurrent_browser_limit: 4, rate_limit: null, checked_at: '2026-10-12T10:00:00Z' },
-  };
-}
-const EMPTY = { sessions: [], profiles: [], recordings: [], usage: [] };
-
-class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
-
-/** An in-memory Browser API (`/api/v1`) with the response envelope, CORS, and bearer checks of the real one. */
-function createBackend(origin, { data = {}, failLimits = false } = {}) {
-  const db = { ...fixtures(), ...structuredClone(data) };
-  const tokens = new Map([[ADA_AUTH.access_token, ADA], [ATLAS_AUTH.access_token, ATLAS]]);
-  const requests = [], unauthorized = [], gates = new Map(), failures = new Map();
-  let recordingCalls = 0, created = 0;
-  const visible = identity => db.sessions.filter(item => item.initiator_id === identity.id || item.participant_ids?.includes(identity.id));
-  const session = (identity, id) => visible(identity).find(item => item.id === id) ?? (() => { throw new HttpError(404, 'Session not found.'); })();
-  const profile = id => db.profiles.find(item => item.id === id) ?? (() => { throw new HttpError(404, 'Profile not found.'); })();
-  const routes = [
-    ['POST', /^\/auth\/exchange$/, ({ body }) => { if (body.short_lived_token !== SLT) throw new HttpError(400, 'The short-lived token is invalid or expired.'); return ATLAS_AUTH; }, false],
-    ['POST', /^\/auth\/attempts$/, () => ({
-      attempt_id: ATTEMPT, state: STATE,
-      authorize_url: `https://accounts.teamofsilicons.com/authorize?${new URLSearchParams({ app_id: 'browser', state: STATE, response_type: 'code', code_challenge_method: 'S256', code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM', redirect_uri: `${origin}/auth/callback` })}`,
-    }), false],
-    ['POST', /^\/auth\/attempts\/([^/]+)\/exchange$/, ({ params: [id], body }) => { if (id !== ATTEMPT || body.state !== STATE || !/^sac_/.test(body.code)) throw new HttpError(400, 'Sign-in could not be completed.'); return ADA_AUTH; }, false],
-    ['GET', /^\/sessions$/, ({ identity }) => visible(identity)],
-    ['POST', /^\/sessions$/, ({ identity, body }) => {
-      const item = { id: `0192f8a0-0000-7000-8000-00000000000${++created}`, name: body.name, description: body.description, status: 'active', initiator_id: identity.id, participant_ids: [], started_at: '2026-10-12T11:00:00Z', expires_at: '2026-10-12T11:30:00Z', usage: usage(0, 0, 0, 0), ...(body.profile_id ? { profile_id: body.profile_id } : {}) };
-      db.sessions.unshift(item);
-      return item;
-    }],
-    ['GET', /^\/sessions\/([^/]+)$/, ({ identity, params: [id] }) => session(identity, id)],
-    ['POST', /^\/sessions\/([^/]+)\/end$/, ({ identity, params: [id] }) => { const item = session(identity, id); item.status = 'complete'; return item; }],
-    ['POST', /^\/sessions\/([^/]+)\/live$/, ({ identity, params: [id] }) => { session(identity, id); return { url: `${origin}/sessions/${encodeURIComponent(id)}/live#grant=${LIVE_GRANT}` }; }],
-    ['POST', /^\/sessions\/([^/]+)\/live\/redeem$/, ({ identity, params: [id], body }) => { session(identity, id); if (!body?.grant) throw new HttpError(403, 'This live link has expired.'); return { url: `https://live.example/view/${id}` }; }],
-    ['GET', /^\/profiles$/, () => db.profiles],
-    ['POST', /^\/profiles$/, ({ identity, body }) => { const item = { id: `prf_new_${db.profiles.length}`, name: body.name, fingerprint: 'fp_new', location: db.locations.find(place => place.code === body.location), access: body.access, owner_id: identity.id, sessions_run: 0, status: 'active' }; db.profiles.push(item); return item; }],
-    ['PATCH', /^\/profiles\/([^/]+)$/, ({ params: [id], body }) => Object.assign(profile(id), body)],
-    ['POST', /^\/profiles\/([^/]+)\/end$/, ({ params: [id] }) => Object.assign(profile(id), { status: 'retired' })],
-    ['GET', /^\/proxy-locations$/, () => db.locations],
-    ['GET', /^\/recordings$/, () => {
-      // The pending recording becomes available on the next refresh (the 10 s background poll in the recordings scenario).
-      if (++recordingCalls > 1) for (const item of db.recordings) if (item.status === 'pending') Object.assign(item, { status: 'available', size_bytes: 31_500_000, briefcase_link: 'https://briefcase.example/recordings/vendor-research' });
-      return db.recordings;
-    }],
-    ['POST', /^\/recordings\/([^/]+)\/trash$/, ({ params: [id] }) => { db.recordings = db.recordings.filter(item => item.session_id !== id); return { session_id: id, status: 'trashed' }; }],
-    ['GET', /^\/usage$/, () => db.usage],
-    ['GET', /^\/usage\/limits$/, () => { if (failLimits) throw new HttpError(503, 'Capacity check unavailable.'); return db.limits; }],
-  ];
-
-  async function handle(route) {
-    const request = route.request();
-    const cors = { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Headers': 'accept, authorization, content-type, idempotency-key', 'Access-Control-Allow-Methods': 'GET, POST, PATCH', 'Access-Control-Expose-Headers': 'x-sb-auth-rejected, x-request-id', Vary: 'Origin' };
-    if (request.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
-    const url = new URL(request.url());
-    const pathname = url.pathname.replace(/^\/api\/v1(?=\/)/, '');
-    const raw = request.postData();
-    const entry = { method: request.method(), pathname, authorization: request.headers().authorization, body: raw ? JSON.parse(raw) : undefined };
-    requests.push(entry);
-    const key = `${entry.method} ${pathname}`;
-    let status = 200, payload;
-    try {
-      if (!url.pathname.startsWith('/api/v1/')) throw new HttpError(404, 'Not found.');
-      if (gates.has(key)) await gates.get(key).promise;
-      if (failures.has(key)) throw failures.get(key);
-      const match = routes.map(([method, pattern, run, signedIn = true]) => ({ method, found: pattern.exec(pathname), run, signedIn })).find(item => item.method === entry.method && item.found);
-      if (!match) throw new HttpError(404, 'Not found.');
-      let identity = null;
-      if (match.signedIn) {
-        identity = tokens.get(entry.authorization?.replace(/^Bearer /, '')) ?? null;
-        if (!identity) { unauthorized.push(key); throw new HttpError(401, 'Sign in to continue.'); }
-      } else if (entry.authorization) unauthorized.push(`${key} (sent a token to a sign-in endpoint)`);
-      payload = { data: structuredClone(match.run({ identity, body: entry.body, params: match.found.slice(1).map(decodeURIComponent) })) };
-    } catch (error) {
-      if (!(error instanceof HttpError)) throw error;
-      status = error.status;
-      payload = { error: { message: error.message, request_id: '0192f8b1-e2e0-7000-8000-000000000001' } };
-    }
-    return route.fulfill({ status, headers: { ...cors, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-  }
-
-  return {
-    db, requests, unauthorized, handle,
-    /** Requests other than CORS preflights, optionally for one `METHOD /path`. */
-    sent: key => key ? requests.filter(item => `${item.method} ${item.pathname}` === key) : requests,
-    /** Holds every `METHOD /path` response until the returned release function runs. */
-    hold(key) { let release; const promise = new Promise(resolve => { release = resolve; }); gates.set(key, { promise }); return () => { gates.delete(key); release(); }; },
-    fail(key, status, message) { failures.set(key, new HttpError(status, message)); },
-    restore(key) { failures.delete(key); },
-  };
-}
 
 // ---------- harness ----------
 const chunks = path.join(root, 'out/_next/static/chunks');
@@ -185,8 +52,9 @@ async function until(predicate, label, timeout = 5000) {
  * Runs one scenario in a fresh browser context: optional saved accounts, theme, and redirect attempt; the mocked backend;
  * and tracking of CSP violations, page errors, and console errors in every page of the context (popups included).
  */
-async function scenario(name, options, run) {
-  if (ONLY && !name.includes(ONLY)) return;
+const queue = [];
+function scenario(name, options, run) { if (!ONLY || ONLY.split('|').some(part => name.includes(part))) queue.push(() => perform(name, options, run)); }
+async function perform(name, options, run) {
   const { accounts = [], theme = null, redirectAttempt = null, viewport = { width: 1280, height: 860 }, reducedMotion = 'no-preference', colorScheme = 'light', data, failLimits, allowConsole = [] } = options;
   const context = await browser.newContext({ viewport, reducedMotion, colorScheme });
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
@@ -238,654 +106,470 @@ const LIVE_PAGE = `<!doctype html><meta charset="utf-8"><title>Live browser</tit
 <body style="margin:0;font:14px system-ui;background:#f6f6f4;color:#222"><div style="padding:10px 14px;background:#fff;border-bottom:1px solid #ddd">https://crm-vendor.example/pricing</div>
 <main style="padding:32px"><h1 style="margin:0 0 8px">Pricing</h1><p>Starter, Team, and Enterprise plans.</p></main></body>`;
 
-const workspaceNav = page => page.getByRole('complementary', { name: 'Browser' }).getByRole('navigation', { name: 'Workspace' });
 const heading = (page, name) => page.getByRole('heading', { level: 1, name, exact: true });
-const main = page => page.getByRole('main');
+const main = page => page.locator('#main');
+const nav = page => page.getByRole('navigation', { name: 'Browser', exact: true });
+const go = (page, label) => nav(page).getByRole('link', { name: new RegExp(`^${label}`) }).click();
+const rows = (page, name) => page.getByRole('list', { name, exact: true }).getByRole('listitem');
+const accountButton = (page, name) => page.getByRole('button', { name: `Accounts, signed in as ${name}` });
 const toast = (page, title, description) => {
   const items = page.getByRole('region', { name: /Notifications/ }).getByRole('listitem');
-  // Fast runs can leave two "Profile saved" toasts visible; match the saved profile too.
-  return (description ? items.filter({ has: page.getByText(description, { exact: true }) }) : items).getByText(title, { exact: true });
+  return (description ? items.filter({ hasText: description }) : items).getByText(title, { exact: true }).first();
 };
-
-/** Waits until no workspace task is running: the rail's buttons are enabled again (they are disabled while busy). */
-async function idle(page) {
-  await page.waitForFunction(() => {
-    const button = document.querySelector('aside nav button, aside button');
-    return !document.querySelector('[role="status"][aria-busy="true"]') && (!button || !button.disabled);
-  });
-}
-
-/** Opens a workspace tab from the rail, or from the drawer when the rail is collapsed (below 720px). */
-async function openTab(page, label) {
-  const nav = workspaceNav(page);
-  if (await nav.isVisible()) await nav.getByRole('button', { name: label, exact: true }).click();
-  else {
-    await page.getByRole('button', { name: 'Open navigation' }).click();
-    const drawer = page.getByRole('dialog', { name: 'Browser' });
-    await drawer.getByRole('button', { name: label, exact: true }).click();
-    await drawer.waitFor({ state: 'detached' });
-  }
-  await idle(page);
-}
+/** Picks from a list, or searches in one that has a text field. */
+const choose = async (page, field, option) => { const box = page.getByRole('combobox', { name: field, exact: true }); const writable = await box.evaluate(node => node.tagName === 'INPUT'); await box.click(); if (writable) await box.fill(option); await page.getByRole('option', { name: option }).first().click(); };
+const refocus = page => page.evaluate(() => window.dispatchEvent(new Event('focus')));
 
 async function noHorizontalScroll(page, label) {
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-  assert.equal(overflow, 0, `${label}: the page scrolls sideways by ${overflow}px`);
+  const overflow = await page.evaluate(() => Math.max(document.documentElement.scrollWidth - document.documentElement.clientWidth, (main => main ? main.scrollWidth - main.clientWidth : 0)(document.getElementById('main'))));
+  assert(overflow <= 0, `${label}: the page scrolls sideways by ${overflow}px`);
 }
-
-/** A full-page screenshot (when E2E_SCREENSHOTS is set), after fonts load and motion settles. */
-async function shoot(page, name) {
+/** A screenshot (when E2E_SCREENSHOTS is set), after fonts load and motion settles. */
+async function shoot(page, name, fullPage = true) {
   await page.evaluate(() => document.fonts.ready);
   await page.waitForTimeout(250);
   await noHorizontalScroll(page, name);
   if (!SHOTS) return;
   const file = path.join(SHOTS, `${name}.png`);
-  await page.screenshot({ path: file, fullPage: true });
+  await page.screenshot({ path: file, fullPage });
   screenshots.push(file);
 }
-
-const iframeContract = { title: 'Live browser session', referrerPolicy: 'no-referrer', sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups', allow: 'clipboard-read; clipboard-write; fullscreen' };
-const iframeAttributes = frame => frame.evaluate(element => ({ title: element.getAttribute('title'), src: element.getAttribute('src'), referrerPolicy: element.getAttribute('referrerpolicy'), sandbox: element.getAttribute('sandbox'), allow: element.getAttribute('allow'), attributes: element.getAttributeNames().sort() }));
+const iframeContract = { title: 'Live browser', referrerPolicy: 'no-referrer', sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups', allow: 'clipboard-read; clipboard-write; fullscreen' };
 async function assertLiveFrame(page, id) {
   const frame = page.locator('iframe');
   await frame.waitFor();
-  assert.deepEqual(await iframeAttributes(frame), { ...iframeContract, src: `https://live.example/view/${id}`, attributes: ['allow', 'class', 'referrerpolicy', 'sandbox', 'src', 'title'] });
+  const found = await frame.evaluate(element => ({ title: element.getAttribute('title'), src: element.getAttribute('src'), referrerPolicy: element.getAttribute('referrerpolicy'), sandbox: element.getAttribute('sandbox'), allow: element.getAttribute('allow'), attributes: element.getAttributeNames().sort() }));
+  assert.deepEqual(found, { ...iframeContract, src: `https://live.example/#wss=signed&token=${id}`, attributes: ['allow', 'class', 'referrerpolicy', 'sandbox', 'src', 'title'] });
 }
 const storageSnapshot = page => page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
 const savedAccounts = async page => JSON.parse(await page.evaluate(key => localStorage.getItem(key) ?? 'null', STORAGE_KEY));
+async function silicon(page, token) {
+  const field = page.getByLabel('Short-lived token', { exact: true });
+  if (!await field.isVisible()) await page.getByRole('button', { name: 'I am a Silicon' }).click();
+  await field.fill(token);
+  await page.getByRole('button', { name: 'Sign in as Silicon' }).click();
+  return field;
+}
 
 // ---------- scenarios ----------
-try {
-  await scenario('signed-out welcome: hero, both sign-in paths, token field contract, and the production headers', {}, async ({ page, backend }) => {
-    const response = await page.goto(`${origin}/`, { waitUntil: 'load' });
+const SITE = [['/', 'Give your agent a real browser.'], ['/poweruser', 'Sign in once. Your agent carries on.'], ['/enterprise', 'Know what your agents do online.'], ['/developers', 'Put a real browser in your app.'], ['/docs', null], ['/docs/cli', null], ['/docs/api', 'Browser interface API'], ['/docs/reference', 'API reference'], ['/docs/rust', null], ['/docs/interfaces/watch-and-take-over', null], ['/docs/interfaces/stay-signed-in', null], ['/docs/interfaces/research', null]];
+
+scenario('public pages: headers, no framework script, no requests, and every link leads somewhere', {}, async ({ page, context, backend }) => {
+  const seen = new Map();
+  for (const [route, title] of SITE) {
+    const scripts = [];
+    const listen = request => { if (request.resourceType() === 'script') scripts.push(new URL(request.url()).pathname); };
+    page.on('request', listen);
+    const response = await page.goto(origin + route, { waitUntil: 'load' });
+    page.off('request', listen);
+    assert.equal(response.status(), 200, route);
     assert.equal(response.headers()['content-security-policy'], CSP);
-    assert.equal(response.headers()['cache-control'], 'no-store');
+    assert.equal(response.headers()['cache-control'], 'no-cache');
     assert.equal(response.headers()['x-content-type-options'], 'nosniff');
     assert.equal(response.headers()['referrer-policy'], 'no-referrer');
-    await heading(page, 'A browser, ready when you are.').waitFor();
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
-    assert.deepEqual(await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('listitem').allInnerTexts(), ['Browser', 'Welcome']);
-    assert.equal(await page.getByRole('button', { name: /Account menu/ }).count(), 0);
-    for (const feature of ['01 / Profiles', '02 / Together', '03 / Recorded']) await page.getByText(feature).waitFor();
-    const silicon = page.getByRole('button', { name: 'Continue as Silicon' });
-    assert.equal(await silicon.getAttribute('aria-expanded'), 'false');
-    await silicon.click();
-    const field = page.getByLabel('Short-lived token', { exact: true });
-    await field.waitFor();
-    assert.equal(await silicon.getAttribute('aria-expanded'), 'true');
-    assert.deepEqual(await field.evaluate(input => [input.name, input.type, input.required, input.maxLength, input.autocomplete, input.spellcheck, input.placeholder]), ['slt', 'password', true, 16384, 'off', false, 'slt_…']);
-    await page.getByText('silicon-accounts login --app browser').waitFor();
-    // The form clips only while its height animates, so the keyboard outline of "Sign in as Silicon" is never cut off.
-    const reveal = page.locator('form:has(input[name="slt"])').locator('xpath=..');
-    await until(async () => await reveal.evaluate(node => getComputedStyle(node).overflow) === 'visible', 'the open token form to stop clipping');
-    assert.deepEqual(backend.sent(), [], 'signed out, nothing is requested');
-    const docs = page.getByRole('link', { name: /CLI & documentation/ });
-    assert.deepEqual([await docs.getAttribute('href'), await docs.getAttribute('target'), await docs.getAttribute('rel')], ['/docs/', '_blank', 'noopener noreferrer']);
-  });
-
-  await scenario('Silicon sign-in: the token is validated, cleared before the request, sent once, and never stored', {}, async ({ page, backend }) => {
-    await page.goto(`${origin}/`, { waitUntil: 'load' });
-    await page.getByRole('button', { name: 'Continue as Silicon' }).click();
-    const field = page.getByLabel('Short-lived token', { exact: true });
-    await field.fill('not-a-token');
-    await page.getByRole('button', { name: 'Sign in as Silicon' }).click();
-    await page.getByText('Enter the short-lived token from silicon-accounts login --app browser.').waitFor();
-    assert.equal(await field.inputValue(), '', 'the form is reset before validation');
-    assert.deepEqual(backend.sent(), []);
-
-    const release = backend.hold('POST /auth/exchange');
-    await field.fill(SLT);
-    await page.getByRole('button', { name: 'Sign in as Silicon' }).click();
-    await until(() => backend.sent('POST /auth/exchange').length === 1, 'the token exchange');
-    assert.equal(await field.inputValue(), '', 'the token leaves the field before the request finishes');
-    assert.equal(await page.getByRole('button', { name: 'Continue as Carbon' }).isDisabled(), true, 'controls are disabled while busy');
-    await page.getByText('Enter the short-lived token').waitFor({ state: 'detached' }); // The notice clears when a task starts.
-    release();
-    await heading(page, 'Sessions').waitFor();
-    await idle(page);
-    const [exchange] = backend.sent('POST /auth/exchange');
-    assert.deepEqual(exchange.body, { short_lived_token: SLT, contract_version: 2 });
-    assert.equal(exchange.authorization, undefined);
-    assert.equal(backend.sent('GET /sessions')[0].authorization, `Bearer ${ATLAS_AUTH.access_token}`);
-    assert(!(await storageSnapshot(page)).includes(SLT), 'the short-lived token is not kept in storage');
-    const stored = await savedAccounts(page);
-    assert.equal(stored.active, `${ATLAS.id}/browser`);
-    assert.deepEqual(stored.sessions.map(item => item.identity), [ATLAS]);
-    const account = page.getByRole('complementary', { name: 'Browser' }).getByRole('button', { name: /Atlas/ });
-    assert.equal(await account.getAttribute('aria-current'), 'true');
-    assert.equal(await page.getByRole('table', { name: 'Sessions' }).getByRole('row').count(), 3, 'header plus the two sessions Atlas can see');
-  });
-
-  await scenario('Carbon sign-in: the Accounts popup can be cancelled, then hands its code back to this tab', {}, async ({ page, context, backend }) => {
-    await page.goto(`${origin}/`, { waitUntil: 'load' });
-    let opened = context.waitForEvent('page');
-    await page.getByRole('button', { name: 'Continue as Carbon' }).click();
-    let popup = await opened;
-    await popup.getByRole('heading', { name: 'Silicon Accounts' }).waitFor();
-    const cancel = page.getByRole('button', { name: 'Cancel sign-in' });
-    assert.equal(await cancel.isEnabled(), true, 'Cancel sign-in is never disabled by busy');
-    assert.equal(await page.getByRole('button', { name: 'Continue as Silicon' }).isDisabled(), true);
-    await cancel.click();
-    await page.getByText('Sign-in cancelled.').waitFor();
-    await until(() => popup.isClosed(), 'the cancelled popup to close');
-
-    opened = context.waitForEvent('page');
-    await page.getByRole('button', { name: 'Continue as Carbon' }).click();
-    popup = await opened;
-    const closed = popup.waitForEvent('close');
-    await popup.getByRole('link', { name: 'Approve Browser' }).click();
-    await closed;
-    await heading(page, 'Sessions').waitFor();
-    await idle(page);
-    assert.deepEqual(backend.sent('POST /auth/attempts').map(item => item.body), [{ identity_kind: 'carbon' }, { identity_kind: 'carbon' }]);
-    const exchanges = backend.sent(`POST /auth/attempts/${ATTEMPT}/exchange`);
-    assert.equal(exchanges.length, 1, 'the popup code is exchanged once, by this tab');
-    assert.deepEqual(exchanges[0].body, { state: STATE, code: 'sac_popup-code_42', contract_version: 2 });
-    assert.equal((await savedAccounts(page)).active, `${ADA.id}/browser`);
-    await page.getByRole('button', { name: `Account menu, ${ADA.name}` }).waitFor();
-  });
-
-  await scenario('sessions: search, sort, detail, copy, live view, end session, and new session', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
-    await page.goto(`${origin}/`, { waitUntil: 'load' });
-    await heading(page, 'Sessions').waitFor();
-    await idle(page);
-    const table = page.getByRole('table', { name: 'Sessions' });
-    assert.equal(await table.getByRole('row').count(), 4);
-    const search = page.getByRole('searchbox', { name: 'Find a session' });
-    await search.fill('checkout');
-    assert.equal(await table.getByRole('row').count(), 2);
-    await search.fill('expired');
-    await table.getByText('Supplier onboarding').waitFor();
-    await search.fill('nothing like this');
-    await page.getByRole('heading', { name: 'No sessions yet' }).waitFor();
-    await page.getByRole('button', { name: 'Start your first session' }).waitFor();
-    await search.fill('');
-    await table.getByRole('button', { name: 'Sort by Usage' }).click();
-    const firstNames = async () => (await table.locator('tbody tr').allInnerTexts()).map(text => text.split('\n')[0]);
-    assert.deepEqual(await firstNames(), ['Checkout flow audit', 'Vendor research', 'Supplier onboarding'], 'cheapest first, Pending last');
-
-    await table.getByRole('button', { name: 'Open Vendor research' }).click();
-    await heading(page, 'Vendor research').waitFor();
-    await idle(page);
-    const details = main(page);
-    await details.getByText(`${ADA.id}, ${ATLAS.id}`, { exact: true }).waitFor();
-    await details.getByText('0.0123 USD').waitFor();
-    await details.getByText(`browser run ${S1} snapshot`).waitFor();
-    await details.getByRole('button', { name: 'Copy Session ID' }).click();
-    await page.getByText('Copy Session ID: Copied').waitFor({ state: 'attached' });
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), S1);
-
-    await details.getByRole('button', { name: 'Open live browser' }).click();
-    await assertLiveFrame(page, S1);
-    await heading(page, 'Vendor research').waitFor();
-    assert.equal(page.url(), `${origin}/`, 'the self-issued live link never reaches the address bar');
-    assert.deepEqual(backend.sent(`POST /sessions/${S1}/live`).map(item => item.body), [undefined]);
-    assert.deepEqual(backend.sent(`POST /sessions/${S1}/live/redeem`).map(item => item.body), [{ grant: LIVE_GRANT }]);
-    await page.getByRole('button', { name: 'Fullscreen' }).waitFor();
-    await page.getByRole('button', { name: 'Session details' }).click();
-    await heading(page, 'Vendor research').waitFor();
-    await idle(page);
-
-    await page.getByLabel('Closing note').fill('Compared all three vendors.');
-    await page.getByRole('button', { name: 'End session' }).click();
-    await toast(page, 'Session ended').waitFor();
-    await idle(page);
-    assert.deepEqual(backend.sent(`POST /sessions/${S1}/end`).map(item => item.body), [{ note: 'Compared all three vendors.' }]);
-    await main(page).getByText('complete', { exact: true }).waitFor();
-    assert.equal(await page.getByRole('button', { name: 'Open live browser' }).count(), 0);
-    assert.equal(await page.getByLabel('Closing note').count(), 0);
-
-    await openTab(page, 'Sessions');
-    await page.getByRole('button', { name: 'New session' }).click();
-    await heading(page, 'New session').waitFor();
-    await page.getByLabel('Session name').fill('  Pricing review  ');
-    await page.getByLabel('Description').fill('  Check the new pricing tiers.  ');
-    await page.getByRole('combobox', { name: 'Session length' }).click();
-    await page.getByRole('option', { name: /30 minutes/ }).click();
-    const release = backend.hold('POST /sessions');
-    await page.getByRole('button', { name: 'Start session' }).click();
-    await until(() => backend.sent('POST /sessions').length === 1, 'the create request');
-    for (const control of await main(page).locator('button, input:not([type="hidden"]), textarea').all()) assert.equal(await control.isDisabled(), true, `every form control is disabled while busy: ${await control.evaluate(element => element.outerHTML.slice(0, 120))}`);
-    release();
-    await heading(page, 'Pricing review').waitFor();
-    assert.deepEqual(backend.sent('POST /sessions')[0].body, { name: 'Pricing review', description: 'Check the new pricing tiers.', ttl: '30m', incognito: true });
-  });
-
-  await scenario('profiles: cards, search, start from a profile, create, edit, and retire', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
-    await page.goto(`${origin}/`, { waitUntil: 'load' });
-    await heading(page, 'Sessions').waitFor();
-    await openTab(page, 'Profiles');
-    await heading(page, 'Profiles').waitFor();
-    const grid = page.getByRole('list', { name: 'Profiles' });
-    assert.equal(await grid.getByRole('listitem').count(), 2);
-    const research = grid.getByRole('listitem').filter({ hasText: 'Research workspace' });
-    await research.getByText('Germany · 4 sessions').waitFor();
-    await research.getByText(ATLAS.id).waitFor();
-    const retail = grid.getByRole('listitem').filter({ hasText: 'Retail checkout' });
-    await retail.getByText('Owner only').waitFor();
-    assert.equal(await retail.getByRole('button').count(), 0, 'retired profiles have no actions');
-    await page.getByRole('searchbox', { name: 'Find a profile' }).fill('united states');
-    assert.equal(await grid.getByRole('listitem').count(), 1);
-    await page.getByRole('searchbox', { name: 'Find a profile' }).fill('');
-
-    await research.getByRole('button', { name: 'Start session with Research workspace' }).click();
-    await heading(page, 'Start Research workspace').waitFor();
-    await page.getByText('Continue with your saved browser identity.').waitFor();
-    await page.getByLabel('Session name').fill('Weekly research');
-    await page.getByLabel('Description').fill('Continue where we left off.');
-    await page.getByRole('button', { name: 'Start session' }).click();
-    await heading(page, 'Weekly research').waitFor();
-    assert.deepEqual(backend.sent('POST /sessions')[0].body, { name: 'Weekly research', description: 'Continue where we left off.', ttl: '15m', incognito: false, profile_id: 'prf_research' });
-
-    await openTab(page, 'Profiles');
-    await page.getByRole('button', { name: 'New profile' }).click();
-    await heading(page, 'New profile').waitFor();
-    await page.getByLabel('Profile name').fill('  Shopping  ');
-    await page.getByRole('combobox', { name: 'Location' }).click();
-    await page.getByRole('option', { name: /United Kingdom/ }).click();
-    const tags = page.getByLabel('Additional access');
-    await tags.fill(ATLAS.id);
-    await tags.press('Enter');
-    await tags.fill(ATLAS.id.toUpperCase());
-    await tags.press('Enter');
-    await page.getByRole('button', { name: `Remove ${ATLAS.id}` }).waitFor();
-    // A UUID still being typed (no Enter) is saved too, and one ordinary press of Save is enough: committing the draft on blur
-    // must not move the button between mousedown and mouseup (a 300 ms press, like a deliberate click).
-    await tags.fill(` ${EXTRA_ACCESS} `);
-    await page.getByRole('button', { name: 'Save profile' }).click({ delay: 300 });
-    await toast(page, 'Profile saved', 'Shopping').waitFor();
-    await heading(page, 'Profiles').waitFor();
-    await idle(page);
-    assert.deepEqual(backend.sent('POST /profiles').map(item => item.body), [{ name: 'Shopping', access: [ATLAS.id, EXTRA_ACCESS], location: 'gb' }], 'one click saves once, with the pending draft');
-    assert.equal(await grid.getByRole('listitem').count(), 3);
-
-    await research.getByRole('button', { name: 'Edit Research workspace' }).click();
-    await heading(page, 'Edit profile').waitFor();
-    assert.equal(await page.getByLabel('Profile name').inputValue(), 'Research workspace');
-    await main(page).getByText('Germany').waitFor();
-    assert.equal(await page.getByRole('combobox', { name: 'Location' }).count(), 0, 'the location is fixed after creation');
-    await page.getByRole('button', { name: `Remove ${ATLAS.id}` }).click();
-    await page.getByLabel('Profile name').fill('Research desk');
-    await page.getByRole('button', { name: 'Save profile' }).click();
-    await toast(page, 'Profile saved', 'Research desk').waitFor();
-    await heading(page, 'Profiles').waitFor();
-    await idle(page);
-    assert.deepEqual(backend.sent('PATCH /profiles/prf_research').map(item => item.body), [{ name: 'Research desk', access: [] }]);
-
-    await grid.getByRole('button', { name: 'Edit Research desk' }).click();
-    await heading(page, 'Edit profile').waitFor();
-    await page.getByLabel('Reason').fill('No longer needed.');
-    await page.getByRole('button', { name: 'Retire profile' }).click();
-    await toast(page, 'Profile retired').waitFor();
-    await heading(page, 'Profiles').waitFor();
-    await idle(page);
-    assert.deepEqual(backend.sent('POST /profiles/prf_research/end').map(item => item.body), [{ note: 'No longer needed.' }]);
-    assert.equal(await grid.getByRole('listitem').filter({ hasText: 'Research desk' }).getByRole('button').count(), 0);
-  });
-
-  await scenario('recordings, usage, and settings: polling, safe links, hide, totals, and account details', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
-    await page.goto(`${origin}/`, { waitUntil: 'load' });
-    await heading(page, 'Sessions').waitFor();
-    await openTab(page, 'Recordings');
-    await heading(page, 'Recordings').waitFor();
-    const list = page.getByRole('list', { name: 'Recordings' });
-    assert.deepEqual((await list.getByRole('heading', { level: 3 }).allInnerTexts()), ['Vendor research', 'Checkout flow audit', 'Supplier onboarding'], 'newest first');
-    await list.getByText('This recording is not available yet. Refresh to check its status.').waitFor();
-    await list.getByText('The browser service did not provide a recording for this session.').waitFor();
-    await list.getByText(/· 21 min · Size unavailable$/).waitFor();
-    const links = list.getByRole('link', { name: /Open recording/ });
-    assert.equal(await links.count(), 1, 'only the credential-free https link renders');
-    assert.deepEqual(await links.first().evaluate(link => [link.getAttribute('href'), link.target, link.rel, link.getAttribute('referrerpolicy')]), ['https://briefcase.example/recordings/checkout-flow-audit', '_blank', 'noopener noreferrer', 'no-referrer']);
-    // The 10 s background refresh runs while a recording is pending, and picks up the now-available recording.
-    await until(() => backend.sent('GET /recordings').length >= 2, 'the background recordings refresh', 13000);
-    await until(async () => await links.count() === 2, 'the refreshed recording link');
-    await idle(page);
-
-    const audit = list.getByRole('listitem').filter({ hasText: 'Checkout flow audit' });
-    await audit.getByRole('button', { name: 'Hide' }).click();
-    await toast(page, 'Recording hidden').waitFor();
-    await idle(page);
-    assert.deepEqual(backend.sent(`POST /recordings/${S2}/trash`).length, 1);
-    await audit.waitFor({ state: 'detached' });
-
-    await openTab(page, 'Usage');
-    await heading(page, 'Usage').waitFor();
-    const metrics = main(page);
-    // The counters roll digit columns; what is read out (the accessibility tree) is the formatted value.
-    await until(async () => (await metrics.locator('dl').first().ariaSnapshot()).includes('definition: 33.3 min'), 'the browser time total');
-    assert.deepEqual((await metrics.locator('dl').first().ariaSnapshot()).split('\n').map(line => line.replace(/^- /, '').replaceAll('"', '')), [
-      'term: Browser time', 'definition: 33.3 min', 'definition: Open browser time across these sessions',
-      'term: Proxy traffic', 'definition: 1.23 GB', 'definition: Data in and out through the proxy',
-      'term: Visible sessions', 'definition: 3', 'definition: Sessions you can access',
-    ]);
-    await metrics.getByText(/4 concurrent browsers/).waitFor();
-    const usageTable = page.getByRole('table', { name: 'Usage by session' });
-    assert.equal(await usageTable.getByRole('row').count(), 4);
-    await usageTable.getByText('Pending').waitFor();
-
-    const release = backend.hold('GET /usage');
-    await page.getByRole('button', { name: 'Refresh' }).click();
-    await until(() => backend.sent('GET /usage').length === 2, 'the usage refresh');
-    for (const button of await page.locator('aside button').all()) assert.equal(await button.isDisabled(), true, 'rail buttons are disabled while busy');
-    release();
-    await idle(page);
-
-    await openTab(page, 'Settings');
-    await heading(page, 'Settings').waitFor();
-    await main(page).getByText(ADA.id, { exact: true }).waitFor();
-    await main(page).getByText('Carbon', { exact: true }).waitFor();
-    const manage = page.getByRole('link', { name: /Manage your account/ });
-    assert.deepEqual(await manage.evaluate(link => [link.getAttribute('href'), link.target, link.rel, link.getAttribute('referrerpolicy')]), ['https://accounts.teamofsilicons.com/', '_blank', 'noopener noreferrer', 'no-referrer']);
-  });
-
-  await scenario('account menu, theme, account switching, and signing out only the current account', { accounts: [ADA_AUTH, ATLAS_AUTH] }, async ({ page, backend }) => {
-    await page.goto(`${origin}/`, { waitUntil: 'load' });
-    await heading(page, 'Sessions').waitFor();
-    await idle(page);
-    const rail = page.getByRole('complementary', { name: 'Browser' });
-    assert.equal(await rail.getByRole('button', { name: /Ada Lovelace/ }).getAttribute('aria-current'), 'true');
-    assert.equal(await rail.getByRole('button', { name: /Atlas/ }).getAttribute('aria-current'), null);
-    assert.equal(await rail.getByRole('region', { name: 'Accounts and workspace' }).getAttribute('tabindex'), '0', 'the scrollable rail is a named tab stop');
-
-    // Signed in, "Add an account" opens right after the page header (the h1 stays the first heading), with one set of sign-in controls.
-    await rail.getByRole('button', { name: 'Add account' }).click();
-    await page.getByRole('heading', { level: 2, name: 'Add an account' }).waitFor();
-    assert.deepEqual(await main(page).evaluate(node => [...node.querySelectorAll('h1, h2')].slice(0, 2).map(item => `${item.tagName} ${item.textContent}`)), ['H1 Sessions', 'H2 Add an account']);
-    assert.equal(await page.getByRole('button', { name: 'Continue as Carbon' }).count(), 1);
-    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
-    await page.getByRole('heading', { name: 'Add an account' }).waitFor({ state: 'detached' });
-
-    const menuButton = page.getByRole('button', { name: `Account menu, ${ADA.name}` });
-    await menuButton.click();
-    const menu = page.getByRole('menu');
-    await menu.waitFor();
-    await menu.getByText('Carbon account').waitFor();
-    assert.equal(await menu.getByText(ADA.id).count(), 0, 'the menu never shows the account UUID');
-    await menu.getByRole('menuitemradio', { name: 'Dark' }).click();
-    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
-    assert.equal(await page.evaluate(key => localStorage.getItem(key), THEME_KEY), 'dark');
-    await menu.getByRole('menuitemradio', { name: 'System' }).click();
-    await page.waitForFunction(() => document.documentElement.dataset.theme === 'light');
-    assert.equal(await page.evaluate(key => localStorage.getItem(key), THEME_KEY), null, 'System clears the stored choice');
-    await menu.getByRole('menuitemradio', { name: 'Dark' }).click();
-    await menu.getByRole('menuitem', { name: 'Settings' }).click();
-    await heading(page, 'Settings').waitFor();
-    await idle(page);
-
-    // The stored theme is applied by boot.js before the app (or first paint) on the next load.
-    await page.reload({ waitUntil: 'domcontentloaded' });
-    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
-    await heading(page, 'Sessions').waitFor();
-    await idle(page);
-
-    await rail.getByRole('button', { name: /Atlas/ }).click();
-    await page.getByRole('button', { name: `Account menu, ${ATLAS.name}` }).waitFor();
-    await idle(page);
-    assert.equal(await rail.getByRole('button', { name: /Atlas/ }).getAttribute('aria-current'), 'true');
-    assert.equal(backend.sent('GET /sessions').at(-1).authorization, `Bearer ${ATLAS_AUTH.access_token}`);
-    assert.equal(await page.getByRole('table', { name: 'Sessions' }).getByRole('row').count(), 3);
-
-    await page.getByRole('button', { name: `Account menu, ${ATLAS.name}` }).click();
-    await page.getByRole('menu').getByRole('menuitem', { name: 'Sign out' }).click();
-    await heading(page, 'A browser, ready when you are.').waitFor();
-    assert.equal(await page.getByRole('button', { name: /Account menu/ }).count(), 0);
-    const stored = await savedAccounts(page);
-    assert.equal(stored.active, null);
-    assert.deepEqual(stored.sessions.map(item => item.identity.id), [ADA.id], 'only the current account signs out');
-    assert.equal(await rail.getByRole('button', { name: /Atlas/ }).count(), 0);
-    // Signed out, "Add account" takes you to the Welcome sign-in instead of opening a second panel of sign-in controls.
-    await rail.getByRole('button', { name: 'Add account' }).click();
-    await until(() => page.getByRole('button', { name: 'Continue as Carbon' }).evaluate(button => button === document.activeElement), 'focus on the Welcome sign-in');
-    assert.equal(await page.getByRole('heading', { name: 'Add an account' }).count(), 0);
-    assert.equal(await page.getByRole('button', { name: 'Continue as Carbon' }).count(), 1);
-    await rail.getByRole('button', { name: /Ada Lovelace/ }).click();
-    await heading(page, 'Sessions').waitFor();
-    await page.getByRole('button', { name: `Account menu, ${ADA.name}` }).waitFor();
-  });
-
-  await scenario('callback: ?state=&code= leave the address bar at once, never return, and never restore a saved session', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
-    await page.goto(`${origin}/docs`, { waitUntil: 'load' });
-    await page.goto(`${origin}/auth/callback?state=${STATE}&code=sac_secret-code`, { waitUntil: 'commit' });
-    await page.waitForURL(`${origin}/auth/callback`);
-    await heading(page, 'Sign in to Browser').waitFor();
-    assert.equal(page.url(), `${origin}/auth/callback`);
-    await page.getByText('This sign-in link is missing its original attempt.').waitFor();
-    assert.equal(await page.evaluate(() => '__sbEntry' in window), false, 'the captured entry URL is read once and dropped');
-    assert.equal(await page.evaluate(() => window.next?.router?.asPath), '/auth/callback');
-    assert(!(await page.content()).includes('sac_secret-code'));
-    assert.deepEqual(backend.sent(), [], 'the callback page makes no requests with the saved session');
-    assert.equal(await page.getByRole('navigation', { name: 'Workspace' }).count(), 0);
-    await page.goBack({ waitUntil: 'load' });
-    assert.equal(page.url(), `${origin}/docs`);
-    await page.goForward({ waitUntil: 'load' });
-    assert.equal(page.url(), `${origin}/auth/callback`, 'Forward does not restore the code');
-    await heading(page, 'Sign in to Browser').waitFor();
-    assert.deepEqual(backend.sent(), []);
-
-    await page.goto(`${origin}/auth/callback?error=access_denied&state=${STATE}`, { waitUntil: 'load' });
-    assert.equal(page.url(), `${origin}/auth/callback`);
-    await page.getByText('Sign-in was not completed.').waitFor();
-    assert.deepEqual(backend.sent(), []);
-  });
-
-  await scenario('callback: a same-tab (popup-blocked) sign-in exchanges its code once and opens the workspace', { redirectAttempt: { attempt_id: ATTEMPT, state: STATE } }, async ({ page, backend }) => {
-    await page.goto(`${origin}/docs`, { waitUntil: 'load' });
-    await page.goto(`${origin}/auth/callback?state=${STATE}&code=sac_redirect-code`, { waitUntil: 'commit' });
-    await heading(page, 'Sessions').waitFor();
-    await idle(page);
-    assert.equal(page.url(), `${origin}/`);
-    assert.deepEqual(backend.sent(`POST /auth/attempts/${ATTEMPT}/exchange`).map(item => item.body), [{ state: STATE, code: 'sac_redirect-code', contract_version: 2 }]);
-    assert.equal(await page.evaluate(key => sessionStorage.getItem(key), REDIRECT_KEY), null, 'the redirect attempt is used once');
-    await page.goBack({ waitUntil: 'load' });
-    assert.equal(page.url(), `${origin}/docs`, 'the callback entry was replaced, so Back skips it');
-    await page.goForward({ waitUntil: 'load' });
-    assert(!page.url().includes('code'), 'Forward never restores the code');
-  });
-
-  await scenario('live invitation: #grant= is stripped, waits for sign-in, then is redeemed once in the exact iframe', {}, async ({ page, backend }) => {
-    await page.goto(`${origin}/docs`, { waitUntil: 'load' });
-    await page.goto(`${origin}/sessions/${S1}/live#grant=invite-grant-7c1e`, { waitUntil: 'commit' });
-    await page.waitForURL(`${origin}/sessions/${S1}/live`);
-    await heading(page, 'A browser, ready when you are.').waitFor();
-    await page.getByText('You have a live browser invitation. Sign in to continue.').waitFor();
-    assert.equal(page.url(), `${origin}/sessions/${S1}/live`);
-    assert.deepEqual(backend.sent(), []);
-    await page.getByRole('button', { name: 'Continue as Silicon' }).click();
-    await page.getByLabel('Short-lived token', { exact: true }).fill(SLT);
-    await page.getByRole('button', { name: 'Sign in as Silicon' }).click();
-    await assertLiveFrame(page, S1);
-    await heading(page, 'Vendor research').waitFor();
-    await idle(page);
-    assert.deepEqual(backend.sent(`POST /sessions/${S1}/live/redeem`).map(item => [item.body, item.authorization]), [[{ grant: 'invite-grant-7c1e' }, `Bearer ${ATLAS_AUTH.access_token}`]]);
-    assert.equal(backend.sent(`POST /sessions/${S1}/live`).length, 0, 'an invitation is redeemed directly');
-    assert(!page.url().includes('grant'));
-    await page.goBack({ waitUntil: 'load' });
-    assert(!page.url().includes('grant'), 'Back never restores the grant');
-    await page.goForward({ waitUntil: 'load' });
-    assert(!page.url().includes('grant'), 'Forward never restores the grant');
-  });
-
-  await scenario('live invitation while signed in: redeemed once with the saved account', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
-    await page.goto(`${origin}/sessions/${S1}/live#grant=invite-grant-9a0b`, { waitUntil: 'commit' });
-    await page.waitForURL(`${origin}/sessions/${S1}/live`);
-    await assertLiveFrame(page, S1);
-    await idle(page);
-    assert.deepEqual(backend.sent(`POST /sessions/${S1}/live/redeem`).map(item => item.body), [{ grant: 'invite-grant-9a0b' }]);
-    assert.equal(backend.sent('GET /sessions').length, 0, 'the invitation opens instead of the sessions list');
-  });
-
-  await scenario('mobile 390x844: the drawer navigates every tab without sideways scrolling', { accounts: [ADA_AUTH, ATLAS_AUTH], viewport: { width: 390, height: 844 } }, async ({ page }) => {
-    await page.goto(`${origin}/`, { waitUntil: 'load' });
-    await heading(page, 'Sessions').waitFor();
-    await idle(page);
-    assert.equal(await page.getByRole('complementary', { name: 'Browser' }).isVisible(), false, 'the rail collapses below 720px');
-    await noHorizontalScroll(page, 'sessions');
-    for (const [tab, title] of [['Profiles', 'Profiles'], ['Recordings', 'Recordings'], ['Usage', 'Usage'], ['Settings', 'Settings'], ['Sessions', 'Sessions']]) {
-      await openTab(page, tab);
-      await heading(page, title).waitFor();
-      await noHorizontalScroll(page, tab);
-    }
-    await page.getByRole('button', { name: 'Open navigation' }).click();
-    const drawer = page.getByRole('dialog', { name: 'Browser' });
-    await drawer.getByRole('button', { name: /Atlas/ }).waitFor();
-    assert.equal(await drawer.getByRole('button', { name: 'Sessions', exact: true }).getAttribute('aria-current'), 'page');
-    await page.keyboard.press('Escape');
-    await drawer.waitFor({ state: 'detached' });
-    await page.getByRole('table', { name: 'Sessions' }).getByRole('button', { name: 'Open Vendor research' }).click();
-    await heading(page, 'Vendor research').waitFor();
-    await noHorizontalScroll(page, 'session detail');
-  });
-
-  await scenario('mobile drawer: focus outlines fit, it closes past 720px, and signed out "Add account" goes to the Welcome sign-in', { accounts: [ADA_AUTH, ATLAS_AUTH], viewport: { width: 390, height: 844 } }, async ({ page }) => {
-    await page.goto(`${origin}/`, { waitUntil: 'load' });
-    await heading(page, 'Sessions').waitFor();
-    await idle(page);
-    await page.getByRole('button', { name: 'Open navigation' }).click();
-    const drawer = page.getByRole('dialog', { name: 'Browser' });
-    const list = drawer.getByRole('region', { name: 'Accounts and workspace' });
-    await list.waitFor();
-    // The list clips at its padding box: the first and last buttons keep room for the 2px outline drawn 2px outside them.
-    const room = await list.evaluate(viewport => {
-      viewport.scrollTop = viewport.scrollHeight;
-      const box = viewport.getBoundingClientRect(), buttons = viewport.querySelectorAll('button');
-      return [buttons[0].getBoundingClientRect().top - box.top, box.bottom - buttons[buttons.length - 1].getBoundingClientRect().bottom];
-    });
-    assert(room.every(gap => gap >= 4), `focus outlines fit inside the drawer list (room ${room.join(', ')}px)`);
-
-    await page.setViewportSize({ width: 1100, height: 844 });
-    await drawer.waitFor({ state: 'detached' });
-    await workspaceNav(page).waitFor();
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByRole('button', { name: 'Open navigation' }).waitFor();
-    await page.waitForTimeout(300);
-    assert.equal(await drawer.count(), 0, 'the drawer stays closed when the window narrows again');
-
-    await page.getByRole('button', { name: `Account menu, ${ADA.name}` }).click();
-    await page.getByRole('menu').getByRole('menuitem', { name: 'Sign out' }).click();
-    await heading(page, 'A browser, ready when you are.').waitFor();
-    await page.getByRole('button', { name: 'Open navigation' }).click();
-    await drawer.getByRole('button', { name: 'Add account' }).click();
-    await drawer.waitFor({ state: 'detached' });
-    await until(() => page.getByRole('button', { name: 'Continue as Carbon' }).evaluate(button => button === document.activeElement), 'focus on the Welcome sign-in after the drawer closes');
-    assert.equal(await page.getByRole('heading', { name: 'Add an account' }).count(), 0);
-    assert.equal(await page.getByRole('button', { name: 'Continue as Carbon' }).count(), 1);
-    await noHorizontalScroll(page, 'welcome after the drawer');
-  });
-
-  await scenario('unknown routes get the branded 404 with the production headers', { allowConsole: [/status of 404/] }, async ({ page }) => {
-    const response = await page.goto(`${origin}/sessions/s1`, { waitUntil: 'load' });
-    assert.equal(response.status(), 404);
-    assert.equal(response.headers()['content-security-policy'], CSP);
-    await heading(page, 'This page does not exist.').waitFor();
-  });
-
-  // Every screen at desktop, tablet (the 1000px and 720px breakpoints), and phone widths, light and dark
-  // (screenshots when E2E_SCREENSHOTS is set; sideways scrolling is always checked).
-  for (const [width, height, themes] of [[1440, 900, ['light', 'dark']], [390, 844, ['light', 'dark']], [1024, 768, ['light', 'dark']], [768, 1024, ['light', 'dark']]]) {
-    for (const theme of themes) {
-      const tag = `${width}-${theme}`;
-      const common = { theme, viewport: { width, height }, reducedMotion: 'reduce', colorScheme: theme };
-      await scenario(`gallery ${tag}: signed out, callback, and 404`, { ...common, allowConsole: [/status of 404/] }, async ({ page }) => {
-        await page.goto(`${origin}/`, { waitUntil: 'load' });
-        await heading(page, 'A browser, ready when you are.').waitFor();
-        assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);
-        await shoot(page, `welcome-${tag}`);
-        await page.getByRole('button', { name: 'Continue as Silicon' }).click();
-        await page.getByLabel('Short-lived token', { exact: true }).waitFor();
-        await shoot(page, `welcome-silicon-${tag}`);
-        await page.goto(`${origin}/auth/callback?state=${STATE}&code=sac_x`, { waitUntil: 'load' });
-        await heading(page, 'Sign in to Browser').waitFor();
-        await shoot(page, `callback-${tag}`);
-        await page.goto(`${origin}/sessions/s1`, { waitUntil: 'load' });
-        await heading(page, 'This page does not exist.').waitFor();
-        await shoot(page, `not-found-${tag}`);
-      });
-
-      await scenario(`gallery ${tag}: workspace screens`, { ...common, accounts: [ADA_AUTH, ATLAS_AUTH], allowConsole: [/status of 503/] }, async ({ page, backend }) => {
-        await page.goto(`${origin}/`, { waitUntil: 'load' });
-        await heading(page, 'Sessions').waitFor();
-        await idle(page);
-        await shoot(page, `sessions-${tag}`);
-        await page.getByRole('table', { name: 'Sessions' }).getByRole('button', { name: 'Open Vendor research' }).click();
-        await heading(page, 'Vendor research').waitFor();
-        await idle(page);
-        await shoot(page, `session-detail-${tag}`);
-        await page.getByRole('button', { name: 'Open live browser' }).click();
-        await page.locator('iframe').waitFor();
-        await idle(page);
-        await shoot(page, `live-${tag}`);
-        await openTab(page, 'Sessions');
-        await page.getByRole('button', { name: 'New session' }).click();
-        await heading(page, 'New session').waitFor();
-        await shoot(page, `new-session-${tag}`);
-        await page.getByRole('combobox', { name: 'Session length' }).click();
-        await page.getByRole('option', { name: /30 minutes/ }).waitFor();
-        await shoot(page, `new-session-select-${tag}`);
-        await page.keyboard.press('Escape');
-        await openTab(page, 'Profiles');
-        await heading(page, 'Profiles').waitFor();
-        await shoot(page, `profiles-${tag}`);
-        await page.getByRole('button', { name: 'New profile' }).click();
-        await heading(page, 'New profile').waitFor();
-        await page.getByLabel('Additional access').fill(ATLAS.id);
-        await page.getByLabel('Additional access').press('Enter');
-        await shoot(page, `new-profile-${tag}`);
-        await openTab(page, 'Profiles');
-        await page.getByRole('button', { name: 'Edit Research workspace' }).click();
-        await heading(page, 'Edit profile').waitFor();
-        await shoot(page, `edit-profile-${tag}`);
-        await openTab(page, 'Recordings');
-        await heading(page, 'Recordings').waitFor();
-        await shoot(page, `recordings-${tag}`);
-        await openTab(page, 'Usage');
-        await heading(page, 'Usage').waitFor();
-        await main(page).getByText('33.3 min', { exact: true }).waitFor();
-        await shoot(page, `usage-${tag}`);
-        await openTab(page, 'Settings');
-        await heading(page, 'Settings').waitFor();
-        await shoot(page, `settings-${tag}`);
-        await page.getByRole('button', { name: `Account menu, ${ADA.name}` }).click();
-        await page.getByRole('menu').waitFor();
-        await shoot(page, `account-menu-${tag}`);
-        await page.keyboard.press('Escape');
-        await page.getByRole('menu').waitFor({ state: 'detached' });
-        if (width < 720) {
-          await page.getByRole('button', { name: 'Open navigation' }).click();
-          await page.getByRole('dialog', { name: 'Browser' }).waitFor();
-          await shoot(page, `drawer-${tag}`);
-          await page.getByRole('dialog', { name: 'Browser' }).getByRole('button', { name: 'Add account' }).click();
-          await page.getByRole('dialog', { name: 'Browser' }).waitFor({ state: 'detached' });
-        } else await page.getByRole('complementary', { name: 'Browser' }).getByRole('button', { name: 'Add account' }).click();
-        await page.getByRole('heading', { level: 2, name: 'Add an account' }).waitFor();
-        await shoot(page, `add-account-${tag}`);
-        await page.getByRole('button', { name: 'Cancel', exact: true }).click();
-        await openTab(page, 'Sessions');
-        backend.fail('GET /sessions', 503, 'The browser service is busy. Try again in a minute.');
-        await page.getByRole('button', { name: 'Refresh' }).click();
-        await page.getByText('The browser service is busy.').waitFor();
-        await idle(page);
-        await shoot(page, `notice-${tag}`);
-      });
-
-      await scenario(`gallery ${tag}: empty states`, { ...common, accounts: [ADA_AUTH], data: EMPTY, failLimits: true, allowConsole: [/status of 503/] }, async ({ page }) => {
-        await page.goto(`${origin}/`, { waitUntil: 'load' });
-        await heading(page, 'Sessions').waitFor();
-        await page.getByRole('heading', { name: 'No sessions yet' }).waitFor();
-        await idle(page);
-        await shoot(page, `sessions-empty-${tag}`);
-        for (const [tab, title] of [['Profiles', 'No profiles yet'], ['Recordings', 'Nothing recorded yet'], ['Usage', 'No session usage yet']]) {
-          await openTab(page, tab);
-          await page.getByRole('heading', { name: title }).waitFor();
-          await shoot(page, `${tab.toLowerCase()}-empty-${tag}`);
-        }
-        await main(page).getByText('Service capacity is temporarily unavailable.').waitFor();
-      });
-    }
+    assert.deepEqual(scripts.sort(), ['/boot.js', '/site.js'], `${route} ships no framework`);
+    if (title) await heading(page, title).waitFor(); else assert.equal(await page.locator('h1').count(), 1, route);
+    assert((await page.title()).length > 5); assert((await page.locator('meta[name="description"]').getAttribute('content')).length > 40, route);
+    for (const link of await page.locator('a[href]').evaluateAll(links => links.map(link => link.href))) if (link.startsWith(origin)) seen.set(link, route);
   }
-} finally {
-  await browser.close();
-  preview.kill();
+  assert.deepEqual(backend.sent(), [], 'the public pages ask the API for nothing');
+  for (const [link, from] of seen) {
+    const url = new URL(link), response = await context.request.get(link);
+    assert.equal(response.status(), 200, `${link} (linked from ${from})`);
+    if (url.hash.length > 1 && url.hash !== '#home' && (response.headers()['content-type'] ?? '').startsWith('text/html')) assert((await response.text()).includes(`id="${decodeURIComponent(url.hash.slice(1))}"`), `${link} (linked from ${from}) names no heading`);
+  }
+});
+
+scenario('public pages: anchors stay, code copies, and someone signed in goes straight to their sessions', { accounts: [ADA_AUTH] }, async ({ page }) => {
+  await page.goto(`${origin}/docs/api#errors-and-retries`, { waitUntil: 'load' });
+  assert.equal(page.url(), `${origin}/docs/api#errors-and-retries`);
+  await page.getByRole('button', { name: /^Copy/ }).first().click();
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /curl/);
+  await page.goto(`${origin}/#home`, { waitUntil: 'load' });
+  await heading(page, 'Give your agent a real browser.').waitFor();
+  await page.goto(`${origin}/`, { waitUntil: 'commit' });
+  await page.waitForURL(`${origin}/sessions`);
+  await heading(page, 'Sessions').waitFor();
+});
+
+scenario('Silicon sign-in: the token is validated, cleared before the request, sent once, and never stored', {}, async ({ page, backend }) => {
+  await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
+  await heading(page, 'Sign in to Silicon Browser').waitFor();
+  assert.deepEqual(backend.sent(), [], 'signed out, nothing is requested');
+  const field = await silicon(page, 'not-a-token');
+  assert.deepEqual(await field.evaluate(input => [input.name, input.type, input.required, input.maxLength, input.autocomplete, input.spellcheck, input.placeholder]), ['slt', 'password', true, 16384, 'off', false, 'slt_…']);
+  await page.getByRole('alert').getByText('Enter the short-lived token from silicon-accounts login --app browser.').waitFor();
+  assert.equal(await field.inputValue(), ''); assert.deepEqual(backend.sent(), []);
+  const release = backend.hold('POST /auth/exchange');
+  await silicon(page, SLT);
+  await until(() => backend.sent('POST /auth/exchange').length === 1, 'the token exchange');
+  assert.equal(await field.inputValue(), '', 'the token leaves the field before the request finishes');
+  release();
+  await heading(page, 'Sessions').waitFor();
+  const [exchange] = backend.sent('POST /auth/exchange');
+  assert.deepEqual(exchange.body, { short_lived_token: SLT, contract_version: 2 }); assert.equal(exchange.authorization, undefined);
+  assert.equal(backend.sent('GET /sessions')[0].authorization, `Bearer ${ATLAS_AUTH.access_token}`);
+  assert(!(await storageSnapshot(page)).includes(SLT), 'the short-lived token is not kept in storage');
+  const stored = await savedAccounts(page);
+  assert.equal(stored.active, `${ATLAS.id}/browser`); assert.deepEqual(stored.sessions.map(item => item.identity), [ATLAS]);
+  await accountButton(page, 'Atlas').waitFor();
+  await until(async () => await rows(page, 'Sessions').count() === 2, 'the two sessions Atlas can see');
+});
+
+scenario('Carbon sign-in: the Accounts window can be cancelled, then hands its code back to this tab', {}, async ({ page, context, backend }) => {
+  await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
+  const start = page.getByRole('button', { name: 'Sign in with Silicon Accounts' });
+  let opened = context.waitForEvent('page'); await start.click();
+  let popup = await opened;
+  await popup.getByRole('heading', { name: 'Silicon Accounts' }).waitFor();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByText('Sign-in cancelled.').waitFor();
+  await until(() => popup.isClosed(), 'the cancelled window to close');
+  opened = context.waitForEvent('page'); await start.click();
+  popup = await opened;
+  const closed = popup.waitForEvent('close');
+  await popup.getByRole('link', { name: 'Approve Browser' }).click(); await closed;
+  await heading(page, 'Sessions').waitFor();
+  assert.deepEqual(backend.sent('POST /auth/attempts').map(item => item.body), [{ identity_kind: 'carbon' }, { identity_kind: 'carbon' }]);
+  assert.deepEqual(backend.sent(`POST /auth/attempts/${ATTEMPT}/exchange`).map(item => item.body), [{ state: STATE, code: 'sac_popup-code_42', contract_version: 2 }], 'the code is exchanged once, by this tab');
+  assert.equal((await savedAccounts(page)).active, `${ADA.id}/browser`);
+});
+
+scenario('sessions: tabs, search, detail, live view, end, and the browser history', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
+  await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
+  const list = rows(page, 'Sessions');
+  await until(async () => await list.count() === 4, 'four sessions');
+  await main(page).getByRole('button', { name: /^Live/ }).click(); await until(async () => await list.count() === 2, 'two live sessions');
+  await main(page).getByRole('button', { name: 'Mine' }).click(); await until(async () => await list.count() === 3, 'three of mine');
+  await main(page).getByRole('button', { name: 'All' }).click();
+  const search = page.getByRole('searchbox', { name: 'Find a session' });
+  await search.fill('checkout'); await until(async () => await list.count() === 1, 'one match');
+  await search.fill('nothing like this'); await page.getByText('No match').waitFor(); await search.fill('');
+  assert.equal(backend.sent('GET /sessions').length, 1, 'tabs and search over a complete list ask the server nothing');
+
+  const before = backend.sent().length;
+  await list.filter({ hasText: 'Vendor research' }).getByRole('link').click();
+  await heading(page, 'Vendor research').waitFor();
+  assert.equal(page.url(), `${origin}/sessions/${S1}`);
+  assert(backend.sent().slice(before).every(item => item.method === 'GET'), 'looking at a session joins nothing');
+  await main(page).getByText('You, si:atlas', { exact: true }).waitFor();
+  await main(page).getByText('$0.01, 760.0 MB of traffic').waitFor();
+  await main(page).getByRole('button', { name: 'Copy command' }).click();
+  await until(async () => await page.evaluate(() => navigator.clipboard.readText()) === `browser run ${S1} "snapshot -i"`, 'the copied command');
+  await page.getByRole('link', { name: 'Watch live' }).hover();
+  assert.equal(backend.sent(`POST /sessions/${S1}/live`).length, 0, 'pointing at a live link opens nothing');
+  await page.getByRole('link', { name: 'Watch live' }).click();
+  await assertLiveFrame(page, S1);
+  assert.equal(page.url(), `${origin}/sessions/${S1}/live`, 'the grant never reaches the address bar');
+  assert.deepEqual(backend.sent(`POST /sessions/${S1}/live`).map(item => item.body), [undefined]);
+  assert.deepEqual(backend.sent(`POST /sessions/${S1}/live/redeem`).map(item => item.body), [{ grant: LIVE_GRANT }]);
+  await page.goBack(); await heading(page, 'Vendor research').waitFor(); assert.equal(page.url(), `${origin}/sessions/${S1}`); assert.equal(await page.locator('iframe').count(), 0);
+  await page.goBack(); await heading(page, 'Sessions').waitFor(); assert.equal(await list.count(), 4, 'back is instant');
+  await page.goForward(); await heading(page, 'Vendor research').waitFor();
+
+  await page.getByRole('button', { name: 'End session' }).click();
+  const dialog = page.getByRole('dialog', { name: 'End this session?' });
+  await dialog.getByLabel('Closing note').fill('  Compared all three vendors.  ');
+  await dialog.getByRole('button', { name: 'End session' }).click();
+  await toast(page, 'Session ended').waitFor();
+  assert.deepEqual(backend.sent(`POST /sessions/${S1}/end`).map(item => item.body), [{ note: 'Compared all three vendors.' }]);
+  await main(page).getByText('Compared all three vendors.').waitFor();
+  assert.equal(await page.getByRole('link', { name: 'Watch live' }).count(), 0);
+});
+
+scenario('new session: English unless chosen, one browser even after a lost answer, then the live view', { accounts: [ADA_AUTH], allowConsole: [/status of (?:503|409)/] }, async ({ page, backend }) => {
+  await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
+  await page.getByRole('link', { name: 'New session' }).click();
+  await heading(page, 'New session').waitFor();
+  await page.getByLabel('Name', { exact: true }).fill('  Pricing review  ');
+  await page.getByLabel('What is it for?').fill('  Check the new pricing tiers.  ');
+  await choose(page, 'Closes after', '30 minutes');
+  backend.fail('POST /sessions', 503, 'The browser service is busy. Try again in a minute.', 'provider_unavailable');
+  await page.getByRole('button', { name: 'Start browser' }).click();
+  await page.getByRole('alert').getByText('The browser service is busy.').waitFor();
+  backend.restore('POST /sessions');
+  await page.getByRole('button', { name: 'Start browser' }).dblclick();
+  await page.locator('iframe').waitFor();
+  const created = backend.sent('POST /sessions');
+  assert.equal(created.length, 2, 'a double click starts one browser');
+  assert.deepEqual(created[1].body, { name: 'Pricing review', description: 'Check the new pricing tiers.', ttl: '30m', language: 'en-US', incognito: true });
+  assert(created[0].key && created[0].key === created[1].key, 'the repeat carries the same key');
+  await page.goBack(); await heading(page, 'Sessions').waitFor(); // The finished form is not in the history.
+
+  await go(page, 'Profiles');
+  await page.getByRole('link', { name: 'Start a session with Research workspace' }).click();
+  await heading(page, 'Start Research workspace').waitFor();
+  await page.getByLabel('Name', { exact: true }).fill('Weekly research'); await page.getByLabel('What is it for?').fill('Continue.');
+  await choose(page, 'Language of websites', 'German');
+  await page.getByRole('button', { name: 'Start browser' }).click();
+  await page.getByRole('alert').getByText('This profile is in use until').waitFor();
+  assert.deepEqual(backend.sent('POST /sessions')[2].body, { name: 'Weekly research', description: 'Continue.', ttl: '15m', language: 'de', profile_id: 'prf_research', incognito: false });
+  assert.notEqual(backend.sent('POST /sessions')[2].key, created[1].key);
+  await page.getByRole('link', { name: 'Open that session' }).click();
+  await heading(page, 'Vendor research').waitFor();
+});
+
+scenario('long lists: pages load on request, and search looks through all of them', { accounts: [ADA_AUTH], data: { sessions: Array.from({ length: 120 }, (_, index) => ({ id: `0192f000-0000-7000-8000-${String(index).padStart(12, '0')}`, name: `Run ${120 - index}`, description: 'Nightly check', status: 'ended', incognito: true, initiator_id: ADA.id, participant_ids: [], started_at: new Date(Date.now() - (index + 1) * 36e5).toISOString(), expires_at: new Date(Date.now() - index * 36e5 - 27e5).toISOString(), usage: { browser_seconds: 60, proxy_bytes_in: 0, proxy_bytes_out: 0 } })) } }, async ({ page, backend }) => {
+  await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
+  const list = rows(page, 'Sessions');
+  await until(async () => await list.count() === 50, 'the first page');
+  assert.equal(backend.sent('GET /sessions')[0].query.get('limit'), '50');
+  await page.getByRole('button', { name: 'Load more' }).click(); await until(async () => await list.count() === 100, 'the second page');
+  backend.db.sessions.unshift({ ...backend.db.sessions[0], id: '0192f001-0000-7000-8000-000000000000', name: 'Run 121', started_at: new Date().toISOString() });
+  await page.waitForTimeout(4200); await refocus(page);
+  await list.getByText('Run 121', { exact: true }).waitFor();
+  assert.equal(await list.count(), 101, 'a refresh keeps the pages already loaded');
+  await page.getByRole('searchbox', { name: 'Find a session' }).fill('run 7');
+  await until(async () => await list.count() === 11, 'Run 7 and 70 to 79, from the server');
+  assert.equal(backend.sent('GET /sessions').at(-1).query.get('filter'), 'name:*run 7*');
+});
+
+scenario('profiles: search, create, edit, and retire', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
+  await page.goto(`${origin}/profiles`, { waitUntil: 'load' });
+  const list = rows(page, 'Profiles');
+  await list.filter({ hasText: 'Research workspace' }).getByText('Shared with si:atlas').waitFor();
+  assert.equal(await rows(page, 'Retired profiles').getByRole('link', { name: /^Start/ }).count(), 0, 'retired profiles start nothing');
+  await page.getByRole('link', { name: 'New profile' }).click();
+  await heading(page, 'New profile').waitFor();
+  await page.getByLabel('Name', { exact: true }).fill('  Shopping  ');
+  await choose(page, 'Browses from', 'United Kingdom');
+  const tags = page.getByLabel('Share with');
+  for (const id of ['si:atlas', '@si:atlas']) { await tags.fill(id); await tags.press('Enter'); }
+  assert.equal(await page.getByRole('button', { name: 'Remove @si:atlas', exact: true }).count(), 1, 'optional @ normalizes to one tag');
+  // An ID still being typed is saved too, and one ordinary press is enough: the button must not move under the pointer.
+  await tags.fill(' c:grace ');
+  await page.getByRole('button', { name: 'Create profile' }).click({ delay: 300 });
+  await toast(page, 'Profile created', 'Shopping').waitFor();
+  await heading(page, 'Start Shopping').waitFor();
+  assert.deepEqual(backend.sent('POST /profiles').map(item => item.body), [{ name: 'Shopping', location: 'gb', access: ['@si:atlas', '@c:grace'] }], 'one click saves once, with the pending draft');
+  assert.deepEqual(backend.db.profiles.at(-1).access, [`@${ADA.id}`, `@${ATLAS.id}`, `@${EXTRA_ACCESS}`]);
+
+  await go(page, 'Profiles');
+  await list.getByRole('link', { name: /^Research workspace/ }).click();
+  await heading(page, 'Research workspace').waitFor();
+  await page.getByRole('button', { name: 'Remove si:atlas', exact: true }).click();
+  await page.getByLabel('Name', { exact: true }).fill('Research desk');
+  await page.getByRole('button', { name: 'Save changes' }).click();
+  await toast(page, 'Profile saved', 'Research desk').waitFor(); await heading(page, 'Research desk').waitFor();
+  assert.deepEqual(backend.sent('PATCH /profiles/prf_research').map(item => item.body), [{ name: 'Research desk', access: [`@${ADA.id}`] }]);
+  await page.getByRole('button', { name: 'Retire profile' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Retire Research desk?' });
+  await dialog.getByLabel('Reason').fill('No longer needed.');
+  await dialog.getByRole('button', { name: 'Retire profile' }).click();
+  await toast(page, 'Profile retired').waitFor(); await heading(page, 'Profiles').waitFor();
+  assert.deepEqual(backend.sent('POST /profiles/prf_research/end').map(item => item.body), [{ note: 'No longer needed.' }]);
+  await rows(page, 'Retired profiles').filter({ hasText: 'Research desk' }).waitFor();
+});
+
+scenario('profiles: pending IDs, activation, handle rename, and immutable access', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
+  const open = async name => { await page.goto(`${origin}/profiles/prf_research`, { waitUntil: 'load' }); await heading(page, name).waitFor(); };
+  const saves = () => backend.sent('PATCH /profiles/prf_research'), save = async () => { const count = saves().length; await page.getByRole('button', { name: 'Save changes' }).click(); await until(() => saves().length > count, 'the save'); await page.getByRole('button', { name: 'Save changes' }).and(page.locator(':enabled')).waitFor(); };
+  await open('Research workspace');
+  const grants = page.getByRole('list', { name: 'Current access' }), tags = page.getByLabel('Add people or Silicons');
+  await grants.getByText('c:ada', { exact: true }).waitFor();
+  assert.equal(await grants.getByRole('button', { name: 'Remove c:ada', exact: true }).count(), 0, 'owner access cannot be removed');
+  for (const invalid of ['si:Atlas', 'c:ab', 'si:with.dot', ATLAS.id]) {
+    await tags.fill(invalid); await tags.press('Enter');
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await page.getByRole('alert').getByText('Enter a Carbon ID (c:handle) or Silicon ID (si:handle).').waitFor();
+    assert.equal(saves().length, 0, 'invalid new IDs never reach the API');
+    await page.getByRole('button', { name: `Remove @${invalid}`, exact: true }).click();
+  }
+  await tags.fill(' si:future-agent, @c:future-carbon '); await save();
+  const pending = [`@${ADA.id}`, `@${ATLAS.id}`, '@si:future-agent', '@c:future-carbon'];
+  assert.deepEqual(saves().at(-1).body, { name: 'Research workspace', access: pending }); assert.deepEqual(backend.db.profiles[0].access, pending);
+  await until(async () => await grants.getByText('Pending: no access yet').count() === 2, 'two pending IDs');
+  assert.equal(await tags.inputValue(), '', 'saved IDs leave the field, so the next save cannot send them again');
+  await grants.getByRole('button', { name: 'Remove c:future-carbon', exact: true }).click(); await save();
+  assert.deepEqual(backend.db.profiles[0].access, pending.slice(0, 3), 'a pending grant can be removed before signup');
+
+  const future = { uuid: '55555555-5555-4555-8555-555555555555', id: 'si:future-agent' };
+  backend.join(future);
+  backend.db.accounts.find(account => account.uuid === ATLAS.id).id = 'si:atlas-renamed';
+  backend.join({ uuid: '66666666-6666-4666-8666-666666666666', id: 'si:atlas' });
+  await open('Research workspace');
+  await grants.getByText('si:atlas-renamed', { exact: true }).waitFor(); assert.equal(await grants.getByText('Pending: no access yet').count(), 0);
+  await page.getByLabel('Name', { exact: true }).fill('Renamed research'); await save();
+  assert.deepEqual(saves().at(-1).body, { name: 'Renamed research' }, 'a name-only save never resubmits access or display handles');
+  await tags.fill('@c:grace'); await save();
+  assert.deepEqual(saves().at(-1).body, { name: 'Renamed research', access: [`@${ADA.id}`, `@${ATLAS.id}`, `@${future.uuid}`, '@c:grace'] }, 'sharing preserves UUID grants despite renamed and reused IDs');
+  backend.db.accounts = backend.db.accounts.filter(account => account.uuid !== future.uuid);
+  await open('Renamed research');
+  await grants.getByText(future.uuid, { exact: true }).waitFor(); assert.equal(await grants.getByText('Pending: no access yet').count(), 0);
+});
+
+scenario('profiles shared by someone else are read-only', { accounts: [ATLAS_AUTH] }, async ({ page }) => {
+  await page.goto(`${origin}/profiles`, { waitUntil: 'load' });
+  await rows(page, 'Profiles').getByText('Shared by c:ada').waitFor();
+  await rows(page, 'Profiles').getByRole('link', { name: /^Research workspace/ }).click();
+  await page.getByRole('list', { name: 'Current access' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: /Save|Retire|Remove/ }).count(), 0);
+  await page.getByRole('link', { name: 'Start session' }).waitFor();
+});
+
+scenario('recordings, usage and settings: polling, safe links, hide, totals, account', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
+  await page.goto(`${origin}/recordings`, { waitUntil: 'load' });
+  const list = rows(page, 'Recordings'), links = page.getByRole('list', { name: 'Recordings' }).getByRole('link', { name: /^Watch / });
+  await list.first().waitFor();
+  assert.deepEqual(await page.getByRole('list', { name: 'Recordings' }).locator('strong').allInnerTexts(), ['Vendor research', 'Checkout flow audit', 'Supplier onboarding'], 'newest first');
+  await list.getByText('This recording is not available yet.').waitFor(); await list.getByText('The browser service did not provide a recording for this session.').waitFor();
+  assert.equal(await links.count(), 1, 'only the safe https link renders');
+  assert.deepEqual(await links.first().evaluate(link => [link.getAttribute('href'), link.target, link.rel]), ['https://briefcase.example/recordings/checkout-flow-audit', '_blank', 'noopener noreferrer']);
+  await until(async () => await links.count() === 2, 'the recording to become ready by itself', 13000);
+  const audit = list.filter({ hasText: 'Checkout flow audit' });
+  await audit.getByRole('button', { name: 'Hide' }).click();
+  assert.equal(backend.sent(`POST /recordings/${S2}/trash`).length, 0, 'hiding asks first');
+  await audit.getByRole('group').getByRole('button', { name: 'Hide', exact: true }).click();
+  await toast(page, 'Recording hidden').waitFor(); await audit.waitFor({ state: 'detached' });
+  assert.equal(backend.sent(`POST /recordings/${S2}/trash`).length, 1);
+
+  await go(page, 'Usage'); await heading(page, 'Usage').waitFor();
+  await until(async () => (await main(page).locator('dl').first().innerText()).replace(/\n+/g, ' ') === 'Browser time 33 min Cost $0.02 Network traffic 1.23 GB Sessions 3', 'the totals');
+  assert.match(backend.sent('GET /usage')[0].query.get('filter'), /^between:\d\d-\d\d-\d{4}=\d\d-\d\d-\d{4}$/);
+  await main(page).getByText('Up to 4 browsers can run at once.').waitFor();
+  assert.equal(await rows(page, 'Usage by session').count(), 3); await rows(page, 'Usage by session').getByText('Pending').waitFor();
+
+  await go(page, 'Settings'); await main(page).getByText(ADA.id, { exact: true }).waitFor();
+  assert.deepEqual(await page.getByRole('link', { name: 'Manage account' }).evaluate(link => [link.getAttribute('href'), link.target, link.rel]), ['https://accounts.teamofsilicons.com', '_blank', 'noopener noreferrer']);
+});
+
+scenario('accounts: theme, switching, isolation, keyboard, and signing out only the current one', { accounts: [ADA_AUTH, ATLAS_AUTH] }, async ({ page, backend }) => {
+  await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
+  await until(async () => await rows(page, 'Sessions').count() === 4, 'the sessions');
+  await page.keyboard.press('5'); await heading(page, 'Settings').waitFor(); await page.keyboard.press('1'); await heading(page, 'Sessions').waitFor();
+  await page.keyboard.press('ControlOrMeta+k');
+  await page.getByRole('combobox', { name: /./ }).fill('checkout flow'); await page.keyboard.press('Enter'); await heading(page, 'Checkout flow audit').waitFor();
+
+  await accountButton(page, 'Ada Lovelace').click();
+  await page.getByRole('button', { name: 'Dark theme' }).or(page.getByRole('menuitem', { name: 'Dark theme' })).click();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark'); assert.equal(await page.evaluate(key => localStorage.getItem(key), THEME_KEY), 'dark');
+  await page.reload({ waitUntil: 'commit' });
+  await heading(page, 'Checkout flow audit').waitFor(); // Reload stays on the same page.
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+
+  await accountButton(page, 'Ada Lovelace').click();
+  await page.getByRole('button', { name: /^Atlas/ }).or(page.getByRole('menuitem', { name: /^Atlas/ })).or(page.getByRole('menuitemradio', { name: /^Atlas/ })).click();
+  await accountButton(page, 'Atlas').waitFor(); await heading(page, 'Sessions').waitFor();
+  await until(async () => await rows(page, 'Sessions').count() === 2, 'only what Atlas can see');
+  assert.equal(backend.sent('GET /sessions').at(-1).authorization, `Bearer ${ATLAS_AUTH.access_token}`);
+  await accountButton(page, 'Atlas').click();
+  await page.getByRole('button', { name: 'Sign out' }).or(page.getByRole('menuitem', { name: 'Sign out' })).click();
+  await heading(page, 'Sign in to Silicon Browser').waitFor();
+  const stored = await savedAccounts(page);
+  assert.equal(stored.active, null); assert.deepEqual(stored.sessions.map(item => item.identity.id), [ADA.id], 'only the current account signs out');
+});
+
+scenario('a second tab: signing out there signs out here, and a refused renewal says why', { accounts: [ADA_AUTH] }, async ({ page, context, backend }) => {
+  await page.goto(`${origin}/profiles`, { waitUntil: 'load' }); await heading(page, 'Profiles').waitFor();
+  const other = await context.newPage();
+  await other.goto(`${origin}/settings`, { waitUntil: 'load' });
+  // Each tab gets its own copy of the starting accounts in this test, so sign out in this one and look at the other.
+  await other.getByRole('button', { name: 'Sign out' }).last().click();
+  await heading(page, 'Sign in to Silicon Browser').waitFor();
+  assert.deepEqual(backend.unauthorized, []);
+});
+
+scenario('trouble: a busy server is asked once more, and what is on screen stays', { accounts: [ADA_AUTH], allowConsole: [/status of (?:503|404)/] }, async ({ page, backend }) => {
+  backend.fail('GET /recordings', 503, 'The recording service is busy.', 'provider_unavailable');
+  await page.goto(`${origin}/recordings`, { waitUntil: 'load' });
+  await page.getByText('Could not load your recordings').waitFor(); await page.getByText('The recording service is busy.').waitFor();
+  assert.equal(backend.sent('GET /recordings').length, 2, 'one repeat, then the person decides');
+  backend.restore('GET /recordings');
+  await page.getByRole('button', { name: 'Try again' }).click(); await rows(page, 'Recordings').first().waitFor();
+  await page.goto(`${origin}/sessions/0192f6a4-0000-7000-8000-000000000000`, { waitUntil: 'load' });
+  await page.getByText('Not found', { exact: true }).waitFor();
+});
+
+scenario('callback: ?state=&code= leave the address bar at once, never return, and never restore a saved session', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
+  await page.goto(`${origin}/docs`, { waitUntil: 'load' });
+  const response = await page.goto(`${origin}/auth/callback?state=${STATE}&code=sac_secret-code`, { waitUntil: 'commit' });
+  assert.equal(response.headers()['cache-control'], 'no-store');
+  await page.waitForURL(`${origin}/auth/callback`);
+  await page.getByText('This sign-in link is missing its original attempt.').waitFor();
+  assert.equal(await page.evaluate(() => '__sbEntry' in window), false, 'the captured entry URL is read once and dropped');
+  assert(!(await page.content()).includes('sac_secret-code'));
+  assert.deepEqual(backend.sent(), [], 'the callback page makes no requests with the saved session');
+  await page.goBack({ waitUntil: 'load' }); assert.equal(page.url(), `${origin}/docs`);
+  await page.goForward({ waitUntil: 'load' }); assert.equal(page.url(), `${origin}/auth/callback`, 'Forward does not restore the code');
+  await page.goto(`${origin}/auth/callback?error=access_denied&state=${STATE}`, { waitUntil: 'load' });
+  await page.getByText('Sign-in was not completed.').waitFor(); assert.equal(page.url(), `${origin}/auth/callback`);
+  assert.deepEqual(backend.sent(), []);
+});
+
+scenario('callback: a same-tab (window blocked) sign-in exchanges its code once and opens the dashboard', { redirectAttempt: { attempt_id: ATTEMPT, state: STATE } }, async ({ page, backend }) => {
+  await page.goto(`${origin}/docs`, { waitUntil: 'load' });
+  await page.goto(`${origin}/auth/callback?state=${STATE}&code=sac_redirect-code`, { waitUntil: 'commit' });
+  await heading(page, 'Sessions').waitFor(); assert.equal(page.url(), `${origin}/sessions`);
+  assert.deepEqual(backend.sent(`POST /auth/attempts/${ATTEMPT}/exchange`).map(item => item.body), [{ state: STATE, code: 'sac_redirect-code', contract_version: 2 }]);
+  assert.equal(await page.evaluate(key => sessionStorage.getItem(key), REDIRECT_KEY), null, 'the redirect attempt is used once');
+  await page.goBack({ waitUntil: 'load' }); assert.equal(page.url(), `${origin}/docs`, 'Back skips the callback');
+  await page.goForward({ waitUntil: 'load' }); assert(!page.url().includes('code'));
+});
+
+scenario('live invitation: #grant= is stripped, waits for sign-in, then is redeemed once in the exact iframe', {}, async ({ page, backend }) => {
+  await page.goto(`${origin}/docs`, { waitUntil: 'load' });
+  await page.goto(`${origin}/sessions/${S2}/live#grant=invite-grant-7c1e`, { waitUntil: 'commit' });
+  await page.waitForURL(`${origin}/sessions/${S2}/live`);
+  await page.getByText('You have a live browser invitation. Sign in to continue.').waitFor();
+  assert.deepEqual(backend.sent(), []);
+  const item = backend.db.sessions.find(entry => entry.id === S2); Object.assign(item, { status: 'active', expires_at: new Date(Date.now() + 6e5).toISOString() });
+  await silicon(page, SLT);
+  await assertLiveFrame(page, S2);
+  await heading(page, 'Checkout flow audit').waitFor(); // Readable only after joining.
+  assert.deepEqual(backend.sent(`POST /sessions/${S2}/live/redeem`).map(entry => [entry.body, entry.authorization]), [[{ grant: 'invite-grant-7c1e' }, `Bearer ${ATLAS_AUTH.access_token}`]]);
+  assert.equal(backend.sent(`POST /sessions/${S2}/live`).length, 0, 'an invitation is redeemed directly');
+  await page.goBack({ waitUntil: 'load' }); assert(!page.url().includes('grant'));
+  await page.goForward({ waitUntil: 'load' }); assert(!page.url().includes('grant'), 'Forward never restores the grant');
+});
+
+scenario('live view opened from outside: joins only when asked, unless already part of it', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
+  await page.goto(`${origin}/sessions/${S4}/live`, { waitUntil: 'load' });
+  await page.getByText('Watch this browser live?').waitFor();
+  assert.equal(backend.sent().filter(item => item.method === 'POST').length, 0);
+  await page.getByRole('button', { name: 'Open live view' }).click(); await assertLiveFrame(page, S4);
+  await page.goto(`${origin}/sessions/${S1}/live`, { waitUntil: 'load' }); await assertLiveFrame(page, S1);
+  await page.goto(`${origin}/sessions/${S3}/live`, { waitUntil: 'load' }); await page.getByText('This session is over').waitFor();
+  assert.equal(backend.sent(`POST /sessions/${S3}/live`).length, 0);
+});
+
+scenario('phone: the menu reaches every page without sideways scrolling', { accounts: [ADA_AUTH, ATLAS_AUTH], viewport: { width: 390, height: 844 } }, async ({ page }) => {
+  await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
+  await rows(page, 'Sessions').first().waitFor();
+  for (const title of ['Profiles', 'Recordings', 'Usage', 'Settings', 'Sessions']) {
+    await page.getByRole('button', { name: /menu/i }).first().click();
+    const sheet = page.getByRole('dialog'); await sheet.getByRole('link', { name: new RegExp(`^${title}`) }).click();
+    await heading(page, title).waitFor(); await sheet.waitFor({ state: 'detached' }); await noHorizontalScroll(page, title);
+  }
+  await rows(page, 'Sessions').getByRole('link', { name: /Vendor research/ }).click();
+  await heading(page, 'Vendor research').waitFor(); await noHorizontalScroll(page, 'session');
+});
+
+scenario('unknown addresses get the 404 page with the production headers', { allowConsole: [/status of 404/] }, async ({ page }) => {
+  const response = await page.goto(`${origin}/nothing-here`, { waitUntil: 'load' });
+  assert.equal(response.status(), 404); assert.equal(response.headers()['content-security-policy'], CSP);
+  await heading(page, 'Nothing at this address.').waitFor();
+});
+
+// Every page at desktop, tablet and phone widths, light and dark (screenshots with E2E_SCREENSHOTS; sideways scrolling always).
+for (const [width, height, theme] of [[1440, 900, 'light'], [1440, 900, 'dark'], [390, 844, 'light'], [390, 844, 'dark'], [1024, 768, 'light'], [768, 1024, 'dark']]) {
+  const tag = `${width}-${theme}`, common = { theme, viewport: { width, height }, reducedMotion: 'reduce', colorScheme: theme };
+  scenario(`gallery ${tag}: public pages and sign-in`, { ...common, allowConsole: [/status of 404/] }, async ({ page }) => {
+    for (const [route] of [...SITE.slice(0, 8), ['/nothing']]) { await page.goto(origin + route, { waitUntil: 'load' }); await shoot(page, `site${route.replaceAll('/', '-')}-${tag}`); }
+    await page.goto(`${origin}/sessions`, { waitUntil: 'load' }); await page.getByRole('button', { name: 'I am a Silicon' }).click(); await shoot(page, `sign-in-${tag}`);
+  });
+  scenario(`gallery ${tag}: dashboard`, { ...common, accounts: [ADA_AUTH, ATLAS_AUTH] }, async ({ page }) => {
+    for (const [route, ready, name] of [['/sessions', 'Price monitor', 'sessions'], [`/sessions/${S1}`, 'Use it from a terminal', 'session'], [`/sessions/${S2}`, 'Watch recording', 'session-over'], ['/sessions/new', 'Start browser', 'new-session'], ['/profiles', 'Shared with si:atlas', 'profiles'], ['/profiles/new', 'Create profile', 'new-profile'], ['/profiles/prf_research', 'Save changes', 'profile'], ['/recordings', 'Supplier onboarding', 'recordings'], ['/usage', 'By session', 'usage'], ['/settings', 'Appearance', 'settings']]) {
+      await page.goto(origin + route, { waitUntil: 'load' }); await page.getByText(ready).first().waitFor(); await shoot(page, `${name}-${tag}`);
+    }
+    await page.goto(`${origin}/sessions/${S1}/live`, { waitUntil: 'load' }); await page.locator('iframe').waitFor(); await shoot(page, `live-${tag}`, false);
+  });
+  scenario(`gallery ${tag}: empty pages`, { ...common, accounts: [ADA_AUTH], data: EMPTY, failLimits: true, allowConsole: [/status of 503/] }, async ({ page }) => {
+    for (const [route, ready] of [['/sessions', 'No sessions yet'], ['/profiles', 'No profiles yet'], ['/recordings', 'No recordings yet'], ['/usage', 'Nothing in the last 30 days']]) { await page.goto(origin + route, { waitUntil: 'load' }); await page.getByText(ready).waitFor(); await shoot(page, `empty${route.replace('/', '-')}-${tag}`); }
+  });
 }
+
+try { await Promise.all(Array.from({ length: 4 }, async () => { for (let next; (next = queue.shift());) await next(); })); }
+finally { await browser.close(); preview.kill(); }
 
 console.log(results.join('\n'));
 const failed = results.filter(line => line.startsWith('FAIL')).length;

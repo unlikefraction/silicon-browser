@@ -14,7 +14,7 @@ name = "silicon-browser-backend"
 path = "src/main.rs"
 
 [dependencies]
-silicon-browser-shared.workspace = true
+silicon-browser-shared = { workspace = true, features = ["schema"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
@@ -25,11 +25,15 @@ axum = { version = "0.8", features = ["macros"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 async-trait = "0.1"
+# The WebSocket runs over the HTTP client's own TLS connection, so it needs no TLS stack here.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "chrono", "uuid", "migrate"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 hex = "0.4"
 csv = "1"
+schemars = { version = "1.2", features = ["chrono04"] }
 sha2 = "0.11"
 rand = "0.9"
 tracing = "0.1"

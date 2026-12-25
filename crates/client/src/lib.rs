@@ -11,7 +11,7 @@ mod error;
 pub mod setup;
 mod transport;
 
-pub use api::{Client, normalize_backend_url};
+pub use api::{Client, Page, normalize_backend_url};
 pub use auth::Auth;
 pub use error::Error;
 pub use silicon_browser_shared as shared;
@@ -26,3 +26,8 @@ fn decode_error(status: u16, body: &[u8]) -> Error {
         Error::Protocol(format!("HTTP {status} carried neither a success nor the documented error envelope"))
     })
 }
+
+/// Compiles the examples in the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

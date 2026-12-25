@@ -6,19 +6,35 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use silicon_browser::{
     Client,
-    controller::{LocalController, LocalExecution, controller_arguments},
+    controller::{LocalController, LocalExecution, controller_arguments, websocket_endpoint},
     shared::*,
 };
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
 };
+
+/// Access is checked again after this long.
+const FRESH: chrono::Duration = chrono::Duration::seconds(60);
+/// Until this age the check runs beside the command instead of before it. A refusal then
+/// reaches the next command, so lost access can last for one command and never longer.
+const USABLE: chrono::Duration = chrono::Duration::minutes(10);
 
 #[derive(Serialize, Deserialize)]
 struct CachedConnection {
     fetched_at: DateTime<Utc>,
     connection: SessionConnection,
+}
+
+/// Where a session's relay listens. The token keeps other local programs out.
+#[derive(Serialize, Deserialize)]
+struct Relay {
+    port: u16,
+    token: String,
+    /// Digest of the connection it serves.
+    browser: String,
 }
 
 pub struct Runtime {
@@ -53,40 +69,171 @@ impl Runtime {
         lock.lock_exclusive()?;
         let config = self.directory.join("controller.json");
         // An explicit empty configuration keeps unrelated local defaults from changing connection.
-        write_json(&config, &serde_json::json!({}))?;
+        let empty = serde_json::json!({});
+        if read_json(&config).ok().flatten().as_ref() != Some(&empty) {
+            write_json(&config, &empty)?;
+        }
         let config = fs::canonicalize(config)?;
         let binary = controller_binary();
+        let connection = self.relayed(client, connection);
         let result = LocalController::new(binary).run(&connection, &namespace, &config, command, flags, &mut emit)?;
         Ok(result)
     }
-    fn connection(&self, client: &Client, session: &str) -> Result<SessionConnection, Box<dyn std::error::Error>> {
-        let file = self.directory.join(format!("connection-{}.json", hash(&[session])));
-        let lock = state::open_lock_file(&file.with_extension("lock"))?;
-        lock.lock_exclusive()?;
-        if let Some(cached) = read_json::<CachedConnection>(&file)? {
-            let age = Utc::now().signed_duration_since(cached.fetched_at);
-            if cached.connection.session_id == session
-                && account_id(&cached.connection.principal_id, "principal_id").is_ok()
-                && age >= chrono::Duration::zero()
-                && age < chrono::Duration::seconds(60)
-                && cached.connection.expires_at > Utc::now()
+    /// Reach the browser through its local relay, or directly when none can start.
+    /// The caller holds the session's lock, so two commands never start two relays.
+    fn relayed(&self, client: &Client, connection: SessionConnection) -> SessionConnection {
+        let session = connection.session_id.clone();
+        let find = || -> io::Result<Option<SessionConnection>> {
+            // A running relay holds this lock, however it was started and however it ends.
+            let lock = state::open_lock_file(&self.relay_file(&session).with_extension("lock"))?;
+            if FileExt::try_lock_exclusive(&lock).is_ok() {
+                return Ok(None);
+            }
+            let record = read_json::<Relay>(&self.relay_file(&session))?;
+            Ok(record.filter(|relay| relay.browser == hash(&[&connection.cdp_url])).map(|relay| SessionConnection {
+                cdp_url: format!("ws://127.0.0.1:{}/{}", relay.port, relay.token),
+                ..connection.clone()
+            }))
+        };
+        if let Ok(Some(relayed)) = find() {
+            return relayed;
+        }
+        if let Some(mut child) = background("relay", &session, client.base_url(), Stdio::piped())
+            && let Some(mut output) = child.stdout.take()
+        {
+            // The relay writes one byte once it is listening, and closes its output if it cannot.
+            let (sender, ready) = std::sync::mpsc::channel();
+            std::thread::spawn(move || sender.send(output.read_exact(&mut [0]).is_ok()));
+            if ready.recv_timeout(std::time::Duration::from_secs(3)) == Ok(true)
+                && let Ok(Some(relayed)) = find()
             {
-                return Ok(cached.connection);
+                return relayed;
             }
         }
-        let connection = client.session_connection(session)?;
+        connection
+    }
+    /// Run a relay in this process until its controller or session ends.
+    pub fn relay(&self, session: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let file = self.relay_file(session);
+        let lock = state::open_lock_file(&file.with_extension("lock"))?;
+        FileExt::try_lock_exclusive(&lock)?;
+        let (_, connection) = self.cached(session)?.ok_or("no connection to relay")?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let relay = Relay {
+                port: listener.local_addr()?.port(),
+                token: format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple()),
+                browser: hash(&[&connection.cdp_url]),
+            };
+            write_json(&file, &relay)?;
+            let mut output = io::stdout();
+            output.write_all(b"\n")?;
+            output.flush()?;
+            let expires_at = connection.expires_at;
+            let browser = tokio::task::spawn_blocking(move || websocket_endpoint(&connection));
+            crate::relay::serve(listener, relay.token, browser, expires_at).await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        remove_file(&file)?;
+        Ok(())
+    }
+    fn relay_file(&self, session: &str) -> PathBuf {
+        self.directory.join(format!("relay-{}.json", hash(&[session])))
+    }
+    /// Connect before the first command arrives, so that command does not pay for it.
+    pub fn prepare(&self, client: &Client, session: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.run(client, session, "get url", &[], |_| {}).map(|_| ())
+    }
+    fn connection(&self, client: &Client, session: &str) -> Result<SessionConnection, Box<dyn std::error::Error>> {
+        if let Some((age, connection)) = self.cached(session)?
+            && (age < FRESH || (age < USABLE && in_background("renew", session, client.base_url())))
+        {
+            return Ok(connection);
+        }
+        self.fetch(client, session)
+    }
+    /// Read a cached connection without waiting for whoever may be replacing it.
+    fn cached(&self, session: &str) -> io::Result<Option<(chrono::Duration, SessionConnection)>> {
+        Ok(read_json::<CachedConnection>(&self.connection_file(session))?.and_then(|cached| {
+            let age = Utc::now().signed_duration_since(cached.fetched_at);
+            (cached.connection.session_id == session
+                && account_id(&cached.connection.principal_id, "principal_id").is_ok()
+                && age >= chrono::Duration::zero()
+                && cached.connection.expires_at > Utc::now())
+            .then_some((age, cached.connection))
+        }))
+    }
+    fn fetch(&self, client: &Client, session: &str) -> Result<SessionConnection, Box<dyn std::error::Error>> {
+        let _lock = self.connection_lock(session)?;
+        if let Some((age, connection)) = self.cached(session)?
+            && age < FRESH
+        {
+            return Ok(connection);
+        }
+        let file = self.connection_file(session);
+        let connection = client.session_connection(session).inspect_err(|error| {
+            // The service refused: the next command must ask again instead of using the old copy.
+            if error.code().is_some() {
+                let _ = remove_file(&file);
+            }
+        })?;
         write_json(&file, &CachedConnection { fetched_at: Utc::now(), connection: connection.clone() })?;
         Ok(connection)
     }
+    pub fn renew(&self, client: &Client, session: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.fetch(client, session).map(|_| ())
+    }
     pub fn forget_connection(&self, session: &str) -> io::Result<()> {
-        let path = self.directory.join(format!("connection-{}.json", hash(&[session])));
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        // A renewal which started before the session ended must not outlive this.
+        let _lock = self.connection_lock(session)?;
+        remove_file(&self.connection_file(session))
+    }
+    fn connection_file(&self, session: &str) -> PathBuf {
+        self.directory.join(format!("connection-{}.json", hash(&[session])))
+    }
+    fn connection_lock(&self, session: &str) -> io::Result<fs::File> {
+        let lock = state::open_lock_file(&self.connection_file(session).with_extension("lock"))?;
+        lock.lock_exclusive()?;
+        Ok(lock)
     }
 }
+
+/// Start this program again for work nobody should wait for. Returns whether it started.
+pub fn in_background(job: &str, session: &str, backend: &str) -> bool {
+    background(job, session, backend, Stdio::null()).is_some()
+}
+
+fn background(job: &str, session: &str, backend: &str, output: Stdio) -> Option<Child> {
+    let mut command = Command::new(std::env::current_exe().ok()?);
+    command
+        .args(["background", job, session])
+        .env("SB_BACKEND_URL", backend)
+        .stdin(Stdio::null())
+        .stdout(output)
+        .stderr(Stdio::null());
+    // Its own process group, so interrupting the visible command does not interrupt this.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut command,
+            CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
+        );
+    }
+    command.spawn().ok()
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 // Older releases queued command reports here. Discard them without opening their contents.
 fn discard_legacy_reports(runtime: &Path) -> io::Result<()> {
     for entry in fs::read_dir(runtime)? {
@@ -103,11 +250,7 @@ fn discard_legacy_reports(runtime: &Path) -> io::Result<()> {
             if name == "reports.lock"
                 || name.starts_with("report-") && (name.ends_with(".json") || name.ends_with(".tmp"))
             {
-                match fs::remove_file(entry.path()) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
+                remove_file(&entry.path())?;
             }
         }
     }

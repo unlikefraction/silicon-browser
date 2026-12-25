@@ -131,6 +131,8 @@ impl StubServer {
 }
 
 fn read_request(stream: &mut TcpStream) -> CapturedRequest {
+    // On macOS a connection inherits the non-blocking mode of its listener.
+    stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut bytes = Vec::new();
     let header_end = loop {
@@ -227,7 +229,7 @@ fn install_fake_runner(directory: &Path) {
     let runner = directory.join("agent-browser");
     fs::write(
         &runner,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agent-browser 0.36.0'; exit 0; fi\nif [ \"$1\" = \"install\" ]; then exit 0; fi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agent-browser 0.42.0'; exit 0; fi\nif [ \"$1\" = \"install\" ]; then exit 0; fi\nexit 1\n",
     )
     .unwrap();
     fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
@@ -268,6 +270,53 @@ fn bare_command_uses_environment_auth_and_live_service_discovery() {
         );
         assert!(!request.headers.contains_key("x-org-id"));
         assert!(request.body.is_empty());
+    }
+}
+
+#[test]
+fn profile_show_displays_ids_and_pending_grants_with_older_server_fallback() {
+    let owner = "11111111-1111-4111-8111-111111111110";
+    let member = "11111111-1111-4111-8111-111111111111";
+    let unlabeled = "11111111-1111-4111-8111-111111111112";
+    for with_metadata in [false, true] {
+        let mut profile = json!({
+            "id":"profile-1", "name":"Research", "fingerprint":"stable-fingerprint",
+            "location":{"code":"US","name":"United States"},
+            "access":[format!("@{owner}"),format!("@{member}"),format!("@{unlabeled}")],
+            "owner_id":owner, "sessions_run":0, "status":"active", "created_at":"2026-10-15T00:00:00Z"
+        });
+        if with_metadata {
+            profile["access"].as_array_mut().unwrap().push(json!("@si:future"));
+            profile["access_grants"] = json!([
+                {"selector":format!("@{owner}"),"id":"c:alice","pending":false},
+                {"selector":format!("@{member}"),"id":"si:assistant","pending":false},
+                {"selector":format!("@{unlabeled}"),"id":null,"pending":false},
+                {"selector":"@si:future","id":"si:future","pending":true},
+                {"selector":"@unrelated","id":"c:unrelated","pending":false}
+            ]);
+        }
+        let server = StubServer::start(vec![StubResponse::json(200, json!({"data":profile}))]);
+        let home = tempfile::tempdir().unwrap();
+        let result = isolated_sb(&home.path().join("state"), &server.base_url)
+            .args(["profile", "show", "profile-1"])
+            .assert()
+            .success();
+        if with_metadata {
+            result
+                .stdout(predicate::str::contains(format!(
+                    "access: @c:alice, @si:assistant, @{unlabeled}, @si:future (Pending)\n"
+                )))
+                .stdout(predicate::str::contains("owner: @c:alice\n"))
+                .stdout(predicate::str::contains(owner).not())
+                .stdout(predicate::str::contains("c:unrelated").not());
+        } else {
+            result
+                .stdout(predicate::str::contains(format!("access: @{owner}, @{member}, @{unlabeled}\n")))
+                .stdout(predicate::str::contains(format!("owner: @{owner}\n")));
+        }
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/api/v1/profiles/profile-1");
     }
 }
 
@@ -342,7 +391,7 @@ fn run_executes_locally_without_sending_telemetry_or_saving_command_history() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("state");
     let runner = root.path().join("controller");
-    fs::write(&runner,"#!/bin/sh\n[ \"$1\" = screenshot ] || exit 91\n[ \"$2\" = './my capture.png' ] || exit 92\n[ \"$AGENT_BROWSER_CDP\" = 'wss://direct.example/secret-cdp' ] || exit 93\n[ -z \"$SB_AUTHTOKEN\" ] || exit 94\nprintf 'local output'\nprintf 'local error' >&2\nexit 23\n").unwrap();
+    fs::write(&runner,"#!/bin/sh\n[ \"$1\" = screenshot ] || exit 91\n[ \"$2\" = './my capture.png' ] || exit 92\ncase \"$AGENT_BROWSER_CDP\" in ws://127.0.0.1:*/*) ;; *) exit 93 ;; esac\n[ -z \"$SB_AUTHTOKEN\" ] || exit 94\nprintf 'local output'\nprintf 'local error' >&2\nexit 23\n").unwrap();
     fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
     for _ in 0..2 {
         isolated_sb(&home, &server.base_url)
@@ -370,6 +419,111 @@ fn run_executes_locally_without_sending_telemetry_or_saving_command_history() {
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].path, "/api/v1/sessions/session-1/connection");
     assert!(requests[0].body.is_empty());
+}
+
+#[cfg(unix)]
+struct RunHome {
+    root: tempfile::TempDir,
+}
+
+#[cfg(unix)]
+impl RunHome {
+    /// A controller which notes the browser address it was given.
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let runner = root.path().join("controller");
+        fs::write(&runner, "#!/bin/sh\nprintf '%s' \"$AGENT_BROWSER_CDP\" > \"$0.address\"\n").unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o700)).unwrap();
+        Self { root }
+    }
+    fn run(&self, backend: &str) -> assert_cmd::assert::Assert {
+        isolated_sb(&self.root.path().join("state"), backend)
+            .env("SB_CONTROLLER_BIN", self.root.path().join("controller"))
+            .args(["run", "session-1", "get url"])
+            .assert()
+    }
+    fn address(&self) -> String {
+        fs::read_to_string(self.root.path().join("controller.address")).unwrap()
+    }
+    /// The cached connection, which exists after the first command.
+    fn cache(&self, backend: &str) -> std::path::PathBuf {
+        let state = partition_state(&self.root.path().join("state"), backend);
+        let runtime = state.parent().unwrap().join("runtime");
+        let runtime = fs::read_dir(runtime).unwrap().next().unwrap().unwrap().path();
+        fs::read_dir(runtime)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name().unwrap().to_string_lossy().starts_with("connection-")
+                    && path.extension().is_some_and(|extension| extension == "json")
+            })
+            .unwrap()
+    }
+}
+
+#[cfg(unix)]
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{what} did not happen");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_older_connection_is_used_at_once_while_access_is_checked_beside_it() {
+    let refused = json!({"error":{"code":"session_not_active","message":"The session has ended"}});
+    let server =
+        StubServer::start(vec![connection_response(), connection_response(), StubResponse::json(409, refused)]);
+    let home = RunHome::new();
+    home.run(&server.base_url).success();
+    let cache = home.cache(&server.base_url);
+    let age = || {
+        let mut cached: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+        cached["fetched_at"] = json!(chrono::Utc::now() - chrono::Duration::minutes(2));
+        fs::write(&cache, serde_json::to_vec(&cached).unwrap()).unwrap();
+        fs::read(&cache).unwrap()
+    };
+
+    let old = age();
+    home.run(&server.base_url).success();
+    wait_until("the renewal", || fs::read(&cache).unwrap() != old);
+
+    // Lost access reaches the command after the one which was already running.
+    age();
+    home.run(&server.base_url).success();
+    wait_until("the refusal", || !cache.exists());
+    home.run(&server.base_url).failure();
+
+    let requests = server.finish();
+    assert!(requests.len() >= 4);
+    assert!(requests.iter().all(|request| request.path == "/api/v1/sessions/session-1/connection"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_browser_is_reached_directly_when_no_relay_can_start() {
+    let server = StubServer::start(vec![connection_response()]);
+    let home = RunHome::new();
+    home.run(&server.base_url).success();
+    assert!(home.address().starts_with("ws://127.0.0.1:"));
+    let cache = home.cache(&server.base_url);
+    let name = cache.file_name().unwrap().to_string_lossy().replace("connection-", "relay-");
+    let relay = cache.with_file_name(name);
+    let address: Value = serde_json::from_slice(&fs::read(&relay).unwrap()).unwrap();
+    assert!(address["token"].as_str().unwrap().len() == 64);
+    assert!(!fs::read_to_string(&relay).unwrap().contains("secret-cdp"));
+
+    let lock = relay.with_extension("lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    home.run(&server.base_url).success();
+    assert_eq!(home.address(), "wss://direct.example/secret-cdp");
+    server.finish();
 }
 
 #[test]

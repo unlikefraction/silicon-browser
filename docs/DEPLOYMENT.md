@@ -14,6 +14,24 @@ Run under its service manager with the private environment shown in
 and `ACCOUNTS_URL=https://accounts.teamofsilicons.com`. The browser-provider key
 is required; search is enabled by a comma-separated `TINYFISH_API_KEYS` pool.
 
+Any website may call the API with an access token: it answers every origin, never
+with credentials, and lets browsers remember that for two hours. Only the website's
+own sign-in, `/api/v1/auth/attempts*`, is limited to `SB_ORIGIN`. Do not add CORS
+headers in nginx.
+
+While a session runs, the API keeps one WebSocket to its remote browser, which
+makes pages open in the session's language. The host therefore needs outbound
+HTTPS to the browser provider. If that connection fails, the session still works,
+in the language of its location.
+
+Migrations 0016 to 0018 run at the first start: labels of shared accounts, the
+session language, and the keys of create requests with two indexes. The
+previous release refuses to start on a database which has them, so take a backup
+first: rolling back means restoring it.
+
+Deploy the API before a CLI or website which uses `--language`, pages or
+`Idempotency-Key`: the previous API refuses request fields it does not know.
+
 Keep SQLite WAL data on private persistent local storage. Retain the stable
 `SB_ENCRYPTION_KEY` across restarts and upgrades. Terminate HTTPS at ingress.
 `/healthz` verifies process availability; test authenticated API/provider paths
@@ -88,69 +106,88 @@ the local API is never deployed: `frontend/out` must contain
 `https://backend.browser.teamofsilicons.com` and not `http://127.0.0.1:8091`.
 
 Stage `frontend/out` in a new release-named directory under
-`/opt/silicon-browser/web-releases/`. Copy the previous release's `assets/`
-(Vite) and `_next/static/` files into it without overwriting anything, so tabs
+`/opt/silicon-browser/web-releases/`. Copy the previous release's
+`_next/static/` files into it without overwriting anything, so tabs
 opened on an earlier release can still load their hashed files; a same-named
 file with different bytes is an error. Retain the previous directory for
 rollback.
 
-The vhost `/etc/nginx/conf.d/browser-frontend.conf` must:
+The vhost `/etc/nginx/conf.d/browser-frontend.conf` mirrors `frontend/vercel.json`:
 
-- Send `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer` and the Content-Security-Policy from
-  `frontend/vercel.json` on every response, with `always`. The policy is
-  identical to the Vite release's except `style-src 'self' 'unsafe-inline'`,
-  which Silicon UI's runtime styles need; `script-src` stays `'self'`.
-- Serve `/index.html` for exactly the three app routes `/`, `/auth/callback` and
-  `/sessions/<id>/live`. `/docs` serves `/docs/index.html`, and `/docs/` uses
-  the directory index.
-- Serve content-hashed files from `location ^~ /_next/static/`. They are
-  immutable for status 200, 206 and 304 only; any other status, including a
-  missing file, stays `no-store`, so a request caught mid-deploy can never pin a
-  404 in a browser cache. An `add_header` inside a location drops every
-  inherited header, so all security headers are repeated there with `always`.
-- Send every 404 to the exported branded page with a server-level
-  `error_page 404 /404.html;`. `location /` answers that redirect, so the
-  response keeps status 404 and the server-level headers, including `no-store`.
-- Keep `no-store` everywhere else, the final `location /`, the port-80 redirect
-  and the HTTP webroot `/var/www/certbot` used for certificate renewal.
+| Address | File | `Cache-Control` |
+| --- | --- | --- |
+| `/`, `/poweruser`, `/enterprise`, `/developers`, `/docs`, `/docs/…` | the page of that name, such as `/developers.html` | `no-cache` |
+| `/sessions`, `/profiles`, `/profiles/…`, `/recordings`, `/usage`, `/settings` | `/app.html` | `no-cache` |
+| `/sessions/…` | `/app.html` | `no-store` |
+| `/auth/callback` | `/callback.html` | `no-store` |
+| `/_next/static/`, `/fonts/`, `/art/` | the file | one year, `immutable` |
+| `/docs/` | redirect to `/docs`; the released CLI links to it | |
+| anything else | `/404.html` with status 404 | `no-store` |
 
-These are the changes to the Vite vhost, inside `http {}` and the 443 `server`:
+`no-cache` lets a browser keep a page but makes it ask first, so a release shows
+at once and an unchanged page costs one small 304 answer. `no-store` stays on
+the addresses that can carry a sign-in code or a live invitation. Files under
+`/fonts/` and `/art/` carry a version in their name: change the name when you
+change the file.
+
+This replaces the location blocks and the `Cache-Control` header of the previous
+vhost. The maps belong inside `http {}`, the rest in the 443 `server`:
 
 ```nginx
-map $status $silicon_browser_static_cache {
-    200     "public, max-age=31536000, immutable";
-    206     "public, max-age=31536000, immutable";
-    304     "public, max-age=31536000, immutable";
-    default "no-store";
+map $status $silicon_browser_found {
+    200     1;
+    206     1;
+    304     1;
+    308     1;
+    default 0;
+}
+# $request_uri, because try_files changes $uri to the file it found.
+map "$silicon_browser_found:$request_uri" $silicon_browser_cache {
+    "~^1:/(_next/static|fonts|art)/" "public, max-age=31536000, immutable";
+    "~^1:/(auth|sessions)/"          "no-store";
+    "~^1:"                           "no-cache";
+    default                          "no-store";
 }
 
-# 443 server, after the server-level add_header lines (CSP: style-src 'self' 'unsafe-inline')
+# 443 server
+http2 on;
+gzip on;
+gzip_vary on;
+gzip_min_length 1024;
+gzip_types text/css text/markdown text/plain text/javascript application/javascript application/json application/xml image/svg+xml;
+
+add_header Cache-Control $silicon_browser_cache always;
+add_header X-Content-Type-Options "nosniff" always;
+add_header Referrer-Policy "no-referrer" always;
+add_header Content-Security-Policy "<the policy from vercel.json>" always;
+
 error_page 404 /404.html;
-location = /docs { try_files /docs/index.html =404; }
-location = /auth/callback { try_files /index.html =404; }
-location ~ ^/sessions/[^/]+/live$ { try_files /index.html =404; }
-location ^~ /_next/static/ {
-    try_files $uri =404;
-    add_header Cache-Control $silicon_browser_static_cache always;
-    add_header X-Content-Type-Options "nosniff" always;
-    add_header Referrer-Policy "no-referrer" always;
-    add_header Content-Security-Policy "<the same policy>" always;
-}
-location / { try_files $uri $uri/ =404; }
+absolute_redirect off;
+
+location = /                { try_files /index.html =404; }
+location = /docs/           { return 308 /docs; }
+location = /auth/callback   { try_files /callback.html =404; }
+location ~ ^/(sessions|profiles)(/[^/]+)*$   { try_files /app.html =404; }
+location ~ ^/(recordings|usage|settings)$    { try_files /app.html =404; }
+location ~ ^/(app|callback|index|404)$       { return 404; }
+location ~ \.html$          { internal; }
+location /                  { try_files $uri $uri.html =404; }
 ```
 
+Keep all headers at server level: an `add_header` inside a location drops every
+inherited one. Use `listen 443 ssl http2;` instead of `http2 on;` before nginx
+1.25.1. Keep the port-80 redirect and the HTTP webroot `/var/www/certbot`, used
+for certificate renewal, as they are.
+
 Run `nginx -t` on the candidate before replacing the live file, then switch the
-root and the policy together in one `systemctl reload nginx`. Verify that the
-three app routes return the new `index.html`, `/docs` and `/docs/` return
-`docs/index.html`, every staged file returns 200 with its content type and one
-copy of each header (immutable under `/_next/static/`, `no-store` elsewhere),
-and that misses such as `/api/v1/me`, `/auth/callback/` and a missing
-`/_next/static/` file return 404 with the branded page and `no-store`. To roll
-back, restore the previous vhost file, which brings back the old root and policy
-together, and reload; tabs opened on the Next release must then be reloaded.
-Preserve the API vhost. Production no longer depends on the former Vercel
-project; `vercel.json` only drives preview builds and the local preview.
+root and the configuration together in one `systemctl reload nginx`. Verify the
+table above, one copy of each header, and that misses such as `/api/v1/me`,
+`/auth/callback/`, `/app`, `/app.html` and a missing `/_next/static/` file return
+404 with the branded page and `no-store`. To roll back, restore the previous
+vhost file, which brings back the old root and rules together, and reload; tabs
+opened on the new release must then be reloaded. Preserve the API vhost.
+Production does not depend on Vercel: `vercel.json` drives preview builds, the
+local preview and the tests.
 
 Requests omit cookies and refuse redirects. Sign-ins are saved in
 origin-scoped localStorage shared across tabs, so they survive reloads and
@@ -180,7 +217,7 @@ sign-in. [Frontend setup](../frontend/README.md) describes the UI and tests.
 ## Release
 
 Silicon Apps hosts CLI packages and updates, not the API/frontend. Follow
-[Apps distribution](APPS.md) to build native packages and publish Browser 3.0.0.
+[Apps distribution](APPS.md) to build native packages and publish Browser 3.1.0.
 Do not release a CLI against an API still running the old auth contract.
 Keep secrets, backups and operational data outside packages. Run an actual
 restore check and a provider session smoke test before production cutover.

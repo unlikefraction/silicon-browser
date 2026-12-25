@@ -1,0 +1,29 @@
+/* The page around Silicon UI: the font, a few site-wide sizes, and the smallest reset. */
+@font-face { font-family: "Allo"; src: url("/fonts/allo-latin-v1.woff2") format("woff2"); font-weight: 400 700; font-style: normal; font-display: swap; }
+/* Arial, stretched to Allo's proportions, so nothing moves when Allo arrives. */
+@font-face { font-family: "Allo Fallback"; src: local("Arial"); size-adjust: 107%; ascent-override: 90.5%; descent-override: 22.5%; line-gap-override: 0%; }
+
+:root {
+  --font-allo: "Allo", "Allo Fallback", system-ui, -apple-system, "Segoe UI";
+  --gutter: clamp(20px, 5vw, 40px);
+  --page-max: 1120px;
+  --terminal: #161616; --terminal-line: #2c2c2c; --terminal-text: #ececec; --terminal-quiet: #9a9a9a;
+}
+:root[data-theme="dark"] { --terminal: #101010; --terminal-line: #333; }
+
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--surface); -webkit-text-size-adjust: 100%; text-size-adjust: 100%; scroll-padding-top: 96px; }
+body { margin: 0; background: var(--background); color: var(--foreground); font: var(--body); letter-spacing: var(--body-tracking); -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; text-rendering: optimizeLegibility; }
+h1, h2, h3, h4, p, ul, ol, dl, dd, figure { margin: 0; }
+ul[class], ol[class] { padding: 0; list-style: none; }
+a { color: inherit; }
+img, svg { display: block; }
+button, input, textarea, select { font: inherit; letter-spacing: inherit; }
+code, pre, kbd { font-family: var(--font-mono); letter-spacing: 0; }
+[hidden] { display: none !important; }
+
+/* Moving between pages cross-fades, without any script. */
+@view-transition { navigation: auto; }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 160ms; }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none; } }

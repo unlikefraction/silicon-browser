@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { BrowserApi, acceptAuth, publicError, safeHttps } from '../src/lib/api';
+import { ApiError, BrowserApi, acceptAuth, publicError, safeHttps } from '../src/lib/api';
 import type { AuthSession } from '../src/lib/types';
 const session = (access = 'eyJheader.eyJpayload.initial'): AuthSession => ({ access_token: access, refresh_token: 'sar_refresh', expires_at: new Date(Date.now() + 900000).toISOString(), identity: { id: '11111111-1111-4111-8111-111111111111', name: 'Tester', kind: 'carbon' } });
 const response = (data: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(status === 200 ? {data} : {error: {message: 'Unauthorized'}}), {status, headers});
@@ -102,4 +102,23 @@ test('canonical UUID account identities survive sign-in while malformed spelling
     assert.throws(() => acceptAuth({ ...auth, identity: { ...auth.identity, id: malformed } }));
   }
   assert.throws(() => acceptAuth(auth, '11111111-1111-4111-8111-111111111111'));
+});
+
+test('reading is repeated once when the server is busy or unreachable, and never for other errors', async () => {
+  for (const [first, repeats] of [[503, true], [502, true], [429, true], [0, true], [404, false], [500, false], [403, false]] as const) {
+    let calls = 0;
+    const api = client(async () => { if (calls++) return response([1]); if (!first) throw new Error('offline'); return response({}, first, { 'retry-after': '0.01' }); });
+    const result = api.read('/profiles');
+    if (repeats) assert.deepEqual(await result, [1]); else await assert.rejects(result, (error: ApiError) => error.status === first);
+    assert.equal(calls, repeats ? 2 : 1, String(first));
+  }
+});
+test('lists send only the options they were given, and errors keep their code, details and wait', async () => {
+  const urls: string[] = [];
+  const api = client(async url => { urls.push(url); return new Response(JSON.stringify({ data: [1], next_cursor: 'c2' })); });
+  assert.deepEqual(await api.list('/sessions', { filter: 'name:*a b*', limit: 50, cursor: 'c1' }), { items: [1], next_cursor: 'c2' });
+  await api.list('/profiles');
+  assert.deepEqual(urls.map(url => url.split('/api/v1')[1]), ['/sessions?filter=name%3A*a+b*&limit=50&cursor=c1', '/profiles']);
+  const busy = client(async () => new Response(JSON.stringify({ error: { code: 'profile_busy', message: 'In use', details: { session_id: 's1' }, retry_after_ms: 1500 } }), { status: 409 }));
+  await assert.rejects(busy.call('/sessions', 'POST', {}), (error: ApiError) => { assert.deepEqual([error.code, error.details, error.retryAfterMs, error.status], ['profile_busy', { session_id: 's1' }, 1500, 409]); return true; });
 });

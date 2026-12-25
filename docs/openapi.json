@@ -1,0 +1,5296 @@
+{
+  "components": {
+    "schemas": {
+      "AccessGrant": {
+        "description": "Display metadata for one exact profile ACL selector; labels never grant access.",
+        "properties": {
+          "id": {
+            "description": "Public ID to show, when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending": {
+            "description": "No account with this ID has used Browser yet. A pending grant gives no access.",
+            "type": "boolean"
+          },
+          "selector": {
+            "description": "`@` followed by the account UUID, or by its public ID while the grant is pending.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "selector",
+          "id",
+          "pending"
+        ],
+        "type": "object"
+      },
+      "AccessList": {
+        "description": "Accounts, as `c:` or `si:` IDs or as `@` selectors. Answers always hold selectors.",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "AccountsInfo": {
+        "description": "The Silicon Accounts app this API belongs to.",
+        "properties": {
+          "app_id": {
+            "description": "Ask Accounts for a token for this app.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "app_id"
+        ],
+        "type": "object"
+      },
+      "ApiError": {
+        "description": "Stable error payload. `code` intentionally remains open for future services.",
+        "properties": {
+          "code": {
+            "description": "Decide by this one. It never changes meaning.",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Facts about this error, such as the session which uses a busy profile.",
+            "type": "object"
+          },
+          "fields": {
+            "description": "The fields at fault, when that is known.",
+            "items": {
+              "$ref": "#/components/schemas/FieldError"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "For people and logs. The wording can change.",
+            "type": "string"
+          },
+          "request_id": {
+            "description": "Name it when you report a problem. Also in the `x-request-id` header.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retry_after_ms": {
+            "description": "Wait at least this long before trying again. Also in the `retry-after` header, in seconds.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ApiErrorEnvelope": {
+        "description": "Failed API response envelope.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ApiError"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "AuthSession": {
+        "description": "Tokens returned by Silicon Accounts. Callers must persist these owner-only and atomically.",
+        "properties": {
+          "access_token": {
+            "description": "Send it as `Authorization: Bearer …`. Lives at most 30 minutes.",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When the access token stops working.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/Identity"
+          },
+          "refresh_token": {
+            "description": "Works once. Save the new one before using it.",
+            "type": "string"
+          },
+          "services": {
+            "description": "What this server offers right now.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "access_token",
+          "refresh_token",
+          "expires_at",
+          "identity"
+        ],
+        "type": "object"
+      },
+      "FetchFormat": {
+        "enum": [
+          "markdown",
+          "html",
+          "json"
+        ],
+        "type": "string"
+      },
+      "FetchItem": {
+        "properties": {
+          "cached": {
+            "default": false,
+            "description": "It came from a stored copy.",
+            "type": "boolean"
+          },
+          "content": {
+            "description": "The page in the format you asked for. Present when `status` is `ok`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiError"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present when `status` is `error`."
+          },
+          "image_links": {
+            "description": "Present when asked for.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "links": {
+            "description": "Present when asked for.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/FetchStatus",
+            "description": "One page can fail while the others succeed."
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "status",
+          "cached"
+        ],
+        "type": "object"
+      },
+      "FetchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "exclude_selectors": {
+            "description": "Never the parts matching these CSS selectors. Not supported yet: answers `provider_unsupported`.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "format": {
+            "$ref": "#/components/schemas/FetchFormat",
+            "default": "markdown"
+          },
+          "image_links": {
+            "default": false,
+            "description": "Also list the images on each page.",
+            "type": "boolean"
+          },
+          "include_selectors": {
+            "description": "Only the parts matching these CSS selectors. Not supported yet: answers `provider_unsupported`.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "links": {
+            "default": false,
+            "description": "Also list the links on each page.",
+            "type": "boolean"
+          },
+          "timeout_ms": {
+            "description": "Give up on a page after this long. Not supported yet: answers `provider_unsupported`.",
+            "format": "uint64",
+            "maximum": 110000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "ttl_seconds": {
+            "description": "Accept a copy at most this old. Not supported yet: answers `provider_unsupported`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "urls": {
+            "description": "1 to 1000 absolute `http` or `https` URLs.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1000,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "urls"
+        ],
+        "type": "object"
+      },
+      "FetchResponse": {
+        "properties": {
+          "items": {
+            "description": "One item per requested URL, in caller order.",
+            "items": {
+              "$ref": "#/components/schemas/FetchItem"
+            },
+            "type": "array"
+          },
+          "queued_ms": {
+            "default": 0,
+            "description": "Time spent waiting for a turn.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "queued_ms"
+        ],
+        "type": "object"
+      },
+      "FetchStatus": {
+        "enum": [
+          "ok",
+          "error"
+        ],
+        "type": "string"
+      },
+      "FieldError": {
+        "description": "Machine-readable field error embedded in an API error.",
+        "properties": {
+          "field": {
+            "description": "Name of the field at fault.",
+            "type": "string"
+          },
+          "message": {
+            "description": "What is wrong with it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "message"
+        ],
+        "type": "object"
+      },
+      "Identity": {
+        "description": "The account a request acts for.",
+        "properties": {
+          "id": {
+            "description": "Permanent account UUID. Store this one.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/IdentityKind"
+          },
+          "name": {
+            "description": "Current public ID, such as `c:alice` or `si:scout`. It can change.",
+            "type": "string"
+          },
+          "tags": {
+            "description": "Unused by Silicon Accounts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "IdentityKind": {
+        "description": "A person (`carbon`) or an AI agent (`silicon`).",
+        "enum": [
+          "carbon",
+          "silicon"
+        ],
+        "type": "string"
+      },
+      "LiveLink": {
+        "properties": {
+          "expires_at": {
+            "description": "When the session ends.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "url": {
+            "description": "Where to watch. From `live`: a page of the Browser website, for people. From `live/redeem`: the view itself, for an iframe.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "url",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "LiveRedeemRequest": {
+        "additionalProperties": false,
+        "description": "Redeem the opaque grant carried in a Silicon Browser live-link fragment.\n\nThe grant remains explicit so opening a link never places it in an HTTP URL,\nbrowser history, or intermediary access log.",
+        "properties": {
+          "grant": {
+            "description": "Everything after `#grant=` in the link.",
+            "maxLength": 65536,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant"
+        ],
+        "type": "object"
+      },
+      "Money": {
+        "description": "Exact money: 1.25 USD is `{\"currency\":\"USD\",\"micros\":1250000}`.",
+        "properties": {
+          "currency": {
+            "description": "ISO currency code. Empty is permitted only for a zero, not-yet-priced value.",
+            "type": "string"
+          },
+          "micros": {
+            "description": "Millionths of one currency unit, avoiding floating-point billing errors.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "currency",
+          "micros"
+        ],
+        "type": "object"
+      },
+      "PageLanguage": {
+        "description": "A language tag such as `en-US` or `de`, or `location` for the language of the place.",
+        "type": "string"
+      },
+      "Profile": {
+        "description": "A browser that remembers: its sign-ins, cookies and location stay between sessions.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/AccessList",
+            "description": "Who may use it. Always includes the owner."
+          },
+          "access_grants": {
+            "default": [],
+            "description": "The same grants with a name to show for each.",
+            "items": {
+              "$ref": "#/components/schemas/AccessGrant"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "end_note": {
+            "description": "Why it was retired.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "description": "When it was retired.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fingerprint": {
+            "description": "Stable identifier of this browser identity.",
+            "type": "string"
+          },
+          "id": {
+            "description": "Permanent ID.",
+            "type": "string"
+          },
+          "location": {
+            "$ref": "#/components/schemas/ProxyLocation",
+            "description": "Fixed when the profile is created."
+          },
+          "name": {
+            "description": "Name to show.",
+            "type": "string"
+          },
+          "owner_id": {
+            "description": "Only the owner can change or retire it.",
+            "type": "string"
+          },
+          "sessions_run": {
+            "description": "Sessions started with it so far.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProfileStatus"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "fingerprint",
+          "location",
+          "access",
+          "access_grants",
+          "owner_id",
+          "sessions_run",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ProfileCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/AccessList",
+            "default": [],
+            "description": "Who else may use the profile, as `c:` or `si:` IDs. You always may."
+          },
+          "location": {
+            "description": "A code from the list of locations. It cannot be changed later.",
+            "pattern": "^[A-Za-z]{2}$",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "location"
+        ],
+        "type": "object"
+      },
+      "ProfileEnd": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "description": "Why it is no longer needed.",
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "note"
+        ],
+        "type": "object"
+      },
+      "ProfileStatus": {
+        "description": "A retired profile cannot start sessions.",
+        "enum": [
+          "active",
+          "retired"
+        ],
+        "type": "string"
+      },
+      "ProfileUpdate": {
+        "additionalProperties": false,
+        "description": "Send at least one of the two.",
+        "properties": {
+          "access": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccessList"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Replaces the whole list. The owner always stays on it."
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ProxyLocation": {
+        "description": "Where websites see the browser.",
+        "properties": {
+          "code": {
+            "description": "Two letters. Use it when creating a profile.",
+            "type": "string"
+          },
+          "country": {
+            "description": "ISO country code.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "Name to show.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "name"
+        ],
+        "type": "object"
+      },
+      "Recording": {
+        "description": "The video of one session.",
+        "properties": {
+          "briefcase_link": {
+            "description": "Link to the video while it is available. Treat it as private.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "briefcase_path": {
+            "description": "Actual path returned by Briefcase; empty until a verified video receipt exists.",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "delivery_error": {
+            "description": "Stable non-secret delivery diagnostic, when an artifact is waiting or failed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "duration_seconds": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "incognito": {
+            "description": "It was an incognito session.",
+            "type": "boolean"
+          },
+          "owner_id": {
+            "description": "Who started the session. Only they can trash it.",
+            "type": "string"
+          },
+          "participant_ids": {
+            "description": "Identities that participated in the source session.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "profile_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "purge_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "session_description": {
+            "description": "Description of the session.",
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "session_name": {
+            "description": "Name of the session.",
+            "type": "string"
+          },
+          "size_bytes": {
+            "description": "0 when unknown.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RecordingStatus"
+          },
+          "trashed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "session_id",
+          "incognito",
+          "session_name",
+          "session_description",
+          "owner_id",
+          "briefcase_path",
+          "duration_seconds",
+          "size_bytes",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "RecordingStatus": {
+        "description": "`pending` until the video is ready, some time after the session has ended.",
+        "enum": [
+          "pending",
+          "available",
+          "trashed",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "SearchRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "description": "Only results from this day on, as `YYYY-MM-DD`. Not supported yet: answers `provider_unsupported`.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "before": {
+            "description": "Only results up to this day, as `YYYY-MM-DD`. Not supported yet: answers `provider_unsupported`.",
+            "format": "date",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exclude_domains": {
+            "description": "Never these hostnames.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "include_domains": {
+            "description": "Only these hostnames.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "language": {
+            "description": "Language of the results, such as `en`.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "location": {
+            "description": "Country to search from, such as `US`.",
+            "maxLength": 256,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "page": {
+            "default": 0,
+            "description": "Page of results, from 0 to 10.",
+            "format": "uint8",
+            "maximum": 10,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pub_year_max": {
+            "description": "Only with `\"type\": \"research\"`. Not supported yet: answers `provider_unsupported`.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pub_year_min": {
+            "description": "Only with `\"type\": \"research\"`. Not supported yet: answers `provider_unsupported`.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "What to look for.",
+            "maxLength": 16384,
+            "minLength": 1,
+            "type": "string"
+          },
+          "recency_minutes": {
+            "description": "Only results this recent. Not together with `after` or `before`. Not supported yet: answers `provider_unsupported`.",
+            "format": "uint64",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "type": {
+            "$ref": "#/components/schemas/SearchType",
+            "default": "web",
+            "description": "Only `web` is supported yet. The others answer `provider_unsupported`."
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "SearchResponse": {
+        "properties": {
+          "page": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queued_ms": {
+            "default": 0,
+            "description": "Time spent waiting for a turn.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/SearchResult"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "results",
+          "page",
+          "queued_ms"
+        ],
+        "type": "object"
+      },
+      "SearchResult": {
+        "properties": {
+          "published_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rank": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "rank",
+          "title",
+          "url"
+        ],
+        "type": "object"
+      },
+      "SearchType": {
+        "enum": [
+          "web",
+          "news",
+          "research"
+        ],
+        "type": "string"
+      },
+      "Session": {
+        "description": "One running or finished browser.",
+        "properties": {
+          "description": {
+            "description": "What it is for, in detail.",
+            "type": "string"
+          },
+          "end_note": {
+            "description": "What came out of it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ended_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "When it ends by itself.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "description": "Permanent ID.",
+            "type": "string"
+          },
+          "incognito": {
+            "description": "Started empty, and forgets everything when it ends.",
+            "type": "boolean"
+          },
+          "initiator_id": {
+            "description": "Who started it.",
+            "type": "string"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PageLanguage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Language websites are asked for. Absent on sessions from before it was recorded."
+          },
+          "location": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProxyLocation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absent for an incognito session."
+          },
+          "name": {
+            "description": "What it is for, in a few words.",
+            "type": "string"
+          },
+          "participant_ids": {
+            "description": "Everyone who started, watched or used it.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "profile_id": {
+            "description": "Absent for an incognito session.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus"
+          },
+          "ttl": {
+            "$ref": "#/components/schemas/SessionTtl",
+            "description": "How long it could run."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/UsageTotal",
+            "description": "Measured while it runs, final once it has ended."
+          }
+        },
+        "required": [
+          "id",
+          "incognito",
+          "name",
+          "description",
+          "status",
+          "initiator_id",
+          "ttl",
+          "started_at",
+          "expires_at",
+          "usage"
+        ],
+        "type": "object"
+      },
+      "SessionConnection": {
+        "description": "A sensitive, direct provider connection. The client controls the browser;\nthis is not a backend proxy and grants are bounded by the browser's lifetime.",
+        "properties": {
+          "cdp_url": {
+            "description": "Chrome DevTools Protocol address. Whoever has it controls the browser: treat it as a password.",
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "When the browser ends.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "principal_id": {
+            "description": "Immutable requesting caller identity for local controller isolation.",
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "principal_id",
+          "cdp_url",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "SessionCreate": {
+        "additionalProperties": false,
+        "description": "Send either `profile_id` or `\"incognito\": true`.",
+        "properties": {
+          "description": {
+            "description": "What it is for, in detail.",
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "incognito": {
+            "default": false,
+            "description": "Start empty and forget everything at the end.",
+            "type": "boolean"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PageLanguage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Language websites are asked for. English wherever the browser is, unless set."
+          },
+          "name": {
+            "description": "What it is for, in a few words.",
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "profile_id": {
+            "description": "Start with this profile. A profile runs one session at a time.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ttl": {
+            "$ref": "#/components/schemas/SessionTtl",
+            "description": "The browser ends by itself after this long. It cannot be extended."
+          }
+        },
+        "required": [
+          "name",
+          "description",
+          "ttl"
+        ],
+        "type": "object"
+      },
+      "SessionEnd": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "description": "What came out of it.",
+            "maxLength": 4000,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "note"
+        ],
+        "type": "object"
+      },
+      "SessionStatus": {
+        "description": "`expired` means that its time ran out before anyone ended it.",
+        "enum": [
+          "active",
+          "ended",
+          "expired"
+        ],
+        "type": "string"
+      },
+      "SessionTtl": {
+        "description": "The only session TTLs accepted by Silicon Browser.",
+        "enum": [
+          "15m",
+          "30m",
+          "45m",
+          "60m",
+          "120m",
+          "240m"
+        ],
+        "type": "string"
+      },
+      "Usage": {
+        "description": "What one session used and cost.",
+        "properties": {
+          "browser_seconds": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cost": {
+            "$ref": "#/components/schemas/UsageCost"
+          },
+          "principal_ids": {
+            "description": "Everyone who took part.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "proxy_bytes_in": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "proxy_bytes_out": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "proxy_bytes_unclassified": {
+            "default": 0,
+            "description": "Provider-reported proxy traffic without a trustworthy directional split.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "started_at",
+          "browser_seconds",
+          "proxy_bytes_in",
+          "proxy_bytes_out",
+          "proxy_bytes_unclassified",
+          "cost"
+        ],
+        "type": "object"
+      },
+      "UsageCost": {
+        "properties": {
+          "browser": {
+            "$ref": "#/components/schemas/Money",
+            "description": "Browser time."
+          },
+          "proxy_in": {
+            "$ref": "#/components/schemas/Money"
+          },
+          "proxy_out": {
+            "$ref": "#/components/schemas/Money"
+          },
+          "proxy_unclassified": {
+            "$ref": "#/components/schemas/Money",
+            "default": {
+              "currency": "",
+              "micros": 0
+            },
+            "description": "Provider-reported proxy cost without a trustworthy directional split."
+          },
+          "total": {
+            "$ref": "#/components/schemas/Money"
+          }
+        },
+        "required": [
+          "browser",
+          "proxy_in",
+          "proxy_out",
+          "proxy_unclassified",
+          "total"
+        ],
+        "type": "object"
+      },
+      "UsageLimits": {
+        "description": "Current shared browser-account capacity. This is not an organization's\nallocation, remaining capacity, or a count of anyone's active sessions.",
+        "properties": {
+          "checked_at": {
+            "description": "When the account was successfully checked, preserved on cache hits.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "concurrent_browser_limit": {
+            "description": "Browsers which can run at once, shared by everyone.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rate_limit": {
+            "default": null,
+            "description": "Account-reported rate limit; no interval is implied by this value.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "concurrent_browser_limit",
+          "rate_limit",
+          "checked_at"
+        ],
+        "type": "object"
+      },
+      "UsageTotal": {
+        "description": "What one session used.",
+        "properties": {
+          "browser_seconds": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cost": {
+            "$ref": "#/components/schemas/UsageCost"
+          },
+          "proxy_bytes_in": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "proxy_bytes_out": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "proxy_bytes_unclassified": {
+            "default": 0,
+            "description": "Provider-reported proxy traffic without a trustworthy directional split.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions": {
+            "description": "How many sessions this counts.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sessions",
+          "browser_seconds",
+          "proxy_bytes_in",
+          "proxy_bytes_out",
+          "proxy_bytes_unclassified",
+          "cost"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "accessToken": {
+        "bearerFormat": "JWT",
+        "description": "A Silicon Accounts access token for the app `browser`.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "contact": {
+      "name": "Report a problem",
+      "url": "https://github.com/unlikefraction/silicon-browser/issues"
+    },
+    "description": "Read the guide at https://browser.teamofsilicons.com/docs/api first: it explains sign-in, errors, retries and how to drive a browser.",
+    "summary": "Start real browsers, watch them live, and read the web.",
+    "title": "Silicon Browser API",
+    "version": "3.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/accounts": {
+      "get": {
+        "description": "The Silicon Accounts app whose tokens this API accepts.",
+        "operationId": "getAccountsApp",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "app_id": "browser"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AccountsInfo"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "security": [],
+        "summary": "Find the Accounts app",
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/api/v1/auth/exchange": {
+      "post": {
+        "description": "For programs that run with their own account. `silicon-accounts login --app browser` prints the token. It works once: after an uncertain answer ask for a new one. An interface does not need this, because Silicon Accounts already gave it an access token for `browser`.",
+        "operationId": "exchangeToken",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "contract_version": 2,
+                "short_lived_token": "slt_…"
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "contract_version": {
+                    "const": 2,
+                    "description": "Always 2."
+                  },
+                  "short_lived_token": {
+                    "description": "Printed by Silicon Accounts. Works once.",
+                    "pattern": "^slt_",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "short_lived_token",
+                  "contract_version"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "access_token": "eyJhbGciOi….eyJzdWIiOi….c2lnbmF0dXJl",
+                    "expires_at": "2026-12-25T09:30:00Z",
+                    "identity": {
+                      "id": "550e8400-e29b-41d4-a716-446655440000",
+                      "kind": "carbon",
+                      "name": "c:alice"
+                    },
+                    "refresh_token": "sar_…",
+                    "services": [
+                      "profile",
+                      "proxy",
+                      "session",
+                      "recording",
+                      "usage",
+                      "search",
+                      "fetch"
+                    ]
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AuthSession"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_rejected",
+                    "message": "Silicon Accounts refused the token. Sign in again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_rejected`: Silicon Accounts refused the token. Sign in again."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "security": [],
+        "summary": "Sign in with a short-lived token",
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/api/v1/auth/refresh": {
+      "post": {
+        "description": "Each refresh token works once and the answer holds the next one. Save it before using it, and never send the same one twice: Silicon Accounts may then end the whole sign-in. An interface renews through Silicon Accounts instead.",
+        "operationId": "refreshToken",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "contract_version": 2,
+                "refresh_token": "sar_…"
+              },
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "contract_version": {
+                    "const": 2,
+                    "description": "Always 2."
+                  },
+                  "refresh_token": {
+                    "description": "The newest one you have. Works once.",
+                    "pattern": "^sar_",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "refresh_token",
+                  "contract_version"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "access_token": "eyJhbGciOi….eyJzdWIiOi….c2lnbmF0dXJl",
+                    "expires_at": "2026-12-25T09:30:00Z",
+                    "identity": {
+                      "id": "550e8400-e29b-41d4-a716-446655440000",
+                      "kind": "carbon",
+                      "name": "c:alice"
+                    },
+                    "refresh_token": "sar_…",
+                    "services": [
+                      "profile",
+                      "proxy",
+                      "session",
+                      "recording",
+                      "usage",
+                      "search",
+                      "fetch"
+                    ]
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AuthSession"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_rejected",
+                    "message": "Silicon Accounts refused the token. Sign in again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_rejected`: Silicon Accounts refused the token. Sign in again."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "security": [],
+        "summary": "Renew an access token",
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/api/v1/fetch": {
+      "post": {
+        "description": "Opens each page and returns its text, in the order you asked. Pages are read in groups of ten, so a long list can take minutes: set your own timeout to match.",
+        "operationId": "fetch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "format": "markdown",
+                "links": true,
+                "urls": [
+                  "https://example.com"
+                ]
+              },
+              "schema": {
+                "$ref": "#/components/schemas/FetchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "items": [
+                      {
+                        "cached": false,
+                        "content": "# Example Domain\n\nThis domain is for use in examples…",
+                        "links": [
+                          "https://www.iana.org/domains/example"
+                        ],
+                        "status": "ok",
+                        "url": "https://example.com"
+                      }
+                    ],
+                    "queued_ms": 0
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/FetchResponse"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused.\n- `invalid_provider_request`: The search provider cannot take this request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_rate_limited",
+                    "message": "The browser provider asked to slow down.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_rate_limited`: The browser provider asked to slow down."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_unsupported",
+                    "message": "An option which is not supported yet. Leave it out.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_unsupported`: An option which is not supported yet. Leave it out."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_failure",
+                    "message": "The browser provider answered with something unusable.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_failure`: The browser provider answered with something unusable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "search_unavailable",
+                    "message": "Search and fetch are switched off on this server.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `search_unavailable`: Search and fetch are switched off on this server.\n- `provider_queue_full`: Too many requests are waiting. Try again after `Retry-After`.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Read web pages",
+        "tags": [
+          "Search and fetch"
+        ]
+      }
+    },
+    "/api/v1/me": {
+      "get": {
+        "description": "The account this token belongs to.",
+        "operationId": "getMe",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "id": "550e8400-e29b-41d4-a716-446655440000",
+                    "kind": "carbon",
+                    "name": "c:alice"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Identity"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Who am I?",
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/api/v1/profiles": {
+      "get": {
+        "description": "Profiles this account owns or was given, newest first. Retired ones are included.",
+        "operationId": "listProfiles",
+        "parameters": [
+          {
+            "description": "Entries on one page. Without it the list is complete.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`next_cursor` from the page before. Send the same `filter` and `limit` with it.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": [
+                    {
+                      "access": [
+                        "@550e8400-e29b-41d4-a716-446655440000",
+                        "@550e8400-e29b-41d4-a716-446655440001"
+                      ],
+                      "access_grants": [
+                        {
+                          "id": "c:alice",
+                          "pending": false,
+                          "selector": "@550e8400-e29b-41d4-a716-446655440000"
+                        },
+                        {
+                          "id": "si:scout",
+                          "pending": false,
+                          "selector": "@550e8400-e29b-41d4-a716-446655440001"
+                        }
+                      ],
+                      "created_at": "2026-12-25T08:00:00Z",
+                      "fingerprint": "sbf_5d1f0c9ab2e84c77a1e3b60d92f4c815",
+                      "id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                      "location": {
+                        "code": "de",
+                        "country": "DE",
+                        "name": "Germany"
+                      },
+                      "name": "Finance inbox",
+                      "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                      "sessions_run": 12,
+                      "status": "active"
+                    }
+                  ],
+                  "next_cursor": "MTc2NjY1NDAwMDAwMH4…"
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/Profile"
+                      },
+                      "type": "array"
+                    },
+                    "next_cursor": {
+                      "description": "Where the next page starts. Absent on the last page.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "List profiles",
+        "tags": [
+          "Profiles"
+        ]
+      },
+      "post": {
+        "description": "Share it by naming accounts in `access`. An ID nobody has used Browser with yet waits as a pending grant, and gives access once that account signs in.",
+        "operationId": "createProfile",
+        "parameters": [
+          {
+            "description": "A new random value, such as a UUID, for each thing you want to create. Repeating a request with the same key and body returns the first result. Keys are remembered for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[!-~]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "access": [
+                  "si:scout"
+                ],
+                "location": "de",
+                "name": "Finance inbox"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/ProfileCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "access": [
+                      "@550e8400-e29b-41d4-a716-446655440000",
+                      "@550e8400-e29b-41d4-a716-446655440001"
+                    ],
+                    "access_grants": [
+                      {
+                        "id": "c:alice",
+                        "pending": false,
+                        "selector": "@550e8400-e29b-41d4-a716-446655440000"
+                      },
+                      {
+                        "id": "si:scout",
+                        "pending": false,
+                        "selector": "@550e8400-e29b-41d4-a716-446655440001"
+                      }
+                    ],
+                    "created_at": "2026-12-25T08:00:00Z",
+                    "fingerprint": "sbf_5d1f0c9ab2e84c77a1e3b60d92f4c815",
+                    "id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "location": {
+                      "code": "de",
+                      "country": "DE",
+                      "name": "Germany"
+                    },
+                    "name": "Finance inbox",
+                    "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "sessions_run": 12,
+                    "status": "active"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Profile"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "request_in_progress",
+                    "message": "The first request with this `Idempotency-Key` is still running.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `request_in_progress`: The first request with this `Idempotency-Key` is still running.\n- `idempotency_key_reused`: This `Idempotency-Key` belongs to a different request."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_rate_limited",
+                    "message": "The browser provider asked to slow down.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_rate_limited`: The browser provider asked to slow down."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_failure",
+                    "message": "The browser provider answered with something unusable.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_failure`: The browser provider answered with something unusable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_unavailable",
+                    "message": "The browser provider could not be reached.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Create a profile",
+        "tags": [
+          "Profiles"
+        ]
+      }
+    },
+    "/api/v1/profiles/{profile_id}": {
+      "get": {
+        "operationId": "getProfile",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "profile_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "access": [
+                      "@550e8400-e29b-41d4-a716-446655440000",
+                      "@550e8400-e29b-41d4-a716-446655440001"
+                    ],
+                    "access_grants": [
+                      {
+                        "id": "c:alice",
+                        "pending": false,
+                        "selector": "@550e8400-e29b-41d4-a716-446655440000"
+                      },
+                      {
+                        "id": "si:scout",
+                        "pending": false,
+                        "selector": "@550e8400-e29b-41d4-a716-446655440001"
+                      }
+                    ],
+                    "created_at": "2026-12-25T08:00:00Z",
+                    "fingerprint": "sbf_5d1f0c9ab2e84c77a1e3b60d92f4c815",
+                    "id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "location": {
+                      "code": "de",
+                      "country": "DE",
+                      "name": "Germany"
+                    },
+                    "name": "Finance inbox",
+                    "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "sessions_run": 12,
+                    "status": "active"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Profile"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Read a profile",
+        "tags": [
+          "Profiles"
+        ]
+      },
+      "patch": {
+        "description": "Only the owner can. `access` replaces the whole list. Send back the `@` selectors you read for the grants you want to keep, because a public ID may belong to someone else by now.",
+        "operationId": "updateProfile",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "profile_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "access": [
+                  "@550e8400-e29b-41d4-a716-446655440001",
+                  "c:bob"
+                ]
+              },
+              "schema": {
+                "$ref": "#/components/schemas/ProfileUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "access": [
+                      "@550e8400-e29b-41d4-a716-446655440000",
+                      "@550e8400-e29b-41d4-a716-446655440001"
+                    ],
+                    "access_grants": [
+                      {
+                        "id": "c:alice",
+                        "pending": false,
+                        "selector": "@550e8400-e29b-41d4-a716-446655440000"
+                      },
+                      {
+                        "id": "si:scout",
+                        "pending": false,
+                        "selector": "@550e8400-e29b-41d4-a716-446655440001"
+                      }
+                    ],
+                    "created_at": "2026-12-25T08:00:00Z",
+                    "fingerprint": "sbf_5d1f0c9ab2e84c77a1e3b60d92f4c815",
+                    "id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "location": {
+                      "code": "de",
+                      "country": "DE",
+                      "name": "Germany"
+                    },
+                    "name": "Finance inbox",
+                    "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "sessions_run": 12,
+                    "status": "active"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Profile"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "profile_retired",
+                    "message": "The profile is retired.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `profile_retired`: The profile is retired."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_failure",
+                    "message": "The browser provider answered with something unusable.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_failure`: The browser provider answered with something unusable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_unavailable",
+                    "message": "The browser provider could not be reached.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Rename or share a profile",
+        "tags": [
+          "Profiles"
+        ]
+      }
+    },
+    "/api/v1/profiles/{profile_id}/end": {
+      "post": {
+        "description": "Only the owner can, and not while a session uses it. It stays readable but never starts again.",
+        "operationId": "endProfile",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "profile_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "note": "Replaced by the shared inbox"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/ProfileEnd"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "access": [
+                      "@550e8400-e29b-41d4-a716-446655440000",
+                      "@550e8400-e29b-41d4-a716-446655440001"
+                    ],
+                    "access_grants": [
+                      {
+                        "id": "c:alice",
+                        "pending": false,
+                        "selector": "@550e8400-e29b-41d4-a716-446655440000"
+                      },
+                      {
+                        "id": "si:scout",
+                        "pending": false,
+                        "selector": "@550e8400-e29b-41d4-a716-446655440001"
+                      }
+                    ],
+                    "created_at": "2026-12-25T08:00:00Z",
+                    "end_note": "Replaced by the shared inbox",
+                    "ended_at": "2026-12-25T10:00:00Z",
+                    "fingerprint": "sbf_5d1f0c9ab2e84c77a1e3b60d92f4c815",
+                    "id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "location": {
+                      "code": "de",
+                      "country": "DE",
+                      "name": "Germany"
+                    },
+                    "name": "Finance inbox",
+                    "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "sessions_run": 12,
+                    "status": "retired"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Profile"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "profile_busy",
+                    "message": "A session is using it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `profile_busy`: A session is using it."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Retire a profile",
+        "tags": [
+          "Profiles"
+        ]
+      }
+    },
+    "/api/v1/proxy-locations": {
+      "get": {
+        "description": "Where a new profile's traffic can come from.",
+        "operationId": "listLocations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": [
+                    {
+                      "code": "de",
+                      "country": "DE",
+                      "name": "Germany"
+                    }
+                  ]
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/ProxyLocation"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "List locations",
+        "tags": [
+          "Profiles"
+        ]
+      }
+    },
+    "/api/v1/recordings": {
+      "get": {
+        "description": "The videos of the sessions this account may see, newest first.",
+        "operationId": "listRecordings",
+        "parameters": [
+          {
+            "description": "`contains:<text>`, `profile:<profile id>`, `for:<account>`, `name:<pattern>`, `description:<pattern>`, `is:incognito|mine|shared`. Join steps with `->`.",
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "maxLength": 16384,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Entries on one page. Without it the list is complete.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`next_cursor` from the page before. Send the same `filter` and `limit` with it.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": [
+                    {
+                      "briefcase_link": "https://recordings.example/video.mp4?signature=…",
+                      "briefcase_path": "",
+                      "created_at": "2026-12-25T09:00:00Z",
+                      "duration_seconds": 360,
+                      "incognito": false,
+                      "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                      "participant_ids": [
+                        "550e8400-e29b-41d4-a716-446655440000"
+                      ],
+                      "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                      "session_description": "Collect the December invoices from the supplier portal",
+                      "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                      "session_name": "Download invoices",
+                      "size_bytes": 0,
+                      "status": "available"
+                    }
+                  ],
+                  "next_cursor": "MTc2NjY1NDAwMDAwMH4…"
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/Recording"
+                      },
+                      "type": "array"
+                    },
+                    "next_cursor": {
+                      "description": "Where the next page starts. Absent on the last page.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_filter",
+                    "message": "The filter cannot be read. The message says where.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_filter`: The filter cannot be read. The message says where.\n- `invalid_request`: A field is missing or not allowed. `fields` may name it."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "List recordings",
+        "tags": [
+          "Recordings"
+        ]
+      }
+    },
+    "/api/v1/recordings/{session_id}": {
+      "get": {
+        "description": "Poll this after a session ends, until `status` is no longer `pending`.",
+        "operationId": "getRecording",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "briefcase_link": "https://recordings.example/video.mp4?signature=…",
+                    "briefcase_path": "",
+                    "created_at": "2026-12-25T09:00:00Z",
+                    "duration_seconds": 360,
+                    "incognito": false,
+                    "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "participant_ids": [
+                      "550e8400-e29b-41d4-a716-446655440000"
+                    ],
+                    "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "session_description": "Collect the December invoices from the supplier portal",
+                    "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "session_name": "Download invoices",
+                    "size_bytes": 0,
+                    "status": "available"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Recording"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Read a recording",
+        "tags": [
+          "Recordings"
+        ]
+      }
+    },
+    "/api/v1/recordings/{session_id}/trash": {
+      "post": {
+        "description": "Only the person who started the session can. It disappears for everyone.",
+        "operationId": "trashRecording",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "briefcase_path": "",
+                    "created_at": "2026-12-25T09:00:00Z",
+                    "duration_seconds": 360,
+                    "incognito": false,
+                    "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "participant_ids": [
+                      "550e8400-e29b-41d4-a716-446655440000"
+                    ],
+                    "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "session_description": "Collect the December invoices from the supplier portal",
+                    "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "session_name": "Download invoices",
+                    "size_bytes": 0,
+                    "status": "trashed",
+                    "trashed_at": "2026-12-25T11:00:00Z"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Recording"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_state",
+                    "message": "Not possible in its present state, which `details.status` names.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_state`: Not possible in its present state, which `details.status` names."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Trash a recording",
+        "tags": [
+          "Recordings"
+        ]
+      }
+    },
+    "/api/v1/search": {
+      "post": {
+        "description": "Reading does not need a browser session. This is faster and costs less.",
+        "operationId": "search",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "language": "en",
+                "query": "browser automation benchmarks"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/SearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "page": 0,
+                    "queued_ms": 0,
+                    "results": [
+                      {
+                        "rank": 1,
+                        "snippet": "We measured how long each one takes to…",
+                        "title": "A comparison of browser tools",
+                        "url": "https://example.com/tools"
+                      }
+                    ]
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SearchResponse"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused.\n- `invalid_provider_request`: The search provider cannot take this request."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_rate_limited",
+                    "message": "The browser provider asked to slow down.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_rate_limited`: The browser provider asked to slow down."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_unsupported",
+                    "message": "An option which is not supported yet. Leave it out.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_unsupported`: An option which is not supported yet. Leave it out."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_failure",
+                    "message": "The browser provider answered with something unusable.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_failure`: The browser provider answered with something unusable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "search_unavailable",
+                    "message": "Search and fetch are switched off on this server.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `search_unavailable`: Search and fetch are switched off on this server.\n- `provider_queue_full`: Too many requests are waiting. Try again after `Retry-After`.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Search the web",
+        "tags": [
+          "Search and fetch"
+        ]
+      }
+    },
+    "/api/v1/services": {
+      "get": {
+        "description": "Hide what a server does not offer. `search` and `fetch` can be switched off.",
+        "operationId": "listServices",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": [
+                    "profile",
+                    "proxy",
+                    "session",
+                    "recording",
+                    "usage",
+                    "search",
+                    "fetch"
+                  ]
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "What is available?",
+        "tags": [
+          "Account"
+        ]
+      }
+    },
+    "/api/v1/sessions": {
+      "get": {
+        "description": "Sessions this account took part in, or whose profile it may use. Newest first.",
+        "operationId": "listSessions",
+        "parameters": [
+          {
+            "description": "`is:active|ended|expired|incognito|mine`, `for:<account>`, `name:<pattern>`, `description:<pattern>`. Join steps with `->`, for example `is:active -> name:invoice*`.",
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "maxLength": 16384,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Entries on one page. Without it the list is complete.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`next_cursor` from the page before. Send the same `filter` and `limit` with it.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": [
+                    {
+                      "description": "Collect the December invoices from the supplier portal",
+                      "expires_at": "2026-12-25T09:30:00Z",
+                      "id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                      "incognito": false,
+                      "initiator_id": "550e8400-e29b-41d4-a716-446655440000",
+                      "language": "en-US",
+                      "location": {
+                        "code": "de",
+                        "country": "DE",
+                        "name": "Germany"
+                      },
+                      "name": "Download invoices",
+                      "participant_ids": [
+                        "550e8400-e29b-41d4-a716-446655440000"
+                      ],
+                      "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                      "started_at": "2026-12-25T09:00:00Z",
+                      "status": "active",
+                      "ttl": "30m",
+                      "usage": {
+                        "browser_seconds": 0,
+                        "cost": {
+                          "browser": {
+                            "currency": "",
+                            "micros": 0
+                          },
+                          "proxy_in": {
+                            "currency": "",
+                            "micros": 0
+                          },
+                          "proxy_out": {
+                            "currency": "",
+                            "micros": 0
+                          },
+                          "proxy_unclassified": {
+                            "currency": "",
+                            "micros": 0
+                          },
+                          "total": {
+                            "currency": "",
+                            "micros": 0
+                          }
+                        },
+                        "proxy_bytes_in": 0,
+                        "proxy_bytes_out": 0,
+                        "proxy_bytes_unclassified": 0,
+                        "sessions": 1
+                      }
+                    }
+                  ],
+                  "next_cursor": "MTc2NjY1NDAwMDAwMH4…"
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/Session"
+                      },
+                      "type": "array"
+                    },
+                    "next_cursor": {
+                      "description": "Where the next page starts. Absent on the last page.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_filter",
+                    "message": "The filter cannot be read. The message says where.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_filter`: The filter cannot be read. The message says where.\n- `invalid_request`: A field is missing or not allowed. `fields` may name it."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "List sessions",
+        "tags": [
+          "Sessions"
+        ]
+      },
+      "post": {
+        "description": "Answers when the browser is running, usually after a second or two. Pages are asked for in English wherever the browser is, unless you set `language`.",
+        "operationId": "createSession",
+        "parameters": [
+          {
+            "description": "A new random value, such as a UUID, for each thing you want to create. Repeating a request with the same key and body returns the first result. Keys are remembered for 24 hours.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^[!-~]+$",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "description": "Collect the December invoices from the supplier portal",
+                "name": "Download invoices",
+                "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                "ttl": "30m"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/SessionCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "description": "Collect the December invoices from the supplier portal",
+                    "expires_at": "2026-12-25T09:30:00Z",
+                    "id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "incognito": false,
+                    "initiator_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "language": "en-US",
+                    "location": {
+                      "code": "de",
+                      "country": "DE",
+                      "name": "Germany"
+                    },
+                    "name": "Download invoices",
+                    "participant_ids": [
+                      "550e8400-e29b-41d4-a716-446655440000"
+                    ],
+                    "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "started_at": "2026-12-25T09:00:00Z",
+                    "status": "active",
+                    "ttl": "30m",
+                    "usage": {
+                      "browser_seconds": 0,
+                      "cost": {
+                        "browser": {
+                          "currency": "",
+                          "micros": 0
+                        },
+                        "proxy_in": {
+                          "currency": "",
+                          "micros": 0
+                        },
+                        "proxy_out": {
+                          "currency": "",
+                          "micros": 0
+                        },
+                        "proxy_unclassified": {
+                          "currency": "",
+                          "micros": 0
+                        },
+                        "total": {
+                          "currency": "",
+                          "micros": 0
+                        }
+                      },
+                      "proxy_bytes_in": 0,
+                      "proxy_bytes_out": 0,
+                      "proxy_bytes_unclassified": 0,
+                      "sessions": 1
+                    }
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Session"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "request_in_progress",
+                    "message": "The first request with this `Idempotency-Key` is still running.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `request_in_progress`: The first request with this `Idempotency-Key` is still running.\n- `idempotency_key_reused`: This `Idempotency-Key` belongs to a different request.\n- `profile_retired`: The profile is retired.\n- `profile_busy`: Another session uses the profile. `details` holds `session_id`, `actor_id` and `expires_at`."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_rate_limited",
+                    "message": "The browser provider asked to slow down.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_rate_limited`: The browser provider asked to slow down."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_failure",
+                    "message": "The browser provider answered with something unusable.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_failure`: The browser provider answered with something unusable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_unavailable",
+                    "message": "The browser provider could not be reached.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Start a browser",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}": {
+      "get": {
+        "description": "Also brings its usage up to date. Poll this to notice when a session ends.",
+        "operationId": "getSession",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "description": "Collect the December invoices from the supplier portal",
+                    "expires_at": "2026-12-25T09:30:00Z",
+                    "id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "incognito": false,
+                    "initiator_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "language": "en-US",
+                    "location": {
+                      "code": "de",
+                      "country": "DE",
+                      "name": "Germany"
+                    },
+                    "name": "Download invoices",
+                    "participant_ids": [
+                      "550e8400-e29b-41d4-a716-446655440000"
+                    ],
+                    "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "started_at": "2026-12-25T09:00:00Z",
+                    "status": "active",
+                    "ttl": "30m",
+                    "usage": {
+                      "browser_seconds": 0,
+                      "cost": {
+                        "browser": {
+                          "currency": "",
+                          "micros": 0
+                        },
+                        "proxy_in": {
+                          "currency": "",
+                          "micros": 0
+                        },
+                        "proxy_out": {
+                          "currency": "",
+                          "micros": 0
+                        },
+                        "proxy_unclassified": {
+                          "currency": "",
+                          "micros": 0
+                        },
+                        "total": {
+                          "currency": "",
+                          "micros": 0
+                        }
+                      },
+                      "proxy_bytes_in": 0,
+                      "proxy_bytes_out": 0,
+                      "proxy_bytes_unclassified": 0,
+                      "sessions": 1
+                    }
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Session"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Read a session",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/connection": {
+      "get": {
+        "description": "For Playwright, Puppeteer or any Chrome DevTools Protocol client. Commands go straight to the browser and never through this API. The address is a password: keep it on your server.",
+        "operationId": "getConnection",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "cdp_url": "https://browser.example/…",
+                    "expires_at": "2026-12-25T09:30:00Z",
+                    "principal_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/SessionConnection"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "session_not_active",
+                    "message": "The session has ended.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `session_not_active`: The session has ended."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Connect to the browser",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/end": {
+      "post": {
+        "description": "Stops the browser and its cost, and frees the profile. Then the recording is prepared.",
+        "operationId": "endSession",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "note": "Saved 14 invoices"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/SessionEnd"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "description": "Collect the December invoices from the supplier portal",
+                    "end_note": "Saved 14 invoices",
+                    "ended_at": "2026-12-25T09:06:00Z",
+                    "expires_at": "2026-12-25T09:30:00Z",
+                    "id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "incognito": false,
+                    "initiator_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "language": "en-US",
+                    "location": {
+                      "code": "de",
+                      "country": "DE",
+                      "name": "Germany"
+                    },
+                    "name": "Download invoices",
+                    "participant_ids": [
+                      "550e8400-e29b-41d4-a716-446655440000"
+                    ],
+                    "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "started_at": "2026-12-25T09:00:00Z",
+                    "status": "ended",
+                    "ttl": "30m",
+                    "usage": {
+                      "browser_seconds": 360,
+                      "cost": {
+                        "browser": {
+                          "currency": "USD",
+                          "micros": 6000
+                        },
+                        "proxy_in": {
+                          "currency": "USD",
+                          "micros": 0
+                        },
+                        "proxy_out": {
+                          "currency": "USD",
+                          "micros": 0
+                        },
+                        "proxy_unclassified": {
+                          "currency": "USD",
+                          "micros": 21000
+                        },
+                        "total": {
+                          "currency": "USD",
+                          "micros": 27000
+                        }
+                      },
+                      "proxy_bytes_in": 0,
+                      "proxy_bytes_out": 0,
+                      "proxy_bytes_unclassified": 4200000,
+                      "sessions": 1
+                    }
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Session"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_request",
+                    "message": "A field is missing or not allowed. `fields` may name it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_request`: A field is missing or not allowed. `fields` may name it.\n- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_state",
+                    "message": "Not possible in its present state, which `details.status` names.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_state`: Not possible in its present state, which `details.status` names."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_failure",
+                    "message": "The browser provider answered with something unusable.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_failure`: The browser provider answered with something unusable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_unavailable",
+                    "message": "The browser provider could not be reached.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "End a session",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/live": {
+      "post": {
+        "description": "A link to the Browser website for other people. It opens only for someone signed in, and stops with the session. What follows `#grant=` can be redeemed for the view itself.",
+        "operationId": "createLiveLink",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "expires_at": "2026-12-25T09:30:00Z",
+                    "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "url": "https://browser.teamofsilicons.com/sessions/01a2ab44-059a-7620-9d6a-ca93830eec87/live#grant=…"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/LiveLink"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "session_not_active",
+                    "message": "The session has ended.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `session_not_active`: The session has ended."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Make a link to watch",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/live/redeem": {
+      "post": {
+        "description": "Turns the grant into an address for an iframe, in which a person can watch and take over. The account becomes a participant of the session. The address gives control: never log or store it.",
+        "operationId": "redeemLiveLink",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "grant": "…"
+              },
+              "schema": {
+                "$ref": "#/components/schemas/LiveRedeemRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "expires_at": "2026-12-25T09:30:00Z",
+                    "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "url": "https://live.example/…"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/LiveLink"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_json",
+                    "message": "The body is not the JSON this operation takes. Unknown fields are refused.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_json`: The body is not the JSON this operation takes. Unknown fields are refused.\n- `invalid_live_grant`: The grant is wrong or its session is over."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "session_not_active",
+                    "message": "The session has ended.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `session_not_active`: The session has ended."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Show the browser in your page",
+        "tags": [
+          "Sessions"
+        ]
+      }
+    },
+    "/api/v1/usage": {
+      "get": {
+        "description": "One entry for each session this account may see, newest first.",
+        "operationId": "listUsage",
+        "parameters": [
+          {
+            "description": "`between:DD-MM-YYYY=DD-MM-YYYY`, `for:<account>`. Join steps with `->`.",
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "maxLength": 16384,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Entries on one page. Without it the list is complete.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "`next_cursor` from the page before. Send the same `filter` and `limit` with it.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": [
+                    {
+                      "browser_seconds": 360,
+                      "cost": {
+                        "browser": {
+                          "currency": "USD",
+                          "micros": 6000
+                        },
+                        "proxy_in": {
+                          "currency": "USD",
+                          "micros": 0
+                        },
+                        "proxy_out": {
+                          "currency": "USD",
+                          "micros": 0
+                        },
+                        "proxy_unclassified": {
+                          "currency": "USD",
+                          "micros": 21000
+                        },
+                        "total": {
+                          "currency": "USD",
+                          "micros": 27000
+                        }
+                      },
+                      "principal_ids": [
+                        "550e8400-e29b-41d4-a716-446655440000"
+                      ],
+                      "proxy_bytes_in": 0,
+                      "proxy_bytes_out": 0,
+                      "proxy_bytes_unclassified": 4200000,
+                      "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                      "started_at": "2026-12-25T09:00:00Z"
+                    }
+                  ],
+                  "next_cursor": "MTc2NjY1NDAwMDAwMH4…"
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "items": {
+                        "$ref": "#/components/schemas/Usage"
+                      },
+                      "type": "array"
+                    },
+                    "next_cursor": {
+                      "description": "Where the next page starts. Absent on the last page.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_filter",
+                    "message": "The filter cannot be read. The message says where.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_filter`: The filter cannot be read. The message says where.\n- `invalid_request`: A field is missing or not allowed. `fields` may name it."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "List usage",
+        "tags": [
+          "Usage"
+        ]
+      }
+    },
+    "/api/v1/usage/limits": {
+      "get": {
+        "description": "How many browsers the service can run at once, checked at most once a minute.",
+        "operationId": "getLimits",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "checked_at": "2026-12-25T09:00:00Z",
+                    "concurrent_browser_limit": 250,
+                    "rate_limit": null
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/UsageLimits"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_failure",
+                    "message": "The browser provider answered with something unusable.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_failure`: The browser provider answered with something unusable."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "provider_unavailable",
+                    "message": "The browser provider could not be reached.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Read the shared limits",
+        "tags": [
+          "Usage"
+        ]
+      }
+    },
+    "/api/v1/usage/{session_id}": {
+      "get": {
+        "description": "Brought up to date first while the session runs.",
+        "operationId": "getUsage",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "browser_seconds": 360,
+                    "cost": {
+                      "browser": {
+                        "currency": "USD",
+                        "micros": 6000
+                      },
+                      "proxy_in": {
+                        "currency": "USD",
+                        "micros": 0
+                      },
+                      "proxy_out": {
+                        "currency": "USD",
+                        "micros": 0
+                      },
+                      "proxy_unclassified": {
+                        "currency": "USD",
+                        "micros": 21000
+                      },
+                      "total": {
+                        "currency": "USD",
+                        "micros": 27000
+                      }
+                    },
+                    "principal_ids": [
+                      "550e8400-e29b-41d4-a716-446655440000"
+                    ],
+                    "proxy_bytes_in": 0,
+                    "proxy_bytes_out": 0,
+                    "proxy_bytes_unclassified": 4200000,
+                    "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "started_at": "2026-12-25T09:00:00Z"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Usage"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "accounts_unavailable",
+                    "message": "Silicon Accounts could not be reached. Try again after `Retry-After`.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Read the usage of one session",
+        "tags": [
+          "Usage"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "accessToken": []
+    }
+  ],
+  "servers": [
+    {
+      "url": "https://backend.browser.teamofsilicons.com"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Account"
+    },
+    {
+      "name": "Profiles"
+    },
+    {
+      "name": "Sessions"
+    },
+    {
+      "name": "Recordings"
+    },
+    {
+      "name": "Usage"
+    },
+    {
+      "name": "Search and fetch"
+    }
+  ]
+}

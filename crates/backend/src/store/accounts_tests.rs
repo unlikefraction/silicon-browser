@@ -97,3 +97,44 @@ async fn short_accounts_subjects_require_verified_pre_cutover_schema() {
         .unwrap();
     assert!(store.ensure_accounts_database().await.is_err());
 }
+
+#[tokio::test]
+async fn sessions_ask_for_english_unless_told_otherwise() {
+    let store = Store::in_memory().await.unwrap();
+    let secrets = SecretBox::new(&[7; 32]);
+    let owner = Identity {
+        id: "11111111-1111-4111-8111-111111111115".into(),
+        name: "Owner".into(),
+        kind: IdentityKind::Silicon,
+        tags: Vec::new(),
+        verified_aliases: Vec::new(),
+    };
+    let now = Utc::now();
+    let mut wanted = Vec::new();
+    for (language, keeper) in [(None, false), (Some("fr-FR"), true), (Some("location"), false)] {
+        let mut request = SessionCreate::incognito("language", "page language", SessionTtl::Minutes15);
+        request.language = language.map(|value| value.parse().unwrap());
+        let session = store.reserve_session("browser", &owner, &request, now).await.unwrap();
+        assert_eq!(session.language.as_ref().unwrap().as_str(), language.unwrap_or("en-US"));
+        let runtime = ProviderSession {
+            id: format!("provider-{}", session.id),
+            cdp_url: format!("wss://remote.example/{}", session.id),
+            live_url: "https://live.example".into(),
+            recording_url: None,
+        };
+        // A browser that has not started yet has nothing to connect to.
+        assert_eq!(store.language_targets(&secrets, now).await.unwrap().len(), wanted.len());
+        store.activate_session("browser", &session.id, &runtime, &secrets, now).await.unwrap();
+        if keeper {
+            wanted.push((session.id, runtime.cdp_url));
+        }
+    }
+    let targets = store.language_targets(&secrets, now).await.unwrap();
+    let found: Vec<_> = targets.into_iter().map(|target| (target.session_id, target.cdp_url)).collect();
+    assert_eq!(found, wanted);
+    assert!(store.language_targets(&secrets, now + ChronoDuration::hours(1)).await.unwrap().is_empty());
+    // Sessions from before this was recorded are shown without a language and left alone.
+    sqlx::query("UPDATE sessions SET language = NULL").execute(&store.pool).await.unwrap();
+    assert!(store.language_targets(&secrets, now).await.unwrap().is_empty());
+    assert!(store.sessions("browser", &owner).await.unwrap().iter().all(|session| session.language.is_none()));
+}

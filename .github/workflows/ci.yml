@@ -42,9 +42,6 @@ jobs:
           package_json_file: frontend/package.json
       - name: Frontend dependencies
         run: pnpm --dir frontend install --frozen-lockfile
-      - name: Silicon UI registry files
-        # Downloads every locked registry item and fails if an installed file differs.
-        run: node frontend/scripts/sync-silicon-ui.mjs --check
       - name: Frontend build
         run: pnpm --dir frontend build
       - name: Frontend contracts
