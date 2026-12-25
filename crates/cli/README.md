@@ -22,6 +22,16 @@ Login survives command invocations and restarts. `browser logout` clears the
 saved local login. There is no organization selector; ownership and access use
 canonical Accounts UUIDv4s.
 
+Websites open in English wherever a browser runs. Choose another language with
+`browser session new --language de`, or `--language location` for the language of
+the place.
+
+Share profiles with `--access 'c:alice,si:assistant'` (optional `@` prefixes).
+Browser resolves IDs internally and keeps unknown IDs pending until their
+account signs in. Profile details show friendly IDs and pending labels when
+available; older servers retain UUID output. Bound grants stay with the same
+account through ID changes.
+
 Store packages bundle the pinned native controller. Setup verifies it and your
 Accounts session. The CLI streams actions locally without collecting or sending
 command telemetry. Accounts refresh is one use: an uncertain response needs fresh sign-in.

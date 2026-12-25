@@ -30,6 +30,12 @@ pub struct PrincipalIdentity {
     pub authorization_epoch: i64,
     pub expires_at: DateTime<Utc>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountIdentity {
+    pub uuid: String,
+    pub public_id: String,
+    pub kind: IdentityKind,
+}
 #[derive(Clone, PartialEq, Eq)]
 pub struct ExchangedAuth {
     pub access_token: String,
@@ -100,6 +106,7 @@ pub trait IdentityProvider: Send + Sync {
     async fn resolve_account_id(&self, selector: &str) -> Result<String, IdentityError> {
         Ok(selector.to_owned())
     }
+    async fn lookup_account(&self, selector: &str) -> Result<Option<AccountIdentity>, IdentityError>;
     async fn identify(&self, bearer: &str) -> Result<PrincipalIdentity, IdentityError>;
     async fn exchange_short_lived_token(&self, request: ExchangeRequest) -> Result<ExchangedAuth, IdentityError>;
     async fn refresh(&self, request: RefreshRequest) -> Result<ExchangedAuth, IdentityError>;
@@ -237,7 +244,11 @@ impl AccountsIdentityProvider {
             }
             let code = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.as_str().or_else(|| e.get("code").and_then(|code| code.as_str())))
+                        .map(str::to_owned)
+                })
                 .unwrap_or_else(|| "request_rejected".into());
             if code == "invalid_grant" {
                 return Err(IdentityError::Unauthenticated);
@@ -304,9 +315,18 @@ impl IdentityProvider for AccountsIdentityProvider {
         if silicon_browser_shared::account_id(selector, "access").is_ok() {
             return Ok(selector.to_owned());
         }
-        actor_id(selector, "access").map_err(|_| input("access", "expected @Accounts UUID or @c:/si: handle"))?;
-        let mut url =
-            self.base.join("v1/accounts/by-id/").map_err(|_| input("accounts_url", "invalid Accounts endpoint"))?;
+        self.lookup_account(selector)
+            .await?
+            .map(|account| account.uuid)
+            .ok_or_else(|| input("account", "this Carbon or Silicon ID has not joined Accounts yet"))
+    }
+    async fn lookup_account(&self, selector: &str) -> Result<Option<AccountIdentity>, IdentityError> {
+        let by_uuid = silicon_browser_shared::account_id(selector, "access").is_ok();
+        if !by_uuid {
+            actor_id(selector, "access").map_err(|_| input("access", "expected a Carbon or Silicon ID"))?;
+        }
+        let path = if by_uuid { "v1/accounts/" } else { "v1/accounts/by-id/" };
+        let mut url = self.base.join(path).map_err(|_| input("accounts_url", "invalid Accounts endpoint"))?;
         url.path_segments_mut()
             .map_err(|_| input("accounts_url", "invalid Accounts endpoint"))?
             .pop_if_empty()
@@ -318,19 +338,26 @@ impl IdentityProvider for AccountsIdentityProvider {
             kind: IdentityKind,
             status: String,
         }
-        let account: Lookup = self
+        let result: Result<Lookup, IdentityError> = self
             .request(
                 self.http.get(url).basic_auth(&*self.app_id, Some(&*self.secret)).header(ACCEPT, "application/json"),
             )
-            .await?;
-        if account.id != selector
+            .await;
+        let account = match result {
+            Ok(account) => account,
+            Err(IdentityError::Rejected { status: 404, code, .. }) if code == "account_not_found" => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if (if by_uuid { account.uuid != selector } else { account.id != selector })
             || actor_id(&account.id, "access").ok() != Some(account.kind)
             || silicon_browser_shared::account_id(&account.uuid, "access").is_err()
-            || account.status != "active"
         {
+            return Err(contract("account lookup", "invalid UUID, ID or account kind binding"));
+        }
+        if account.status != "active" {
             return Err(input("access", "sharing requires an active Accounts account"));
         }
-        Ok(account.uuid)
+        Ok(Some(AccountIdentity { uuid: account.uuid, public_id: account.id, kind: account.kind }))
     }
     async fn identify(&self, bearer: &str) -> Result<PrincipalIdentity, IdentityError> {
         if let Some(cache) = &self.cache {
@@ -451,6 +478,7 @@ struct FakeState {
     identities: HashMap<[u8; 32], PrincipalIdentity>,
     exchanges: HashMap<[u8; 32], Result<ExchangedAuth, IdentityError>>,
     refreshes: HashMap<[u8; 32], Result<ExchangedAuth, IdentityError>>,
+    accounts: HashMap<String, Result<Option<AccountIdentity>, IdentityError>>,
 }
 impl FakeIdentityProvider {
     pub fn new() -> Self {
@@ -474,9 +502,15 @@ impl FakeIdentityProvider {
     pub fn fail_refresh(&self, token: &str, error: IdentityError) {
         self.state.write().unwrap().refreshes.insert(token_digest(token), Err(error));
     }
+    pub fn set_account_lookup(&self, selector: &str, result: Result<Option<AccountIdentity>, IdentityError>) {
+        self.state.write().unwrap().accounts.insert(selector.to_owned(), result);
+    }
 }
 #[async_trait]
 impl IdentityProvider for FakeIdentityProvider {
+    async fn lookup_account(&self, selector: &str) -> Result<Option<AccountIdentity>, IdentityError> {
+        self.state.read().unwrap().accounts.get(selector).cloned().unwrap_or(Ok(None))
+    }
     async fn identify(&self, bearer: &str) -> Result<PrincipalIdentity, IdentityError> {
         self.state.read().unwrap().identities.get(&token_digest(bearer)).cloned().ok_or(IdentityError::Unauthenticated)
     }
@@ -625,6 +659,59 @@ mod tests {
         assert_eq!(request.target, "/v1/accounts/by-id/c:ada");
         assert!(request.headers.to_ascii_lowercase().contains("authorization: basic "));
         task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn only_a_confirmed_unknown_account_can_be_pending() {
+        for (status, code, pending) in [
+            (404, "account_not_found", true),
+            (404, "account_deleted", false),
+            (404, "not_found", false),
+            (400, "invalid_id", false),
+            (401, "unauthenticated", false),
+            (429, "rate_limited", false),
+            (503, "unavailable", false),
+        ] {
+            let (base, _requests, task) =
+                spawn_json_server(vec![(status, json!({"error":{"code":code,"message":"lookup failed"}}).to_string())])
+                    .await;
+            let provider =
+                AccountsIdentityProvider::connect(&base, "browser".into(), "sa_app_test".into()).await.unwrap();
+            let result = provider.lookup_account("si:future").await;
+            if pending {
+                assert_eq!(result.unwrap(), None);
+            } else {
+                assert!(result.is_err(), "{status}: {code}");
+                if status == 404 {
+                    assert!(matches!(result, Err(IdentityError::Rejected { code: actual, .. }) if actual == code));
+                }
+            }
+            task.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn fresh_uuid_lookup_checks_current_id_kind_status_and_subject() {
+        let uuid = "0080c488-a9e9-4c22-aa91-1c7a639f1d7b";
+        let valid = json!({"uuid":uuid,"id":"si:renamed","kind":"silicon","status":"active"});
+        let (base, mut requests, task) = spawn_json_server(vec![(200, valid.to_string())]).await;
+        let provider = AccountsIdentityProvider::connect(&base, "browser".into(), "sa_app_test".into()).await.unwrap();
+        assert_eq!(provider.lookup_account(uuid).await.unwrap().unwrap().public_id, "si:renamed");
+        assert_eq!(requests.recv().await.unwrap().target, format!("/v1/accounts/{uuid}"));
+        task.await.unwrap();
+        for (field, wrong) in [
+            ("uuid", "bc0f6684-df51-4d9f-b945-bbdf88e599ad"),
+            ("kind", "carbon"),
+            ("status", "unclaimed"),
+            ("status", "pending_custodian"),
+            ("status", "deleted"),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = json!(wrong);
+            let (base, _requests, task) = spawn_json_server(vec![(200, invalid.to_string())]).await;
+            let provider =
+                AccountsIdentityProvider::connect(&base, "browser".into(), "sa_app_test".into()).await.unwrap();
+            assert!(provider.lookup_account(uuid).await.is_err(), "{field}: {wrong}");
+            task.await.unwrap();
+        }
     }
     #[tokio::test]
     async fn revoked_tokens_are_checked_live_and_redirects_never_receive_secrets() {

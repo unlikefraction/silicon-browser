@@ -1,3 +1,4 @@
+mod relay;
 mod runtime;
 mod state;
 
@@ -7,7 +8,7 @@ use std::process::ExitCode;
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use silicon_browser::shared::*;
-use silicon_browser::{Auth, Client};
+use silicon_browser::{Auth, Client, Error};
 
 use crate::state::{State, default_home, refresh_lock};
 
@@ -73,6 +74,13 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Work this program starts for itself, so no command has to wait for it.
+    #[command(hide = true)]
+    Background {
+        #[arg(value_enum)]
+        job: BackgroundJob,
+        session_id: String,
+    },
     /// Print this application's Silicon Accounts identifier.
     Accounts,
     /// Exchange a Silicon Accounts short-lived token and remember the session.
@@ -136,6 +144,7 @@ struct Service<T: clap::Subcommand> {
 #[derive(Subcommand, Debug)]
 enum ProfileCommand {
     /// List profiles visible to you.
+    #[command(visible_alias = "list")]
     Ls,
     /// Show one profile.
     Show { profile_id: String },
@@ -145,6 +154,8 @@ enum ProfileCommand {
         name: String,
         #[arg(long)]
         location: String,
+        /// Share with lowercase c:handle or si:handle IDs, comma-separated (optional @).
+        /// Unknown IDs stay pending until their account signs in. The owner keeps access.
         #[arg(long, default_value = "[]")]
         access: String,
     },
@@ -153,6 +164,8 @@ enum ProfileCommand {
         profile_id: String,
         #[arg(long)]
         name: Option<String>,
+        /// Replace sharing with lowercase c:handle or si:handle IDs (optional @).
+        /// Unknown IDs stay pending until their account signs in. The owner keeps access.
         #[arg(long)]
         access: Option<String>,
     },
@@ -167,7 +180,15 @@ enum ProfileCommand {
 #[derive(Subcommand, Debug)]
 enum ProxyCommand {
     /// List locations a profile can be pinned to.
+    #[command(visible_alias = "list")]
     Ls,
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum BackgroundJob {
+    Prepare,
+    Relay,
+    Renew,
 }
 
 #[derive(Subcommand, Debug)]
@@ -184,8 +205,13 @@ enum SessionCommand {
         /// Session duration: 15m, 30m, 45m, 60m, 120m, or 240m. Defaults to 15m for incognito; required for profiles.
         #[arg(long)]
         ttl: Option<SessionTtl>,
+        /// Language websites are asked for, such as en-US, de-DE or ja. English everywhere by default;
+        /// `location` follows the browser's location.
+        #[arg(long)]
+        language: Option<PageLanguage>,
     },
     /// List visible sessions.
+    #[command(visible_alias = "list")]
     Ls {
         #[arg(long)]
         filter: Option<String>,
@@ -215,6 +241,7 @@ struct RunArgs {
 #[derive(Subcommand, Debug)]
 enum RecordingCommand {
     /// List recordings by session name and id.
+    #[command(visible_alias = "list")]
     Ls {
         /// AND-separated discovery pipeline. Fields: `profile:<id>`, `for:@identity`,
         /// `name:<pattern>`, `description:<pattern>`, `contains:<text>`, and
@@ -233,6 +260,7 @@ enum UsageCommand {
     /// Read current browser capacity of the shared provider account.
     Limits,
     /// List per-session usage.
+    #[command(visible_alias = "list")]
     Ls {
         #[arg(long)]
         filter: Option<String>,
@@ -885,6 +913,14 @@ fn dispatch(
                 return Err(Box::new(RunnerExit(result.exit_code)));
             }
         }
+        Command::Background { job, session_id } => {
+            let runtime = runtime::Runtime::new(home, state)?;
+            match job {
+                BackgroundJob::Prepare => runtime.prepare(client, &session_id)?,
+                BackgroundJob::Renew => runtime.renew(client, &session_id)?,
+                BackgroundJob::Relay => runtime.relay(&session_id)?,
+            }
+        }
         Command::Recording(service) => recording(client, service.command, json)?,
         Command::Usage(service) => usage(client, service.command, json)?,
         Command::Search(args) => {
@@ -952,6 +988,25 @@ fn write_run_event(stdout: &mut impl Write, stderr: &mut impl Write, event: &Run
     stderr.flush()
 }
 
+/// Create something exactly once, even when an answer is lost on the way back.
+fn create_once<T>(create: impl Fn(&str) -> Result<T, Error>) -> Result<T, Error> {
+    let key = uuid::Uuid::new_v4().to_string();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let mut lost = 0;
+    loop {
+        match create(&key) {
+            Err(Error::Transport(_)) if lost < 2 => lost += 1,
+            // Our own first request is still running.
+            Err(error) if lost > 0 && error.code() == Some("request_in_progress") => {}
+            result => return result,
+        }
+        if std::time::Instant::now() > deadline {
+            return create(&key);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
 fn profile(client: &Client, command: Option<ProfileCommand>, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         None => println!("verbs: ls, show, new, set, end"),
@@ -962,7 +1017,8 @@ fn profile(client: &Client, command: Option<ProfileCommand>, json: bool) -> Resu
         })?,
         Some(ProfileCommand::Show { profile_id }) => output(&client.profile(&profile_id)?, json, print_profile)?,
         Some(ProfileCommand::New { name, location, access }) => {
-            let made = client.create_profile(&ProfileCreate { name, location, access: parse_access(&access)? })?;
+            let request = ProfileCreate { name, location, access: parse_access(&access)? };
+            let made = create_once(|key| client.create_profile_once(&request, key))?;
             output(&made, json, |profile| println!("{}", profile.id))?;
         }
         Some(ProfileCommand::Set { profile_id, name, access }) => {
@@ -985,15 +1041,16 @@ fn session(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         None => println!("verbs: new, ls, show, live, end"),
-        Some(SessionCommand::New { profile_id, incognito, name, description, ttl }) => {
+        Some(SessionCommand::New { profile_id, incognito, name, description, ttl, language }) => {
             let ttl = match (incognito, ttl) {
                 (true, None) => SessionTtl::Minutes15,
                 (false, None) => return Err("--ttl is required for a profile session".into()),
                 (_, Some(ttl)) => ttl,
             };
-            let request = SessionCreate { profile_id, incognito, name, description, ttl };
-            let made = client.create_session(&request)?;
+            let request = SessionCreate { profile_id, incognito, name, description, ttl, language };
+            let made = create_once(|key| client.create_session_once(&request, key))?;
             output(&made, json, |session| println!("{}", session.id))?;
+            runtime::in_background("prepare", &made.id, client.base_url());
         }
         Some(SessionCommand::Ls { filter }) => output(&client.sessions(filter.as_deref())?, json, |sessions| {
             for session in sessions {
@@ -1244,17 +1301,31 @@ fn print_profile(profile: &Profile) {
     println!("id: {}", profile.id);
     println!("fingerprint: {}", profile.fingerprint);
     println!("location: {}", profile.location.code);
-    println!("access: {}", profile.access.iter().collect::<Vec<_>>().join(", "));
-    println!("owner: @{}", profile.owner_id);
+    println!(
+        "access: {}",
+        profile.access.iter().map(|selector| profile_access_label(profile, selector)).collect::<Vec<_>>().join(", ")
+    );
+    println!("owner: {}", profile_access_label(profile, &format!("@{}", profile.owner_id)));
     println!("sessions: {}", profile.sessions_run);
     println!("status: {:?}", profile.status);
     println!("created: {}", profile.created_at.to_rfc3339());
+}
+
+fn profile_access_label(profile: &Profile, selector: &str) -> String {
+    let Some(grant) = profile.access_grants.iter().find(|grant| grant.selector == selector) else {
+        return selector.to_owned();
+    };
+    let label = grant.id.as_ref().map_or_else(|| selector.to_owned(), |id| format!("@{id}"));
+    if grant.pending { format!("{label} (Pending)") } else { label }
 }
 
 fn print_session(session: &Session) {
     println!("id: {}", session.id);
     println!("profile: {}", session.profile_id.as_deref().unwrap_or("incognito"));
     println!("location: {}", session.location.as_ref().map_or("none", |location| location.code.as_str()));
+    if let Some(language) = &session.language {
+        println!("language: {language}");
+    }
     println!("name: {}", session.name);
     println!("description: {}", session.description);
     println!("status: {:?}", session.status);
@@ -1504,8 +1575,16 @@ mod tests {
     /// Test group: access arguments accept both documented brackets and plain comma lists.
     #[test]
     fn access_list_cli_shape_is_normalized() {
+        assert_eq!(parse_access("[c:alice,si:bot]").unwrap().as_slice(), ["@c:alice", "@si:bot"]);
         assert_eq!(parse_access("[@c:alice,@si:bot,growth]").unwrap().as_slice(), ["@c:alice", "@si:bot", "growth"]);
         assert_eq!(parse_access("@c:alice,growth").unwrap().as_slice(), ["@c:alice", "growth"]);
+        assert_eq!(
+            parse_access("550e8400-e29b-41d4-a716-446655440000").unwrap().as_slice(),
+            ["@550e8400-e29b-41d4-a716-446655440000"]
+        );
+        for invalid in ["c:ab", "si:Bad", "@si:has.dot"] {
+            assert!(parse_access(invalid).unwrap_err().to_string().contains("3–30"));
+        }
         assert!(parse_access("[@c:alice,]").is_err());
     }
 

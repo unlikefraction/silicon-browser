@@ -15,6 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Reconnecting costs several seconds, and an agent often thinks for longer than a few minutes
+// between commands. An idle controller holds one quiet connection until then.
+const IDLE_TIMEOUT_MS: &str = "1800000";
+
 pub struct LocalController {
     binary: PathBuf,
 }
@@ -155,7 +159,9 @@ impl LocalController {
             .env("AGENT_BROWSER_CDP", &connection.cdp_url)
             .env("AGENT_BROWSER_SESSION", namespace)
             .env("AGENT_BROWSER_CONFIG", config)
-            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", "300000");
+            .env("AGENT_BROWSER_IDLE_TIMEOUT_MS", IDLE_TIMEOUT_MS)
+            // The caller cannot update the remote browser, so advice to do so is only noise.
+            .env("AGENT_BROWSER_NO_VERSION_CHECK", "1");
         process
     }
 }
@@ -177,6 +183,39 @@ pub fn validate_connection(connection: &SessionConnection) -> Result<(), Error> 
         return Err(Error::Protocol("invalid session connection".into()));
     }
     Ok(())
+}
+
+/// Resolve a session connection to the WebSocket which controls its browser.
+pub fn websocket_endpoint(connection: &SessionConnection) -> Result<String, Error> {
+    validate_connection(connection)?;
+    let mut url =
+        url::Url::parse(&connection.cdp_url).map_err(|_| Error::Protocol("invalid session connection".into()))?;
+    if matches!(url.scheme(), "wss" | "ws") {
+        return Ok(connection.cdp_url.clone());
+    }
+    let path = format!("{}/json/version", url.path().trim_end_matches('/'));
+    url.set_path(&path);
+    #[derive(serde::Deserialize)]
+    struct Discovery {
+        #[serde(rename = "webSocketDebuggerUrl")]
+        websocket: String,
+    }
+    let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15))).build().new_agent();
+    let found: Discovery = agent
+        .get(url.as_str())
+        .call()
+        .map_err(|_| Error::Transport("could not reach the remote browser".into()))?
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_json()
+        .map_err(|_| Error::Protocol("invalid session connection".into()))?;
+    let found = SessionConnection { cdp_url: found.websocket, ..connection.clone() };
+    validate_connection(&found)?;
+    if !found.cdp_url.starts_with("ws") {
+        return Err(Error::Protocol("invalid session connection".into()));
+    }
+    Ok(found.cdp_url)
 }
 
 pub fn controller_arguments(command: &str, flags: &[String]) -> Result<Vec<String>, Error> {
@@ -217,7 +256,10 @@ pub fn controller_arguments(command: &str, flags: &[String]) -> Result<Vec<Strin
         "--idle-timeout",
     ];
     if args.iter().any(|arg| OWNED.contains(&arg.split('=').next().unwrap_or(arg)))
-        || matches!(first_controller_command(&args), Some("connect" | "close" | "quit" | "exit" | "session" | "daemon"))
+        || matches!(
+            first_controller_command(&args),
+            Some("connect" | "close" | "quit" | "exit" | "session" | "daemon" | "install" | "upgrade")
+        )
     {
         return Err(Error::Local(
             "connection and session lifecycle are managed by browser; use `browser session end` to stop a session"
@@ -247,6 +289,7 @@ fn first_controller_command_index(args: &[String]) -> Option<usize> {
         "--download-path",
         "--max-output",
         "--allowed-domains",
+        "--input-mode",
         "--action-policy",
         "--confirm-actions",
         "--screenshot-dir",
@@ -392,6 +435,8 @@ mod tests {
             "snapshot --cdp=wss://other.example",
             "open https://example.com --config=elsewhere.json",
             "snapshot --idle-timeout 0",
+            "--input-mode human close",
+            "upgrade",
             "wait --download ./result.csv",
             "--json wait --download=./result.csv",
             "click @e1 --download-path ./files",

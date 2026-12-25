@@ -9,10 +9,12 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures_util::TryStreamExt;
+use sha2::{Digest, Sha256};
 use silicon_browser_shared::{
-    AccessList, Identity, IdentityKind, LiveLink, Money, Profile, ProfileCreate, ProfileEnd, ProfileStatus,
-    ProfileUpdate, ProxyLocation, Recording, RecordingFilter, RecordingStatus, Session, SessionCreate, SessionEnd,
-    SessionStatus, SessionTtl, Usage, UsageCost, UsageFilter, UsageTotal, Validate,
+    AccessList, Identity, IdentityKind, LiveLink, Money, PageLanguage, Profile, ProfileCreate, ProfileEnd,
+    ProfileStatus, ProfileUpdate, ProxyLocation, Recording, RecordingFilter, RecordingStatus, Session, SessionCreate,
+    SessionEnd, SessionStatus, SessionTtl, Usage, UsageCost, UsageFilter, UsageTotal, Validate,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
 use sqlx::{Row, SqlitePool};
@@ -21,7 +23,9 @@ use uuid::Uuid;
 
 use crate::crypto::SecretBox;
 use crate::decimal::decimal_to_millionths;
+use crate::language::{LanguageTarget, needs_keeper};
 
+mod account_access;
 pub mod account_uuids;
 mod connection;
 // Retired IAM migration source is retained in store/public_identifiers*.rs, outside the compiled API.
@@ -49,6 +53,10 @@ pub enum StoreError {
     NotFound { kind: &'static str, id: String },
     #[error("not allowed to access {kind} {id}")]
     Forbidden { kind: &'static str, id: String },
+    #[error("the same create request is still running")]
+    CreateInProgress,
+    #[error("the idempotency key belongs to a different request")]
+    CreateKeyReused,
     #[error("profile {profile_id} is retired")]
     ProfileRetired { profile_id: String },
     #[error("profile {profile_id} is in use by {actor_id} until {expires_at}")]
@@ -493,11 +501,24 @@ impl Store {
     /// Reserve a stable local profile id before provisioning the upstream
     /// profile. The temporary provider values are never returned by an HTTP
     /// handler; callers must either activate or fail this reservation.
+    #[cfg(test)]
     pub async fn reserve_profile(
         &self,
         org_id: &str,
         owner: &Identity,
         request: &ProfileCreate,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Profile> {
+        self.reserve_profile_once(org_id, owner, request, None, now).await
+    }
+
+    /// Reserve before asking the provider. A `key` makes repeating the request safe.
+    pub async fn reserve_profile_once(
+        &self,
+        org_id: &str,
+        owner: &Identity,
+        request: &ProfileCreate,
+        key: Option<&CreateKey>,
         now: DateTime<Utc>,
     ) -> StoreResult<Profile> {
         request.validate().map_err(invalid)?;
@@ -513,6 +534,8 @@ impl Store {
         let id = Uuid::now_v7().to_string();
         let pending = format!("pending-{id}");
         let access = request.access.normalized_with_owner(&owner.id).map_err(invalid)?;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        remember_create(&mut transaction, &owner.id, "profile", key, &id, now).await?;
         sqlx::query(
             "INSERT INTO profiles \
              (id, org_id, name, provider_profile_id, fingerprint, location, access_json, owner_id, status, created_at) \
@@ -527,10 +550,40 @@ impl Store {
         .bind(serde_json::to_string(&access).map_err(corrupt_json)?)
         .bind(&owner.id)
         .bind(timestamp(now))
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
         .map_err(map_profile_write)?;
+        transaction.commit().await?;
         self.profile_unchecked(org_id, &id).await
+    }
+
+    /// What an earlier request with this key created, if it is still remembered.
+    pub async fn created_before(&self, actor: &str, kind: &str, key: &CreateKey) -> StoreResult<Option<String>> {
+        let row = sqlx::query(
+            "SELECT request_digest, resource_id FROM create_keys WHERE actor_id = ? AND kind = ? AND key_digest = ?",
+        )
+        .bind(actor)
+        .bind(kind)
+        .bind(&key.key_digest)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        if row.try_get::<&str, _>("request_digest")? != key.request_digest {
+            return Err(StoreError::CreateKeyReused);
+        }
+        let id: String = row.try_get("resource_id")?;
+        let status: String = sqlx::query_scalar(if kind == "profile" {
+            "SELECT status FROM profiles WHERE id = ?"
+        } else {
+            "SELECT status FROM sessions WHERE id = ?"
+        })
+        .bind(&id)
+        .fetch_one(&self.pool)
+        .await?;
+        if matches!(status.as_str(), "provisioning" | "starting") {
+            return Err(StoreError::CreateInProgress);
+        }
+        Ok(Some(id))
     }
 
     /// Complete exactly one profile reservation with the upstream identity.
@@ -602,6 +655,7 @@ impl Store {
             let row = self.profile_row(org_id, profile_id).await?;
             return Err(StoreError::SessionState { session_id: profile_id.into(), status: row.status });
         }
+        forget_create(&mut *self.pool.acquire().await?, profile_id).await?;
         self.profile_unchecked(org_id, profile_id).await
     }
 
@@ -649,20 +703,47 @@ impl Store {
     }
 
     pub async fn profiles(&self, org_id: &str, viewer: &Identity) -> StoreResult<Vec<Profile>> {
-        let rows = sqlx::query(
-            "SELECT * FROM profiles WHERE org_id = ? AND status <> 'provisioning' ORDER BY created_at DESC",
+        Ok(self.profiles_page(org_id, viewer, &Page::default()).await?.items)
+    }
+
+    pub async fn profiles_page(&self, org_id: &str, viewer: &Identity, page: &Page) -> StoreResult<Listed<Profile>> {
+        let mut rows = sqlx::query(
+            "SELECT * FROM profiles WHERE org_id = ?1 AND status <> 'provisioning' \
+             AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id > ?3)) \
+             AND (?5 OR EXISTS (SELECT 1 FROM json_each(?4) AS viewer \
+                    WHERE instr(access_json, '\"@' || viewer.value || '\"'))) \
+             ORDER BY created_at DESC, id",
         )
         .bind(org_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut profiles = Vec::new();
-        for row in rows {
+        .bind(page.after.as_ref().map(|position| timestamp(position.at)))
+        .bind(page.after.as_ref().map(|position| position.id.clone()))
+        .bind(viewer_ids(viewer)?)
+        // Tags are outside what the query understands, so it must not narrow anything then.
+        .bind(!viewer.tags.is_empty())
+        .fetch(&self.pool);
+        let mut visible = Vec::new();
+        let mut more = false;
+        while let Some(row) = rows.try_next().await? {
             let db = DbProfile::from_row(&row)?;
             if db.access()?.allows(viewer) {
-                profiles.push(self.map_profile(db).await?);
+                if page.is_full(visible.len()) {
+                    more = true;
+                    break;
+                }
+                visible.push(db);
             }
         }
-        Ok(profiles)
+        // Finish reading before the lookups below need a connection of their own.
+        drop(rows);
+        let mut items = Vec::with_capacity(visible.len());
+        for db in visible {
+            items.push(self.map_profile(db).await?);
+        }
+        let next = items
+            .last()
+            .filter(|_| more)
+            .map(|profile: &Profile| Position { at: profile.created_at, id: profile.id.clone() });
+        Ok(Listed { items, next })
     }
 
     pub async fn profile(&self, org_id: &str, viewer: &Identity, profile_id: &str) -> StoreResult<Profile> {
@@ -801,12 +882,14 @@ impl Store {
             .fetch_one(&self.pool)
             .await?;
         let access = row.access()?;
+        let access_grants = self.account_access_grants(&row.org_id, &access, &row.owner_id).await?;
         Ok(Profile {
             id: row.id,
             name: row.name,
             fingerprint: row.fingerprint,
             location: proxy_location(row.location),
             access,
+            access_grants,
             owner_id: row.owner_id,
             sessions_run: nonnegative(sessions_run, "profile.sessions_run")?,
             status: match row.status.as_str() {
@@ -823,6 +906,7 @@ impl Store {
 
 struct DbProfile {
     id: String,
+    org_id: String,
     provider_profile_id: String,
     name: String,
     fingerprint: String,
@@ -839,6 +923,7 @@ impl DbProfile {
     fn from_row(row: &SqliteRow) -> StoreResult<Self> {
         Ok(Self {
             id: row.try_get("id")?,
+            org_id: row.try_get("org_id")?,
             provider_profile_id: row.try_get("provider_profile_id")?,
             name: row.try_get("name")?,
             fingerprint: row.try_get("fingerprint")?,
@@ -859,11 +944,24 @@ impl DbProfile {
 
 impl Store {
     /// Atomically reserves the one live slot for a profile before a provider is called.
+    #[cfg(test)]
     pub async fn reserve_session(
         &self,
         org_id: &str,
         initiator: &Identity,
         request: &SessionCreate,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Session> {
+        self.reserve_session_once(org_id, initiator, request, None, now).await
+    }
+
+    /// Reserve before asking the provider. A `key` makes repeating the request safe.
+    pub async fn reserve_session_once(
+        &self,
+        org_id: &str,
+        initiator: &Identity,
+        request: &SessionCreate,
+        key: Option<&CreateKey>,
         now: DateTime<Utc>,
     ) -> StoreResult<Session> {
         request.validate().map_err(invalid)?;
@@ -878,6 +976,7 @@ impl Store {
 
         let id = Uuid::now_v7().to_string();
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        remember_create(&mut transaction, &initiator.id, "session", key, &id, now).await?;
         if let Some(profile_id) = &request.profile_id {
             let row = sqlx::query("SELECT status, access_json FROM profiles WHERE org_id = ? AND id = ?")
                 .bind(org_id)
@@ -901,8 +1000,8 @@ impl Store {
         let expires_at = now + ChronoDuration::seconds(request.ttl.seconds());
         let insert = sqlx::query(
             "INSERT INTO sessions \
-             (id, org_id, profile_id, started_by, started_by_kind, name, description, status, started_at, expires_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?)",
+             (id, org_id, profile_id, started_by, started_by_kind, name, description, status, started_at, expires_at, language) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)",
         )
         .bind(&id)
         .bind(org_id)
@@ -913,6 +1012,7 @@ impl Store {
         .bind(request.description.trim())
         .bind(timestamp(now))
         .bind(timestamp(expires_at))
+        .bind(request.language.clone().unwrap_or_default().as_str())
         .execute(&mut *transaction)
         .await;
         if let Err(error) = insert {
@@ -960,38 +1060,55 @@ impl Store {
     }
 
     pub async fn sessions(&self, org_id: &str, viewer: &Identity) -> StoreResult<Vec<Session>> {
-        Ok(self.visible_sessions_with_usage(org_id, viewer).await?.into_iter().map(|(session, _)| session).collect())
+        Ok(self.sessions_page(org_id, viewer, &Page::default(), |_| true).await?.items)
     }
 
-    /// Two snapshot-consistent reads replace per-session identity, participant,
-    /// and billing lookups when a dashboard lists a growing session history.
-    async fn visible_sessions_with_usage(&self, org_id: &str, viewer: &Identity) -> StoreResult<Vec<(Session, Usage)>> {
-        let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query(
-            "SELECT s.*, p.location AS profile_location, p.access_json, u.* FROM sessions s \
+    pub async fn sessions_page(
+        &self,
+        org_id: &str,
+        viewer: &Identity,
+        page: &Page,
+        keep: impl Fn(&Session) -> bool + Send + Sync,
+    ) -> StoreResult<Listed<Session>> {
+        let listed = self.visible_sessions(org_id, viewer, page, |session, _| keep(session)).await?;
+        Ok(listed.map(|(session, _)| session))
+    }
+
+    /// One query reads the sessions a viewer may see, newest first, and stops at the end of the
+    /// page. The query only narrows the rows: the access list still decides about each of them.
+    async fn visible_sessions(
+        &self,
+        org_id: &str,
+        viewer: &Identity,
+        page: &Page,
+        keep: impl Fn(&Session, &Usage) -> bool + Send + Sync,
+    ) -> StoreResult<Listed<(Session, Usage)>> {
+        let mut rows = sqlx::query(
+            "SELECT s.*, p.location AS profile_location, p.access_json, u.*, \
+               (SELECT json_group_array(actor_id) FROM \
+                 (SELECT actor_id FROM session_participants WHERE session_id = s.id \
+                  GROUP BY actor_id ORDER BY MIN(first_seen_at), actor_id)) AS participants_json \
+             FROM sessions s \
              LEFT JOIN profiles p ON p.id = s.profile_id AND p.org_id = s.org_id \
-             JOIN usage u ON u.session_id = s.id WHERE s.org_id = ? ORDER BY s.started_at DESC, s.id",
+             JOIN usage u ON u.session_id = s.id \
+             WHERE s.org_id = ?1 AND (?2 IS NULL OR s.started_at < ?2 OR (s.started_at = ?2 AND s.id > ?3)) \
+             AND (?5 OR s.id IN (SELECT session_id FROM session_participants \
+                    WHERE actor_id IN (SELECT value FROM json_each(?4))) \
+                 OR s.profile_id IN (SELECT shared.id FROM profiles shared, json_each(?4) AS viewer \
+                    WHERE instr(shared.access_json, '\"@' || viewer.value || '\"'))) \
+             ORDER BY s.started_at DESC, s.id",
         )
         .bind(org_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        let participants = sqlx::query(
-            "SELECT sp.session_id, sp.actor_id, MIN(sp.first_seen_at) AS first_seen FROM session_participants sp \
-             JOIN sessions s ON s.id = sp.session_id WHERE s.org_id = ? \
-             GROUP BY sp.session_id, sp.actor_id ORDER BY first_seen, sp.actor_id",
-        )
-        .bind(org_id)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        let mut actors: HashMap<String, Vec<String>> = HashMap::new();
-        for participant in participants {
-            actors.entry(participant.try_get("session_id")?).or_default().push(participant.try_get("actor_id")?);
-        }
-        let mut visible = Vec::new();
-        for row in rows {
+        .bind(page.after.as_ref().map(|position| timestamp(position.at)))
+        .bind(page.after.as_ref().map(|position| position.id.clone()))
+        .bind(viewer_ids(viewer)?)
+        .bind(!viewer.tags.is_empty())
+        .fetch(&self.pool);
+        let mut items: Vec<(Session, Usage)> = Vec::new();
+        while let Some(row) = rows.try_next().await? {
             let session = DbSession::from_row(&row)?;
-            let participant_ids = actors.remove(&session.id).unwrap_or_default();
+            let participant_ids: Vec<String> =
+                serde_json::from_str(row.try_get("participants_json")?).map_err(corrupt_json)?;
             let participant = viewer.principal_ids().any(|id| participant_ids.iter().any(|actor| actor == id));
             let allowed = participant
                 || row
@@ -999,12 +1116,20 @@ impl Store {
                     .map(|json| serde_json::from_str::<AccessList>(json).map_err(corrupt_json))
                     .transpose()?
                     .is_some_and(|access| access.allows(viewer));
-            if allowed {
-                let usage = map_usage(&row, participant_ids.clone())?;
-                visible.push((map_session_model(session, participant_ids, &usage)?, usage));
+            if !allowed {
+                continue;
+            }
+            let usage = map_usage(&row, participant_ids.clone())?;
+            let session = map_session_model(session, participant_ids, &usage)?;
+            if keep(&session, &usage) {
+                if page.is_full(items.len()) {
+                    let next = items.last().map(|(session, _)| session_position(session));
+                    return Ok(Listed { items, next });
+                }
+                items.push((session, usage));
             }
         }
-        Ok(visible)
+        Ok(Listed { items, next: None })
     }
 
     pub async fn session(&self, org_id: &str, viewer: &Identity, session_id: &str) -> StoreResult<Session> {
@@ -1013,6 +1138,36 @@ impl Store {
             return Err(not_found("session", session_id));
         }
         self.map_session(row).await
+    }
+
+    /// Live browsers whose pages need a language the browser would not choose by itself.
+    pub async fn language_targets(&self, secrets: &SecretBox, now: DateTime<Utc>) -> StoreResult<Vec<LanguageTarget>> {
+        let rows = sqlx::query(
+            "SELECT s.org_id, s.id, s.language, s.expires_at, s.provider_cdp_url_enc, p.location AS profile_location \
+             FROM sessions s LEFT JOIN profiles p ON p.id = s.profile_id \
+             WHERE s.status = 'active' AND s.expires_at > ? AND s.language IS NOT NULL \
+             AND s.provider_cdp_url_enc IS NOT NULL",
+        )
+        .bind(timestamp(now))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut targets = Vec::new();
+        for row in rows {
+            let language: PageLanguage = row.try_get::<&str, _>("language")?.parse().map_err(invalid)?;
+            if !needs_keeper(&language, row.try_get("profile_location")?) {
+                continue;
+            }
+            let session_id: String = row.try_get("id")?;
+            let context = session_secret_context(row.try_get("org_id")?, &session_id, "provider-cdp-url");
+            // One unreadable record must not cost every other session its language.
+            let Ok(cdp_url) = secrets.open_for(&context, row.try_get("provider_cdp_url_enc")?) else {
+                tracing::error!(%session_id, "could not read the browser connection for its page language");
+                continue;
+            };
+            let expires_at = parse_timestamp(row.try_get("expires_at")?, "session.expires_at")?;
+            targets.push(LanguageTarget { session_id, cdp_url, language, expires_at });
+        }
+        Ok(targets)
     }
 
     pub async fn activate_session(
@@ -1192,6 +1347,7 @@ impl Store {
                 .bind(session_id)
                 .execute(&mut *transaction)
                 .await?;
+            forget_create(&mut transaction, session_id).await?;
         }
         transaction.commit().await?;
         self.session_unchecked(org_id, session_id).await
@@ -1774,6 +1930,7 @@ fn map_session_model(row: DbSession, participant_ids: Vec<String>, usage: &Usage
         incognito: row.profile_id.is_none(),
         profile_id: row.profile_id,
         location: row.profile_location.map(proxy_location),
+        language: row.language.map(|value| value.parse()).transpose().map_err(invalid)?,
         name: row.name,
         description: row.description,
         status,
@@ -1850,6 +2007,7 @@ struct DbSession {
     ended_at: Option<String>,
     end_note: Option<String>,
     profile_location: Option<String>,
+    language: Option<String>,
 }
 
 impl DbSession {
@@ -1866,6 +2024,7 @@ impl DbSession {
             ended_at: row.try_get("ended_at")?,
             end_note: row.try_get("end_note")?,
             profile_location: row.try_get("profile_location")?,
+            language: row.try_get("language")?,
         })
     }
 
@@ -1987,6 +2146,106 @@ fn proxy_location(code: String) -> ProxyLocation {
 
 fn same_principal(left: &str, right: &str) -> bool {
     left.trim().trim_start_matches('@') == right.trim().trim_start_matches('@')
+}
+
+/// Part of a list which is ordered by time, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Page {
+    /// Everything, when absent.
+    pub limit: Option<usize>,
+    pub after: Option<Position>,
+}
+
+impl Page {
+    fn is_full(&self, items: usize) -> bool {
+        self.limit.is_some_and(|limit| items >= limit)
+    }
+}
+
+/// The place of one item in such a list. It stays valid when that item disappears.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Position {
+    pub at: DateTime<Utc>,
+    pub id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Listed<T> {
+    pub items: Vec<T>,
+    /// Where the next page starts, if there is one.
+    pub next: Option<Position>,
+}
+
+impl<T> Listed<T> {
+    fn map<U>(self, map: impl FnMut(T) -> U) -> Listed<U> {
+        Listed { items: self.items.into_iter().map(map).collect(), next: self.next }
+    }
+}
+
+fn session_position(session: &Session) -> Position {
+    Position { at: session.started_at, id: session.id.clone() }
+}
+
+fn viewer_ids(viewer: &Identity) -> StoreResult<String> {
+    serde_json::to_string(&viewer.principal_ids().collect::<Vec<_>>()).map_err(corrupt_json)
+}
+
+/// A create request and the key which makes repeating it safe.
+#[derive(Clone, Debug)]
+pub struct CreateKey {
+    key_digest: String,
+    request_digest: String,
+}
+
+/// Longer than any session can live.
+const CREATE_KEY_LIFETIME: ChronoDuration = ChronoDuration::hours(24);
+
+impl CreateKey {
+    pub fn new(key: &str, request: &impl serde::Serialize) -> StoreResult<Self> {
+        let digest = |value: &[u8]| hex::encode(Sha256::digest(value));
+        Ok(Self {
+            key_digest: digest(key.as_bytes()),
+            request_digest: digest(&serde_json::to_vec(request).map_err(corrupt_json)?),
+        })
+    }
+}
+
+async fn remember_create(
+    connection: &mut sqlx::SqliteConnection,
+    actor: &str,
+    kind: &str,
+    key: Option<&CreateKey>,
+    resource_id: &str,
+    now: DateTime<Utc>,
+) -> StoreResult<()> {
+    let Some(key) = key else { return Ok(()) };
+    sqlx::query("DELETE FROM create_keys WHERE created_at < ?")
+        .bind(timestamp(now - CREATE_KEY_LIFETIME))
+        .execute(&mut *connection)
+        .await?;
+    let insert = sqlx::query(
+        "INSERT INTO create_keys (actor_id, kind, key_digest, request_digest, resource_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(actor)
+    .bind(kind)
+    .bind(&key.key_digest)
+    .bind(&key.request_digest)
+    .bind(resource_id)
+    .bind(timestamp(now))
+    .execute(&mut *connection)
+    .await;
+    match insert {
+        // The same request arrived twice at once and the other one was first.
+        Err(error) if is_unique_violation(&error) => Err(StoreError::CreateInProgress),
+        other => Ok(other.map(|_| ())?),
+    }
+}
+
+/// Definite failures are forgotten, so that the same key can try again.
+async fn forget_create(connection: &mut sqlx::SqliteConnection, resource_id: &str) -> StoreResult<()> {
+    sqlx::query("DELETE FROM create_keys WHERE resource_id = ?").bind(resource_id).execute(connection).await?;
+    Ok(())
 }
 
 fn timestamp(value: DateTime<Utc>) -> String {
@@ -3346,15 +3605,38 @@ impl Store {
         filter: Option<&RecordingFilter>,
         secrets: &SecretBox,
     ) -> StoreResult<Vec<Recording>> {
-        let sessions = self.sessions(org_id, viewer).await?;
-        let mut recordings = Vec::with_capacity(sessions.len());
-        for session in sessions {
-            let recording = self.recording_unchecked(org_id, &session.id, Some(secrets)).await?;
-            if filter.is_none_or(|filter| filter.matches(&recording, viewer)) {
-                recordings.push(recording);
+        Ok(self.recordings_page(org_id, viewer, filter, secrets, &Page::default()).await?.items)
+    }
+
+    pub async fn recordings_page(
+        &self,
+        org_id: &str,
+        viewer: &Identity,
+        filter: Option<&RecordingFilter>,
+        secrets: &SecretBox,
+        page: &Page,
+    ) -> StoreResult<Listed<Recording>> {
+        let mut items = Vec::new();
+        let mut from = page.clone();
+        let mut last = None;
+        // A filter may drop recordings, so read on until the page is full or nothing is left.
+        loop {
+            let sessions = self.sessions_page(org_id, viewer, &from, |_| true).await?;
+            for session in &sessions.items {
+                let recording = self.recording_unchecked(org_id, &session.id, Some(secrets)).await?;
+                if filter.is_none_or(|filter| filter.matches(&recording, viewer)) {
+                    if page.is_full(items.len()) {
+                        return Ok(Listed { items, next: last });
+                    }
+                    items.push(recording);
+                    last = Some(session_position(session));
+                }
+            }
+            match sessions.next {
+                Some(next) => from.after = Some(next),
+                None => return Ok(Listed { items, next: None }),
             }
         }
-        Ok(recordings)
     }
 
     pub async fn trash_recording(
@@ -3670,14 +3952,18 @@ impl Store {
         viewer: &Identity,
         filter: Option<&UsageFilter>,
     ) -> StoreResult<Vec<Usage>> {
-        let sessions = self.visible_sessions_with_usage(org_id, viewer).await?;
-        let mut result = Vec::with_capacity(sessions.len());
-        for (_, usage) in sessions {
-            if filter.is_none_or(|filter| filter.matches(&usage)) {
-                result.push(usage);
-            }
-        }
-        Ok(result)
+        Ok(self.usage_page(org_id, viewer, filter, &Page::default()).await?.items)
+    }
+
+    pub async fn usage_page(
+        &self,
+        org_id: &str,
+        viewer: &Identity,
+        filter: Option<&UsageFilter>,
+        page: &Page,
+    ) -> StoreResult<Listed<Usage>> {
+        let keep = |_: &Session, usage: &Usage| filter.is_none_or(|filter| filter.matches(usage));
+        Ok(self.visible_sessions(org_id, viewer, page, keep).await?.map(|(_, usage)| usage))
     }
 
     pub async fn usage_total(

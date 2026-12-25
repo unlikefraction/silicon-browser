@@ -6,20 +6,27 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::validation::{bounded, collection_len, identifier, required};
-use crate::{AccessList, ApiError, IdentityId, ProfileId, SessionId, Validate, ValidationError};
+use crate::{AccessList, ApiError, IdentityId, PageLanguage, ProfileId, SessionId, Validate, ValidationError};
 
+/// A person (`carbon`) or an AI agent (`silicon`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IdentityKind {
     Carbon,
     Silicon,
 }
 
+/// The account a request acts for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Identity {
+    /// Permanent account UUID. Store this one.
     pub id: IdentityId,
+    /// Current public ID, such as `c:alice` or `si:scout`. It can change.
     pub name: String,
     pub kind: IdentityKind,
+    /// Unused by Silicon Accounts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Additional identifiers verified by the identity authority for this same
@@ -47,13 +54,17 @@ impl Validate for Identity {
     }
 }
 
+/// The Silicon Accounts app this API belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AccountsInfo {
+    /// Ask Accounts for a token for this app.
     pub app_id: String,
 }
 
 /// Exchanges a Silicon Accounts short-lived token (SLT) for browser OAuth-style tokens.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AuthExchangeRequest {
     #[serde(alias = "token")]
@@ -74,6 +85,7 @@ impl Validate for AuthExchangeRequest {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AuthRefreshRequest {
     pub refresh_token: String,
@@ -94,11 +106,16 @@ impl Validate for AuthRefreshRequest {
 
 /// Tokens returned by Silicon Accounts. Callers must persist these owner-only and atomically.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AuthSession {
+    /// Send it as `Authorization: Bearer …`. Lives at most 30 minutes.
     pub access_token: String,
+    /// Works once. Save the new one before using it.
     pub refresh_token: String,
+    /// When the access token stops working.
     pub expires_at: DateTime<Utc>,
     pub identity: Identity,
+    /// What this server offers right now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<String>,
 }
@@ -149,10 +166,15 @@ fn opaque_auth_token(value: &str, prefix: &'static str, field: &'static str) -> 
     Ok(())
 }
 
+/// Where websites see the browser.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProxyLocation {
+    /// Two letters. Use it when creating a profile.
     pub code: String,
+    /// Name to show.
     pub name: String,
+    /// ISO country code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub country: Option<String>,
 }
@@ -164,36 +186,70 @@ impl Validate for ProxyLocation {
     }
 }
 
+/// A retired profile cannot start sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileStatus {
     Active,
     Retired,
 }
 
+/// Display metadata for one exact profile ACL selector; labels never grant access.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AccessGrant {
+    /// `@` followed by the account UUID, or by its public ID while the grant is pending.
+    pub selector: String,
+    /// Public ID to show, when known.
+    pub id: Option<String>,
+    /// No account with this ID has used Browser yet. A pending grant gives no access.
+    pub pending: bool,
+}
+
+/// A browser that remembers: its sign-ins, cookies and location stay between sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Profile {
+    /// Permanent ID.
     pub id: ProfileId,
+    /// Name to show.
     pub name: String,
+    /// Stable identifier of this browser identity.
     pub fingerprint: String,
+    /// Fixed when the profile is created.
     pub location: ProxyLocation,
+    /// Who may use it. Always includes the owner.
     pub access: AccessList,
+    /// The same grants with a name to show for each.
+    #[serde(default)]
+    pub access_grants: Vec<AccessGrant>,
+    /// Only the owner can change or retire it.
     pub owner_id: IdentityId,
+    /// Sessions started with it so far.
     pub sessions_run: u64,
     pub status: ProfileStatus,
     pub created_at: DateTime<Utc>,
+    /// When it was retired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+    /// Why it was retired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProfileCreate {
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 100)))]
     pub name: String,
+    /// A code from the list of locations. It cannot be changed later.
+    #[cfg_attr(feature = "schema", schemars(regex(pattern = "^[A-Za-z]{2}$")))]
     pub location: String,
+    /// Who else may use the profile, as `c:` or `si:` IDs. You always may.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(length(max = 256)))]
     pub access: AccessList,
 }
 
@@ -210,12 +266,17 @@ impl Validate for ProfileCreate {
     }
 }
 
+/// Send at least one of the two.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProfileUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 100)))]
     pub name: Option<String>,
+    /// Replaces the whole list. The owner always stays on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(max = 256)))]
     pub access: Option<AccessList>,
 }
 
@@ -235,8 +296,11 @@ impl Validate for ProfileUpdate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ProfileEnd {
+    /// Why it is no longer needed.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 4000)))]
     pub note: String,
 }
 
@@ -248,6 +312,7 @@ impl Validate for ProfileEnd {
 
 /// The only session TTLs accepted by Silicon Browser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum SessionTtl {
     #[serde(rename = "15m")]
     Minutes15,
@@ -308,7 +373,9 @@ impl FromStr for SessionTtl {
     }
 }
 
+/// `expired` means that its time ran out before anyone ended it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SessionStatus {
     Active,
@@ -316,27 +383,44 @@ pub enum SessionStatus {
     Expired,
 }
 
+/// One running or finished browser.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Session {
+    /// Permanent ID.
     pub id: SessionId,
+    /// Absent for an incognito session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<ProfileId>,
+    /// Started empty, and forgets everything when it ends.
     pub incognito: bool,
+    /// Absent for an incognito session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<ProxyLocation>,
+    /// Language websites are asked for. Absent on sessions from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<PageLanguage>,
+    /// What it is for, in a few words.
     pub name: String,
+    /// What it is for, in detail.
     pub description: String,
     pub status: SessionStatus,
+    /// Who started it.
     pub initiator_id: IdentityId,
+    /// Everyone who started, watched or used it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participant_ids: Vec<IdentityId>,
+    /// How long it could run.
     pub ttl: SessionTtl,
     pub started_at: DateTime<Utc>,
+    /// When it ends by itself.
     pub expires_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+    /// What came out of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_note: Option<String>,
+    /// Measured while it runs, final once it has ended.
     pub usage: UsageTotal,
 }
 
@@ -355,16 +439,28 @@ impl Session {
     }
 }
 
+/// Send either `profile_id` or `"incognito": true`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SessionCreate {
+    /// Start with this profile. A profile runs one session at a time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<ProfileId>,
+    /// Start empty and forget everything at the end.
     #[serde(default)]
     pub incognito: bool,
+    /// What it is for, in a few words.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 120)))]
     pub name: String,
+    /// What it is for, in detail.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 2000)))]
     pub description: String,
+    /// The browser ends by itself after this long. It cannot be extended.
     pub ttl: SessionTtl,
+    /// Language websites are asked for. English wherever the browser is, unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<PageLanguage>,
 }
 
 impl SessionCreate {
@@ -380,11 +476,19 @@ impl SessionCreate {
             name: name.into(),
             description: description.into(),
             ttl,
+            language: None,
         }
     }
 
     pub fn incognito(name: impl Into<String>, description: impl Into<String>, ttl: SessionTtl) -> Self {
-        Self { profile_id: None, incognito: true, name: name.into(), description: description.into(), ttl }
+        Self {
+            profile_id: None,
+            incognito: true,
+            name: name.into(),
+            description: description.into(),
+            ttl,
+            language: None,
+        }
     }
 }
 
@@ -406,8 +510,11 @@ impl Validate for SessionCreate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SessionEnd {
+    /// What came out of it.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 4000)))]
     pub note: String,
 }
 
@@ -418,9 +525,12 @@ impl Validate for SessionEnd {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LiveLink {
     pub session_id: SessionId,
+    /// Where to watch. From `live`: a page of the Browser website, for people. From `live/redeem`: the view itself, for an iframe.
     pub url: String,
+    /// When the session ends.
     pub expires_at: DateTime<Utc>,
 }
 
@@ -436,8 +546,11 @@ impl Validate for LiveLink {
 /// The grant remains explicit so opening a link never places it in an HTTP URL,
 /// browser history, or intermediary access log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LiveRedeemRequest {
+    /// Everything after `#grant=` in the link.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 65536)))]
     pub grant: String,
 }
 
@@ -454,7 +567,9 @@ impl Validate for LiveRedeemRequest {
     }
 }
 
+/// `pending` until the video is ready, some time after the session has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RecordingStatus {
     Pending,
@@ -463,26 +578,34 @@ pub enum RecordingStatus {
     Failed,
 }
 
+/// The video of one session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Recording {
     pub session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<ProfileId>,
+    /// It was an incognito session.
     pub incognito: bool,
+    /// Name of the session.
     pub session_name: String,
+    /// Description of the session.
     pub session_description: String,
+    /// Who started the session. Only they can trash it.
     pub owner_id: IdentityId,
     /// Identities that participated in the source session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub participant_ids: Vec<IdentityId>,
     /// Actual path returned by Briefcase; empty until a verified video receipt exists.
     pub briefcase_path: String,
+    /// Link to the video while it is available. Treat it as private.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub briefcase_link: Option<String>,
     /// Stable non-secret delivery diagnostic, when an artifact is waiting or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_error: Option<String>,
     pub duration_seconds: u64,
+    /// 0 when unknown.
     pub size_bytes: u64,
     pub status: RecordingStatus,
     pub created_at: DateTime<Utc>,
@@ -507,7 +630,9 @@ impl Recording {
     }
 }
 
+/// Exact money: 1.25 USD is `{"currency":"USD","micros":1250000}`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Money {
     /// ISO currency code. Empty is permitted only for a zero, not-yet-priced value.
     pub currency: String,
@@ -516,7 +641,9 @@ pub struct Money {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UsageCost {
+    /// Browser time.
     pub browser: Money,
     pub proxy_in: Money,
     pub proxy_out: Money,
@@ -529,7 +656,9 @@ pub struct UsageCost {
 /// Current shared browser-account capacity. This is not an organization's
 /// allocation, remaining capacity, or a count of anyone's active sessions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UsageLimits {
+    /// Browsers which can run at once, shared by everyone.
     pub concurrent_browser_limit: u64,
     /// Account-reported rate limit; no interval is implied by this value.
     #[serde(default)]
@@ -538,8 +667,11 @@ pub struct UsageLimits {
     pub checked_at: DateTime<Utc>,
 }
 
+/// What one session used.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UsageTotal {
+    /// How many sessions this counts.
     pub sessions: u64,
     pub browser_seconds: u64,
     pub proxy_bytes_in: u64,
@@ -573,10 +705,13 @@ impl UsageTotal {
     }
 }
 
+/// What one session used and cost.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Usage {
     pub session_id: SessionId,
     pub started_at: DateTime<Utc>,
+    /// Everyone who took part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub principal_ids: Vec<IdentityId>,
     pub browser_seconds: u64,
@@ -595,6 +730,7 @@ impl Usage {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SearchType {
     #[default]
@@ -604,30 +740,50 @@ pub enum SearchType {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SearchRequest {
+    /// What to look for.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 16384)))]
     pub query: String,
+    /// Only `web` is supported yet. The others answer `provider_unsupported`.
     #[serde(default, rename = "type")]
     pub search_type: SearchType,
+    /// Only these hostnames.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(length(max = 100)))]
     pub include_domains: Vec<String>,
+    /// Never these hostnames.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(length(max = 100)))]
     pub exclude_domains: Vec<String>,
+    /// Country to search from, such as `US`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 256)))]
     pub location: Option<String>,
+    /// Language of the results, such as `en`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 256)))]
     pub language: Option<String>,
+    /// Only results this recent. Not together with `after` or `before`. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1)))]
     pub recency_minutes: Option<u64>,
+    /// Only results from this day on, as `YYYY-MM-DD`. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<NaiveDate>,
+    /// Only results up to this day, as `YYYY-MM-DD`. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<NaiveDate>,
+    /// Only with `"type": "research"`. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pub_year_min: Option<i32>,
+    /// Only with `"type": "research"`. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pub_year_max: Option<i32>,
+    /// Page of results, from 0 to 10.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(range(max = 10)))]
     pub page: u8,
 }
 
@@ -676,6 +832,7 @@ impl Validate for SearchRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SearchResult {
     pub rank: u32,
     pub title: String,
@@ -687,14 +844,17 @@ pub struct SearchResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SearchResponse {
     pub results: Vec<SearchResult>,
     pub page: u8,
+    /// Time spent waiting for a turn.
     #[serde(default)]
     pub queued_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FetchFormat {
     #[default]
@@ -704,22 +864,34 @@ pub enum FetchFormat {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FetchRequest {
+    /// 1 to 1000 absolute `http` or `https` URLs.
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 1000)))]
     pub urls: Vec<String>,
     #[serde(default)]
     pub format: FetchFormat,
+    /// Also list the links on each page.
     #[serde(default)]
     pub links: bool,
+    /// Also list the images on each page.
     #[serde(default)]
     pub image_links: bool,
+    /// Accept a copy at most this old. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_seconds: Option<u64>,
+    /// Give up on a page after this long. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(range(min = 1, max = 110000)))]
     pub timeout_ms: Option<u64>,
+    /// Only the parts matching these CSS selectors. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(length(max = 20)))]
     pub include_selectors: Vec<String>,
+    /// Never the parts matching these CSS selectors. Not supported yet: answers `provider_unsupported`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(length(max = 20)))]
     pub exclude_selectors: Vec<String>,
 }
 
@@ -758,6 +930,7 @@ impl Validate for FetchRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FetchStatus {
     Ok,
@@ -765,25 +938,34 @@ pub enum FetchStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FetchItem {
     pub url: String,
+    /// One page can fail while the others succeed.
     pub status: FetchStatus,
+    /// The page in the format you asked for. Present when `status` is `ok`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Present when asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
+    /// Present when asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_links: Vec<String>,
+    /// Present when `status` is `error`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ApiError>,
+    /// It came from a stored copy.
     #[serde(default)]
     pub cached: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FetchResponse {
     /// One item per requested URL, in caller order.
     pub items: Vec<FetchItem>,
+    /// Time spent waiting for a turn.
     #[serde(default)]
     pub queued_ms: u64,
 }
@@ -1000,6 +1182,7 @@ mod model_tests {
             name: "name".into(),
             description: "description".into(),
             ttl: SessionTtl::Minutes15,
+            language: None,
         };
         assert!(neither.validate().is_err());
 
@@ -1016,6 +1199,7 @@ mod model_tests {
             profile_id: None,
             incognito: true,
             location: None,
+            language: None,
             name: "research".into(),
             description: "test".into(),
             status: SessionStatus::Expired,
@@ -1039,6 +1223,26 @@ mod model_tests {
     }
 
     /// Test group: profile updates cannot be empty and immutable fields are absent.
+    #[test]
+    fn profile_grant_metadata_is_additive_and_preserves_exact_selectors() {
+        let mut profile: Profile = serde_json::from_value(json!({
+            "id":"profile", "name":"Shared", "fingerprint":"fingerprint",
+            "location":{"code":"in","name":"India"}, "access":["@0080c488-a9e9-4c22-aa91-1c7a639f1d7b","@si:future"],
+            "owner_id":"0080c488-a9e9-4c22-aa91-1c7a639f1d7b", "sessions_run":0, "status":"active",
+            "created_at":"2026-10-15T00:00:00Z"
+        }))
+        .unwrap();
+        assert!(profile.access_grants.is_empty());
+        profile.access_grants = vec![
+            AccessGrant { selector: "@0080c488-a9e9-4c22-aa91-1c7a639f1d7b".into(), id: None, pending: false },
+            AccessGrant { selector: "@si:future".into(), id: Some("si:future".into()), pending: true },
+        ];
+        let wire = serde_json::to_value(&profile).unwrap();
+        assert_eq!(wire["access_grants"][0]["id"], serde_json::Value::Null);
+        assert_eq!(wire["access_grants"][1], json!({"selector":"@si:future","id":"si:future","pending":true}));
+        assert_eq!(serde_json::from_value::<Profile>(wire).unwrap(), profile);
+    }
+
     #[test]
     fn profile_update_requires_a_mutable_field() {
         assert!(ProfileUpdate::default().validate().is_err());
@@ -1293,11 +1497,14 @@ mod model_tests {
 /// A sensitive, direct provider connection. The client controls the browser;
 /// this is not a backend proxy and grants are bounded by the browser's lifetime.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionConnection {
     pub session_id: SessionId,
     /// Immutable requesting caller identity for local controller isolation.
     pub principal_id: String,
+    /// Chrome DevTools Protocol address. Whoever has it controls the browser: treat it as a password.
     pub cdp_url: String,
+    /// When the browser ends.
     pub expires_at: DateTime<Utc>,
 }
 impl std::fmt::Debug for SessionConnection {

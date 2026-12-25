@@ -4,6 +4,7 @@ use std::time::Duration;
 use silicon_browser_backend::auth::AccountsIdentityProvider;
 use silicon_browser_backend::config::Config;
 use silicon_browser_backend::crypto::SecretBox;
+use silicon_browser_backend::language::LanguageKeepers;
 use silicon_browser_backend::providers::{BrowserUseV3, FairSearchPool};
 use silicon_browser_backend::store::Store;
 use silicon_browser_backend::{AppState, production_router, spawn_ttl_reaper};
@@ -69,7 +70,8 @@ async fn run() -> Result<(), String> {
         Arc::new(identity),
         Arc::new(browser),
         search,
-    )?;
+    )?
+    .with_language_keepers(LanguageKeepers::new()?);
     let mut app = production_router(state.clone());
     if let Some(webhook) = webhook {
         app = app.merge(webhook);

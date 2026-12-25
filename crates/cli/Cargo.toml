@@ -18,15 +18,22 @@ path = "src/main.rs"
 silicon-browser.workspace = true
 silicon-browser-shared.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 chrono.workspace = true
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 rpassword = "7"
 dirs = "6"
 fs2 = "0.4"
 uuid.workspace = true
+url = "2"
 sha2 = "0.10"
 libc = "0.2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7", default-features = false, features = ["compat"] }
+webpki-roots = "1"
+soketto = "0.8.1"
+flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
@@ -35,3 +42,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 assert_cmd = "2"
 predicates = "3"
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
