@@ -59,7 +59,7 @@ export default function Developers() {
     <Hero
       tag={<Tag icon={Code2}>Developers</Tag>}
       title="Put a real browser in your app."
-      lede="Start it with one request, show it live in your page, and control it with Playwright. Our own website and command line use the same API."
+      lede="Start it with one request, show it live in your page, and control it with Playwright. Our own website and command line use the same API, and anyone may build on it for free."
       actions={<><ButtonLink href="/docs/api" size="lg">Read the guide</ButtonLink><ButtonLink href="/docs/reference" size="lg" variant="secondary">API reference</ButtonLink></>}
       scene={<div style={{ width: 'min(100%, 620px)' }}><Code title="Start a browser" code={START} copy /></div>}
     />
