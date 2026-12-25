@@ -1,10 +1,9 @@
 import { useState } from 'react';
-import { CirclePlay, MonitorPlay } from 'lucide-react';
+import { MonitorPlay } from 'lucide-react';
 import { Button } from '@teamofsilicons/silicon-ui/button';
 import { ButtonLink } from '@teamofsilicons/silicon-ui/button-link';
 import { CopyButton } from '@teamofsilicons/silicon-ui/copy-button';
 import { useToastStack } from '@teamofsilicons/silicon-ui/toast-stack';
-import { safeHttps } from '@/lib/api';
 import { bytes, cost, date, duration, left, traffic } from '@/lib/format';
 import { recordingStatusMessage } from '@/lib/recordings';
 import type { Session as SessionData } from '@/lib/types';
@@ -13,6 +12,7 @@ import { EndDialog, Facts, Problem, Screen, Section, Status, styles, useNow, use
 import * as resources from '../resources';
 import { paths } from '../router';
 import { useApi, useWorkspace } from '../workspace';
+import { RecordingAction, recordingNote } from './Recordings';
 import { isLive } from './Sessions';
 
 const parent = { label: 'Sessions', href: paths.sessions };
@@ -64,10 +64,11 @@ export function EndSession({ item, open, onOpenChange }: { item: SessionData; op
 
 function Recording({ id }: { id: string }) {
   const { data } = useApi(resources.recordings(), 10_000);
-  const item = data?.items.find(entry => entry.session_id === id), url = safeHttps(item?.briefcase_link);
+  const item = data?.items.find(entry => entry.session_id === id);
   if (!item) return null;
+  const note = recordingStatusMessage(item) || recordingNote(item), action = item.status === 'available' && (!!item.briefcase_link || item.storage === 'archived');
   return <Section title="Recording">
-    {item.status === 'available' && url ? <div><ButtonLink variant="secondary" href={url} target="_blank" rel="noopener noreferrer"><CirclePlay size={16} aria-hidden="true" />Watch recording</ButtonLink></div>
-      : <p className={styles.hint}>{recordingStatusMessage(item) || 'This recording is currently unavailable.'}</p>}
+    {action && <div><RecordingAction item={item} watch="Watch recording" /></div>}
+    {(note || !action) && <p className={styles.hint}>{note || 'This recording is currently unavailable.'}</p>}
   </Section>;
 }

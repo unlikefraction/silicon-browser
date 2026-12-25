@@ -137,6 +137,10 @@ export class Workspace {
   retireProfile = (id: string, note: string) => this.change(async () => {
     await this.api.call(`/profiles/${segment(id)}/end`, 'POST', { note }); this.cache.expire('/profiles');
   });
+  /** Asks for an archived recording. It takes up to two days. */
+  requestRecording = (item: Recording) => this.change(async () => {
+    await this.api.call(`/recordings/${segment(item.session_id)}/request`, 'POST'); this.cache.expire('/recordings');
+  });
   hideRecording = (item: Recording) => this.change(async () => {
     await this.api.call(`/recordings/${segment(item.session_id)}/trash`, 'POST'); this.cache.expire('/recordings');
   });

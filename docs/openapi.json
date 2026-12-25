@@ -599,7 +599,7 @@
         "description": "The video of one session.",
         "properties": {
           "briefcase_link": {
-            "description": "Link to the video while it is available. Treat it as private.",
+            "description": "Link to the video while it can be watched. It works for an hour: read the recording again\nfor a new one. Treat it as private.",
             "type": [
               "string",
               "null"
@@ -647,6 +647,23 @@
             ]
           },
           "purge_at": {
+            "description": "When the video is deleted for good.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ready_until": {
+            "description": "While `storage` is `ready`: when the video goes back to the archive.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_at": {
+            "description": "When the video was last requested from the archive.",
             "format": "date-time",
             "type": [
               "string",
@@ -672,6 +689,17 @@
           },
           "status": {
             "$ref": "#/components/schemas/RecordingStatus"
+          },
+          "storage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecordingStorage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the video is, once it is stored."
           },
           "trashed_at": {
             "format": "date-time",
@@ -704,6 +732,26 @@
           "failed"
         ],
         "type": "string"
+      },
+      "RecordingStorage": {
+        "description": "Where a stored video is. After its first day it moves to an archive, where it has to be\nrequested before anyone can watch it again.",
+        "oneOf": [
+          {
+            "const": "ready",
+            "description": "It can be watched now, until `ready_until`.",
+            "type": "string"
+          },
+          {
+            "const": "archived",
+            "description": "It can be requested.",
+            "type": "string"
+          },
+          {
+            "const": "requested",
+            "description": "It was requested. That takes up to 48 hours.",
+            "type": "string"
+          }
+        ]
       },
       "SearchRequest": {
         "additionalProperties": false,
@@ -2931,11 +2979,14 @@
                         "550e8400-e29b-41d4-a716-446655440000"
                       ],
                       "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                      "purge_at": "2027-06-23T09:00:00Z",
+                      "ready_until": "2026-12-26T09:00:00Z",
                       "session_description": "Collect the December invoices from the supplier portal",
                       "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
                       "session_name": "Download invoices",
                       "size_bytes": 0,
-                      "status": "available"
+                      "status": "available",
+                      "storage": "ready"
                     }
                   ],
                   "next_cursor": "MTc2NjY1NDAwMDAwMH4…"
@@ -3068,11 +3119,14 @@
                       "550e8400-e29b-41d4-a716-446655440000"
                     ],
                     "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "purge_at": "2027-06-23T09:00:00Z",
+                    "ready_until": "2026-12-26T09:00:00Z",
                     "session_description": "Collect the December invoices from the supplier portal",
                     "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
                     "session_name": "Download invoices",
                     "size_bytes": 0,
-                    "status": "available"
+                    "status": "available",
+                    "storage": "ready"
                   }
                 },
                 "schema": {
@@ -3165,6 +3219,153 @@
         ]
       }
     },
+    "/api/v1/recordings/{session_id}/request": {
+      "post": {
+        "description": "A day after its session, a video moves to an archive. This asks for it back, which takes up to 48 hours. Read the recording until `storage` is `ready`: it can then be watched for a week. Asking again changes nothing.",
+        "operationId": "requestRecording",
+        "parameters": [
+          {
+            "description": "",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "data": {
+                    "briefcase_path": "",
+                    "created_at": "2026-12-25T09:00:00Z",
+                    "duration_seconds": 360,
+                    "incognito": false,
+                    "owner_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "participant_ids": [
+                      "550e8400-e29b-41d4-a716-446655440000"
+                    ],
+                    "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "purge_at": "2027-06-23T09:00:00Z",
+                    "requested_at": "2026-12-25T11:00:00Z",
+                    "session_description": "Collect the December invoices from the supplier portal",
+                    "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
+                    "session_name": "Download invoices",
+                    "size_bytes": 0,
+                    "status": "available",
+                    "storage": "requested"
+                  }
+                },
+                "schema": {
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Recording"
+                    }
+                  },
+                  "required": [
+                    "data"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "unauthenticated",
+                    "message": "The access token is missing, wrong, expired or revoked. Renew it and try again.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `unauthenticated`: The access token is missing, wrong, expired or revoked. Renew it and try again."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "forbidden",
+                    "message": "The account may not do this.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `forbidden`: The account may not do this."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "not_found",
+                    "message": "It does not exist, or this account may not see it.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `not_found`: It does not exist, or this account may not see it."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "invalid_state",
+                    "message": "Not possible in its present state, which `details.status` names.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `invalid_state`: Not possible in its present state, which `details.status` names."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "example": {
+                  "error": {
+                    "code": "archive_unavailable",
+                    "message": "The archive did not take the request. Try again in a few minutes.",
+                    "request_id": "01a2ab55-8472-79d3-b5e2-2ada7e29ade2"
+                  }
+                },
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            },
+            "description": "- `archive_unavailable`: The archive did not take the request. Try again in a few minutes.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+          }
+        },
+        "summary": "Request an archived recording",
+        "tags": [
+          "Recordings"
+        ]
+      }
+    },
     "/api/v1/recordings/{session_id}/trash": {
       "post": {
         "description": "Only the person who started the session can. It disappears for everyone.",
@@ -3195,11 +3396,14 @@
                       "550e8400-e29b-41d4-a716-446655440000"
                     ],
                     "profile_id": "01a2ab33-7c26-7fe3-826c-5df812a60a0c",
+                    "purge_at": "2027-06-23T09:00:00Z",
+                    "ready_until": "2026-12-26T09:00:00Z",
                     "session_description": "Collect the December invoices from the supplier portal",
                     "session_id": "01a2ab44-059a-7620-9d6a-ca93830eec87",
                     "session_name": "Download invoices",
                     "size_bytes": 0,
                     "status": "trashed",
+                    "storage": "ready",
                     "trashed_at": "2026-12-25T11:00:00Z"
                   }
                 },

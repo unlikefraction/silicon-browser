@@ -45,6 +45,7 @@ use crate::providers::{
     BrowserProvider, CreateBrowserProfile, FairSearchPool, ProviderBrowserSession, ProviderError, ProviderProfile,
     StartBrowser, UpdateBrowserProfile, proxy_locations as provider_proxy_locations,
 };
+use crate::recordings::RecordingStore;
 use crate::store::{
     CreateKey, FailedSessionFinalization, Listed, Page, Position, ProviderSession, RECORDING_SOURCE_INITIAL_DELAY,
     RecordingSourceClaim, Store, StoreError, UsageSample,
@@ -52,6 +53,7 @@ use crate::store::{
 use crate::url_policy::{has_forbidden_host, is_https_or_loopback_http};
 
 mod login;
+mod recording_storage;
 mod usage_limits;
 
 const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
@@ -90,6 +92,7 @@ pub struct AppState {
     session_locks: SessionLocks,
     usage_limits: usage_limits::UsageLimitsCache,
     language: Option<LanguageKeepers>,
+    recordings: Option<Arc<RecordingStore>>,
 }
 
 impl AppState {
@@ -124,6 +127,7 @@ impl AppState {
             session_locks: SessionLocks::default(),
             usage_limits: usage_limits::UsageLimitsCache::default(),
             language: None,
+            recordings: None,
         })
     }
 
@@ -660,6 +664,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/sessions/{session_id}/connection", get(session_connection))
         .route("/api/v1/recordings", get(list_recordings))
         .route("/api/v1/recordings/{session_id}", get(get_recording))
+        .route("/api/v1/recordings/{session_id}/request", post(recording_storage::request_recording))
         .route("/api/v1/recordings/{session_id}/trash", post(trash_recording))
         .route("/api/v1/usage/limits", get(usage_limits::get_usage_limits))
         .route("/api/v1/usage", get(list_usage))
@@ -1428,13 +1433,16 @@ async fn list_recordings(
         }
     }
 
-    Ok(list(
-        state
-            .store
-            .recordings_page(&scope.org_id, &scope.identity, filter.as_ref(), &state.secrets, &query.page()?)
-            .await
-            .map_err(ApiFailure::from)?,
-    ))
+    let mut page = state
+        .store
+        .recordings_page(&scope.org_id, &scope.identity, filter.as_ref(), &state.secrets, &query.page()?)
+        .await?;
+    let mut items = Vec::with_capacity(page.items.len());
+    for recording in page.items {
+        items.push(state.with_link(recording).await);
+    }
+    page.items = items;
+    Ok(list(page))
 }
 
 async fn get_recording(
@@ -1442,13 +1450,8 @@ async fn get_recording(
     scope: Scope,
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiFailure> {
-    Ok(success(
-        state
-            .store
-            .recording(&scope.org_id, &scope.identity, &session_id, &state.secrets)
-            .await
-            .map_err(ApiFailure::from)?,
-    ))
+    let recording = state.store.recording(&scope.org_id, &scope.identity, &session_id, &state.secrets).await?;
+    Ok(success(state.with_link(recording).await))
 }
 
 async fn trash_recording(
@@ -1456,7 +1459,7 @@ async fn trash_recording(
     scope: Scope,
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiFailure> {
-    // Hide this recording in Browser; its provider controls remote retention.
+    // Hide this recording in Browser. Storage deletes the video when its time is over.
     Ok(success(
         state
             .store
@@ -2387,6 +2390,32 @@ pub fn spawn_ttl_reaper(state: AppState, interval: Duration) -> tokio::task::Joi
                 }
             }
         };
+        let storage = (0..recording_storage::WORKERS).map(|_| {
+            let state = state.clone();
+            async move {
+                let mut timer = tokio::time::interval(interval);
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    timer.tick().await;
+                    if let Err(error) = state.store_next_recording(Utc::now()).await {
+                        tracing::error!(error = %error, "recording storage iteration failed");
+                    }
+                }
+            }
+        });
+        let storage_loops = futures_util::future::join_all(storage);
+        let archive_state = state.clone();
+        let archive_loop = async move {
+            // Requested videos take hours, so there is no hurry.
+            let mut timer = tokio::time::interval(interval * 20);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                timer.tick().await;
+                if let Err(error) = archive_state.refresh_stored_recordings_once(Utc::now()).await {
+                    tracing::error!(error = %error, "recording archive iteration failed");
+                }
+            }
+        };
         let recording_loop = async move {
             let mut timer = tokio::time::interval(interval);
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2397,7 +2426,7 @@ pub fn spawn_ttl_reaper(state: AppState, interval: Duration) -> tokio::task::Joi
                 }
             }
         };
-        tokio::join!(ttl_loop, profile_loop, language_loop, recording_loop);
+        tokio::join!(ttl_loop, profile_loop, language_loop, recording_loop, storage_loops, archive_loop);
     })
 }
 
@@ -2408,6 +2437,9 @@ mod tests {
     }
     mod interface_api {
         include!("server/interface_api_tests.rs");
+    }
+    mod recording_storage {
+        include!("server/recording_storage_tests.rs");
     }
     mod local_control {
         include!("server/local_control_tests.rs");

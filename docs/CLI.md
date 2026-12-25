@@ -144,6 +144,7 @@ uploaded. The `session logs` and `session sync` commands have been removed.
 ```sh
 browser recording ls --filter 'profile:PROFILE_ID -> name:^research'
 browser recording show SESSION_ID
+browser recording request SESSION_ID
 browser recording rm SESSION_ID
 browser usage limits
 browser usage ls
@@ -154,6 +155,12 @@ browser fetch https://example.com,https://example.org
 
 Recording and usage filters support AND-separated pipelines; inspect each
 command's help for the accepted fields. `recording rm` hides a Browser record.
+
+A recording can be watched for a day. Then its video moves to an archive for 180 days.
+`recording request` asks for it back. That takes up to 48 hours, and it can then be
+watched for a week. `recording show` prints where the video is and until when.
+`recording request` needs a CLI newer than 3.1.0.
+
 Automatic Briefcase delivery is retired with the old OBO protocol; see
 [recording status](BRIEFCASE_INTEGRATION.md). Native local recording commands
 continue writing files on the caller's machine.

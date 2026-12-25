@@ -34,7 +34,7 @@
 .withAction .row { padding-inline-end: 104px; }
 .start { position: absolute; top: 50%; right: 16px; translate: 0 -50%; }
 .fit { justify-self: start; max-width: 100%; }
-.recording { grid-template-columns: 36px minmax(0, 1fr) 96px 128px minmax(164px, auto); }
+.recording { grid-template-columns: 36px minmax(0, 1fr) 96px 128px minmax(188px, auto); }
 .recording .what > span { white-space: normal; }
 .tools { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .grant { display: flex; min-height: 48px; flex-wrap: wrap; align-items: center; gap: 2px 12px; padding: 6px 8px 6px 16px; }

@@ -430,6 +430,9 @@ mod filter_tests {
             created_at: Utc.with_ymd_and_hms(2026, 8, 10, 12, 0, 0).unwrap(),
             trashed_at: None,
             purge_at: None,
+            storage: None,
+            ready_until: None,
+            requested_at: None,
         }
     }
 

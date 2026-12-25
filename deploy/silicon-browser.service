@@ -11,6 +11,8 @@ User=silicon-browser
 Group=silicon-browser
 WorkingDirectory=/var/lib/silicon-browser
 EnvironmentFile=/etc/silicon-browser/runtime.env
+# Written by release-recordings.py --enable. Without it, recordings stay with the provider.
+EnvironmentFile=-/etc/silicon-browser/recordings.env
 ExecStart=/opt/silicon-browser/current/silicon-browser-backend
 Restart=on-failure
 RestartSec=3

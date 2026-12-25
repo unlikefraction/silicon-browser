@@ -1,0 +1,307 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Silicon Browser session recordings: compressed by a function, kept ready for a day and in the deepest archive for 180 days",
+  "Parameters": {
+    "InstanceRoleName": {
+      "Type": "String",
+      "Description": "Role of the API's machine, which gets the few permissions below"
+    },
+    "PackageBucket": {
+      "Type": "String",
+      "Description": "Private bucket which holds the compressor's package"
+    },
+    "PackageKey": {
+      "Type": "String",
+      "Description": "Key of that package; deploy/release-recordings.py names it after its content"
+    }
+  },
+  "Resources": {
+    "Recordings": {
+      "Type": "AWS::S3::Bucket",
+      "DeletionPolicy": "RetainExceptOnCreate",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "BucketName": {
+          "Fn::Sub": "silicon-browser-recordings-${AWS::AccountId}-${AWS::Region}"
+        },
+        "BucketEncryption": {
+          "ServerSideEncryptionConfiguration": [
+            {
+              "ServerSideEncryptionByDefault": {
+                "SSEAlgorithm": "AES256"
+              }
+            }
+          ]
+        },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true,
+          "BlockPublicPolicy": true,
+          "IgnorePublicAcls": true,
+          "RestrictPublicBuckets": true
+        },
+        "OwnershipControls": {
+          "Rules": [
+            {
+              "ObjectOwnership": "BucketOwnerEnforced"
+            }
+          ]
+        },
+        "LifecycleConfiguration": {
+          "Rules": [
+            {
+              "Id": "ready",
+              "Status": "Enabled",
+              "Prefix": "recordings/ready/",
+              "ExpirationInDays": 2
+            },
+            {
+              "Id": "archive",
+              "Status": "Enabled",
+              "Prefix": "recordings/archive/",
+              "ExpirationInDays": 180
+            },
+            {
+              "Id": "incomplete",
+              "Status": "Enabled",
+              "AbortIncompleteMultipartUpload": {
+                "DaysAfterInitiation": 1
+              }
+            }
+          ]
+        },
+        "Tags": [
+          {
+            "Key": "Service",
+            "Value": "silicon-browser"
+          },
+          {
+            "Key": "Environment",
+            "Value": "production"
+          }
+        ]
+      }
+    },
+    "RecordingsTransportPolicy": {
+      "Type": "AWS::S3::BucketPolicy",
+      "Properties": {
+        "Bucket": {
+          "Ref": "Recordings"
+        },
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "RequireTls",
+              "Effect": "Deny",
+              "Principal": "*",
+              "Action": "s3:*",
+              "Resource": [
+                {
+                  "Fn::GetAtt": [
+                    "Recordings",
+                    "Arn"
+                  ]
+                },
+                {
+                  "Fn::Sub": "${Recordings.Arn}/*"
+                }
+              ],
+              "Condition": {
+                "Bool": {
+                  "aws:SecureTransport": "false"
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "CompressorLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/aws/lambda/silicon-browser-production-recording-compressor",
+        "RetentionInDays": 30,
+        "Tags": [
+          {
+            "Key": "Service",
+            "Value": "silicon-browser"
+          },
+          {
+            "Key": "Environment",
+            "Value": "production"
+          }
+        ]
+      }
+    },
+    "CompressorRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "lambda.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "StoreRecordingsAndLog",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:PutObject",
+                  "Resource": {
+                    "Fn::Sub": "${Recordings.Arn}/recordings/*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::GetAtt": [
+                      "CompressorLogs",
+                      "Arn"
+                    ]
+                  }
+                }
+              ]
+            }
+          }
+        ],
+        "Tags": [
+          {
+            "Key": "Service",
+            "Value": "silicon-browser"
+          },
+          {
+            "Key": "Environment",
+            "Value": "production"
+          }
+        ]
+      }
+    },
+    "Compressor": {
+      "Type": "AWS::Lambda::Function",
+      "Properties": {
+        "FunctionName": "silicon-browser-production-recording-compressor",
+        "Description": "Compresses a session recording and stores it",
+        "Runtime": "python3.13",
+        "Architectures": [
+          "arm64"
+        ],
+        "Handler": "handler.handle",
+        "Code": {
+          "S3Bucket": {
+            "Ref": "PackageBucket"
+          },
+          "S3Key": {
+            "Ref": "PackageKey"
+          }
+        },
+        "MemorySize": 3008,
+        "Timeout": 900,
+        "EphemeralStorage": {
+          "Size": 10240
+        },
+        "Role": {
+          "Fn::GetAtt": [
+            "CompressorRole",
+            "Arn"
+          ]
+        },
+        "LoggingConfig": {
+          "LogGroup": {
+            "Ref": "CompressorLogs"
+          }
+        },
+        "Tags": [
+          {
+            "Key": "Service",
+            "Value": "silicon-browser"
+          },
+          {
+            "Key": "Environment",
+            "Value": "production"
+          }
+        ]
+      }
+    },
+    "ApiAccess": {
+      "Type": "AWS::IAM::RolePolicy",
+      "Properties": {
+        "RoleName": {
+          "Ref": "InstanceRoleName"
+        },
+        "PolicyName": "SessionRecordings",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": "lambda:InvokeFunction",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "Compressor",
+                  "Arn"
+                ]
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": "s3:GetObject",
+              "Resource": {
+                "Fn::Sub": "${Recordings.Arn}/recordings/*"
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": "s3:RestoreObject",
+              "Resource": {
+                "Fn::Sub": "${Recordings.Arn}/recordings/archive/*"
+              }
+            },
+            {
+              "Effect": "Allow",
+              "Action": "s3:ListBucket",
+              "Resource": {
+                "Fn::GetAtt": [
+                  "Recordings",
+                  "Arn"
+                ]
+              },
+              "Condition": {
+                "StringLike": {
+                  "s3:prefix": [
+                    "recordings/*"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "Bucket": {
+      "Value": {
+        "Ref": "Recordings"
+      }
+    },
+    "Compressor": {
+      "Value": {
+        "Ref": "Compressor"
+      }
+    }
+  }
+}
