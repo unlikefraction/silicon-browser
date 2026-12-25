@@ -250,7 +250,7 @@ before and after, in `/aws/lambda/silicon-browser-production-recording-compresso
 ## Release
 
 Silicon Apps hosts CLI packages and updates, not the API/frontend. Follow
-[Apps distribution](APPS.md) to build native packages and publish Browser 3.1.0.
+[Apps distribution](APPS.md) to build native packages and publish Browser 3.2.0.
 Do not release a CLI against an API still running the old auth contract.
 Keep secrets, backups and operational data outside packages. Run an actual
 restore check and a provider session smoke test before production cutover.

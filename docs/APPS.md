@@ -42,7 +42,7 @@ Keep `Cargo.toml`, workspace versions in `Cargo.lock` and `apps.yaml` in sync.
 The **Silicon Apps package** GitHub Actions workflow builds and tests the CLI
 natively on Linux, macOS and Windows, each on x86-64 and ARM64. It stages the
 pinned browser controller beside each CLI and assembles
-`apps-browser-3.1.0.tar.gz`. Windows ARM64 builds the controller from its pinned
+`apps-browser-3.2.0.tar.gz`. Windows ARM64 builds the controller from its pinned
 upstream source because that upstream release has no Windows ARM64 asset.
 
 The package's root `apps.yaml` uses this schema:
@@ -50,7 +50,7 @@ The package's root `apps.yaml` uses this schema:
 ```yaml
 schema_version: 1
 app_id: browser
-version: 3.1.0
+version: 3.2.0
 command: browser
 targets:
   linux-x86_64:
@@ -77,7 +77,7 @@ official Apps validator:
 
 ```sh
 mkdir -p target/apps/validate
-tar -xzf target/apps-browser-3.1.0.tar.gz -C target/apps/validate
+tar -xzf target/apps-browser-3.2.0.tar.gz -C target/apps/validate
 silicon-apps validate target/apps/validate
 ```
 
@@ -157,11 +157,11 @@ Then upload the archive once for each target, and put the accepted package IDs i
 a development release:
 
 ```sh
-silicon-apps upload browser --target linux-x86_64 target/apps-browser-3.1.0.tar.gz
-silicon-apps upload browser --target macos-aarch64 --confirm-platform-checks target/apps-browser-3.1.0.tar.gz
+silicon-apps upload browser --target linux-x86_64 target/apps-browser-3.2.0.tar.gz
+silicon-apps upload browser --target macos-aarch64 --confirm-platform-checks target/apps-browser-3.2.0.tar.gz
 silicon-apps packages browser
-silicon-apps release browser --version 3.1.0 --package PACKAGE_ID --package PACKAGE_ID
-silicon-apps install 'browser>dev@3.1.0'
+silicon-apps release browser --version 3.2.0 --package PACKAGE_ID --package PACKAGE_ID
+silicon-apps install 'browser>dev@3.2.0'
 browser --version
 browser --help
 browser accounts --json
@@ -172,7 +172,7 @@ Every release starts in development. Promote the tested development release to
 production, then check readiness and publish the app:
 
 ```sh
-silicon-apps promote browser DEVELOPMENT_RELEASE_ID --version 3.1.0
+silicon-apps promote browser DEVELOPMENT_RELEASE_ID --version 3.2.0
 silicon-apps readiness browser
 silicon-apps publish browser
 ```
