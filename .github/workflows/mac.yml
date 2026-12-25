@@ -1,0 +1,45 @@
+name: Mac packages for 3.1.0
+on: { push: { branches: [ci/mac-packages-3.1.0] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never }
+jobs:
+  native:
+    name: ${{ matrix.target }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-x86_64, triple: x86_64-apple-darwin, os: macos-15-intel }
+          - { target: macos-x86_64, triple: x86_64-apple-darwin, os: macos-26-intel }
+          - { target: macos-aarch64, triple: aarch64-apple-darwin, os: macos-15 }
+          - { target: macos-aarch64, triple: aarch64-apple-darwin, os: macos-26 }
+          - { target: macos-aarch64, triple: aarch64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      # The release commit itself; every step below is the one in apps.yml.
+      - uses: actions/checkout@v4
+        with: { ref: 80dac3a53d31fef5074bcc33650cfb2cd8df2715 }
+      - uses: dtolnay/rust-toolchain@1.98
+        with: { targets: "${{ matrix.triple }}" }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - name: Native CLI build and offline runtime tests
+        run: |
+          cargo build --locked --release -p silicon-browser-cli --target ${{ matrix.triple }}
+          cargo test --locked -p silicon-browser-cli --bin browser --target ${{ matrix.triple }}
+          cargo test --locked -p silicon-browser-cli --test binary_contracts --target ${{ matrix.triple }} packaged_controller_is_found_beside_the_cli_and_keeps_the_version_pin
+      - name: Installer contracts
+        run: |
+          sh -n scripts/install.sh
+          python3 scripts/test_installer.py
+      - name: Stage binaries and verify versions and discovery commands natively
+        run: |
+          uname -m; git rev-parse HEAD
+          python scripts/package_apps.py --stage '${{ matrix.target }}' --binary 'target/${{ matrix.triple }}/release/browser'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apps-${{ matrix.target }}-${{ matrix.os }}
+          path: target/apps/targets/${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14
