@@ -80,7 +80,8 @@ async function perform(name, options, run) {
   });
   const watch = page => {
     page.setDefaultTimeout(10000);
-    page.on('pageerror', error => problems.push(`page error on ${page.url()}: ${error.message}`));
+    // Chrome reports a cross-fade between pages that it skipped, for example on a busy computer, as an error. The page itself is fine.
+    page.on('pageerror', error => { if (!/^Transition was (aborted|skipped)\b/.test(error.message)) problems.push(`page error on ${page.url()}: ${error.message}`); });
     page.on('console', message => {
       if (message.type() !== 'error') return;
       const text = message.text();
@@ -208,6 +209,7 @@ scenario('Silicon sign-in: the token is validated, cleared before the request, s
   await heading(page, 'Sessions').waitFor();
   const [exchange] = backend.sent('POST /auth/exchange');
   assert.deepEqual(exchange.body, { short_lived_token: SLT, contract_version: 2 }); assert.equal(exchange.authorization, undefined);
+  await until(() => backend.sent('GET /sessions').length > 0, 'the list of sessions');
   assert.equal(backend.sent('GET /sessions')[0].authorization, `Bearer ${ATLAS_AUTH.access_token}`);
   assert(!(await storageSnapshot(page)).includes(SLT), 'the short-lived token is not kept in storage');
   const stored = await savedAccounts(page);
@@ -419,6 +421,8 @@ scenario('recordings, usage and settings: polling, safe links, hide, totals, acc
   const audit = list.filter({ hasText: 'Checkout flow audit' });
   await audit.getByRole('button', { name: 'Hide' }).click();
   assert.equal(backend.sent(`POST /recordings/${S2}/trash`).length, 0, 'hiding asks first');
+  // The button ignores an answer within 280 ms of asking, so a double click never confirms.
+  await audit.getByRole('group').waitFor(); await page.waitForTimeout(400);
   await audit.getByRole('group').getByRole('button', { name: 'Hide', exact: true }).click();
   await toast(page, 'Recording hidden').waitFor(); await audit.waitFor({ state: 'detached' });
   assert.equal(backend.sent(`POST /recordings/${S2}/trash`).length, 1);
