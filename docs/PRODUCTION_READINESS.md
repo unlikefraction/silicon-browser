@@ -1,6 +1,6 @@
 # Production readiness
 
-Browser 3.1.0 uses Silicon Accounts and Silicon Apps. The public API, Rust
+Browser 3.2.0 uses Silicon Accounts and Silicon Apps. The public API, Rust
 client, CLI and website expose no organization selection. Permanent canonical
 Accounts UUIDv4s identify owners and grants. Credentials persist locally;
 refresh rotation is serialized and an uncertain exchange requires fresh login.
@@ -15,6 +15,7 @@ their output. See [deployment](DEPLOYMENT.md), [HTTP API](API.md),
 
 | Record | What it establishes |
 | --- | --- |
+| [Browser 3.2.0 release](operations/browser-3.2.0-2026-12-25.md) | Recordings kept in our own storage: migration rehearsal, backup, API and website switch, real recordings compressed and stored, archive request accepted; one-button login; package publication. |
 | [Browser 3.1.0 release](operations/browser-3.1.0-2026-12-25.md) | Migration rehearsal on real data, backup, API and website switch, English pages from Germany, timings against 3.0.0, six native proofs, and GitHub/Silicon Apps/Cargo/npm publication. |
 | [Next.js and native Silicon UI frontend](operations/frontend-nextjs-2026-10-13.md) | Pre-deployment validation: 49 unit tests, 38 browser scenarios, 178 screenshots and 53 exact registry files; linked frontend release holds deployment evidence. |
 | [Browser 3.0.0 telemetry removal](operations/browser-3.0.0-2026-10-12.md) | 271 Rust/47 frontend checks, six native proofs, live API retirement and zero new telemetry rows, preserved data, and npm/Cargo/GitHub/Silicon Apps 3.0 publication. |
