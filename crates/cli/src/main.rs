@@ -249,8 +249,12 @@ enum RecordingCommand {
         #[arg(long, value_name = "PIPELINE")]
         filter: Option<String>,
     },
-    /// Show a recording or its honest pending state.
+    /// Show a recording, with the link to its video when it can be watched.
+    ///
+    /// A video can be watched for a day after it is stored. Then it moves to an archive.
     Show { session_id: String },
+    /// Ask for an archived recording. It takes up to 48 hours, and can be watched for a week.
+    Request { session_id: String },
     /// Hide a recording in Browser.
     Rm { session_id: String },
 }
@@ -661,7 +665,7 @@ fn print_service_verbs(command: &Command, json: bool) -> Result<bool, serde_json
         Command::Profile(Service { command: None }) => Some(&["ls", "show", "new", "set", "end"]),
         Command::Proxy(Service { command: None }) => Some(&["ls"]),
         Command::Session(Service { command: None }) => Some(&["new", "ls", "show", "live", "end"]),
-        Command::Recording(Service { command: None }) => Some(&["ls", "show", "rm"]),
+        Command::Recording(Service { command: None }) => Some(&["ls", "show", "request", "rm"]),
         Command::Usage(Service { command: None }) => Some(&["ls", "show"]),
         _ => None,
     };
@@ -1073,13 +1077,16 @@ fn session(
 
 fn recording(client: &Client, command: Option<RecordingCommand>, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     match command {
-        None => println!("verbs: ls, show, rm"),
+        None => println!("verbs: ls, show, request, rm"),
         Some(RecordingCommand::Ls { filter }) => output(&client.recordings(filter.as_deref())?, json, |recordings| {
             for recording in recordings {
                 println!("{}\t{}", recording.session_name, recording.session_id);
             }
         })?,
         Some(RecordingCommand::Show { session_id }) => output(&client.recording(&session_id)?, json, print_recording)?,
+        Some(RecordingCommand::Request { session_id }) => {
+            output(&client.request_recording(&session_id)?, json, print_recording)?
+        }
         Some(RecordingCommand::Rm { session_id }) => {
             output(&client.trash_recording(&session_id)?, json, print_recording)?
         }
@@ -1344,13 +1351,26 @@ fn print_recording(recording: &Recording) {
     println!("status: {:?}", recording.status);
     println!(
         "briefcase: {}",
-        recording.briefcase_link.as_deref().unwrap_or(match recording.status {
-            RecordingStatus::Pending => "recording pending",
-            RecordingStatus::Available => "link unavailable",
-            RecordingStatus::Trashed => "trashed",
-            RecordingStatus::Failed => "delivery failed",
+        recording.briefcase_link.as_deref().unwrap_or(match (recording.status, recording.storage) {
+            (RecordingStatus::Pending, _) => "recording pending",
+            (RecordingStatus::Available, Some(RecordingStorage::Archived)) => "in the archive",
+            (RecordingStatus::Available, Some(RecordingStorage::Requested)) => "requested, ready within 48 hours",
+            (RecordingStatus::Available, _) => "link unavailable",
+            (RecordingStatus::Trashed, _) => "trashed",
+            (RecordingStatus::Failed, _) => "delivery failed",
         })
     );
+    if recording.storage == Some(RecordingStorage::Archived) {
+        println!("to watch it: browser recording request {}", recording.session_id);
+    }
+    if let Some(until) = recording.ready_until {
+        println!("can be watched until: {until}");
+    }
+    if recording.storage.is_some()
+        && let Some(purge_at) = recording.purge_at
+    {
+        println!("deleted on: {purge_at}");
+    }
     if let Some(error) = &recording.delivery_error {
         println!("delivery error: {error}");
     }
@@ -1634,6 +1654,7 @@ mod tests {
                 "--filter",
                 "profile:p1 -> for:@11111111-1111-4111-8111-111111111111 -> name:market* -> description:^research -> is:shared",
             ],
+            vec!["browser", "recording", "request", "s1"],
             vec!["browser", "recording", "rm", "s1"],
             vec!["browser", "usage", "show", "s1"],
             vec!["browser", "search", "query"],

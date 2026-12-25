@@ -214,6 +214,39 @@ without the override before deploying.
 Register the corresponding local Accounts callback URI if exercising hosted
 sign-in. [Frontend setup](../frontend/README.md) describes the UI and tests.
 
+## Recordings
+
+The provider deletes a recording after 8 to 10 days. The API therefore stores each one soon after its
+session ends. It asks a function (AWS Lambda) to fetch the video, compress it and write it twice
+to a private bucket:
+
+| Object | Storage | Deleted after |
+| --- | --- | --- |
+| `recordings/ready/{session_id}.mp4` | Standard, to watch at once for a day | 2 days |
+| `recordings/archive/{session_id}.mp4` | Glacier Deep Archive, back within 48 hours on request | 180 days |
+
+180 days is the shortest time Amazon charges for in that archive, so deleting earlier saves
+nothing. The bucket's own lifecycle rules delete both copies. A test compares them with the times
+in `crates/backend/src/recordings.rs`.
+
+Everything is in its own stack, `deploy/recordings.json`, apart from the API's. To set it up or
+change it:
+
+```sh
+docker build --platform linux/arm64 --output target/recording-compressor deploy/recording-compressor
+python3 deploy/release-recordings.py            # the bucket and the function
+python3 deploy/release-recordings.py --enable   # also tells the API's machine to use them
+```
+
+`--enable` writes `/etc/silicon-browser/recordings.env` there, which the API reads when it next
+starts. It sets `SB_RECORDINGS_BUCKET`, `SB_RECORDINGS_COMPRESSOR` and `SB_RECORDINGS_REGION`.
+Without them the API hands out the provider's own links, as before. To go back, remove the file
+and restart the API.
+
+A failed recording is tried 10 times over a day and a half. Then it is marked `failed` and the API
+logs `gave up storing a recording`. The function logs one line for each video, with its size
+before and after, in `/aws/lambda/silicon-browser-production-recording-compressor`.
+
 ## Release
 
 Silicon Apps hosts CLI packages and updates, not the API/frontend. Follow

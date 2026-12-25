@@ -2,10 +2,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use silicon_browser_backend::auth::AccountsIdentityProvider;
+use silicon_browser_backend::aws::Aws;
 use silicon_browser_backend::config::Config;
 use silicon_browser_backend::crypto::SecretBox;
 use silicon_browser_backend::language::LanguageKeepers;
 use silicon_browser_backend::providers::{BrowserUseV3, FairSearchPool};
+use silicon_browser_backend::recordings::RecordingStore;
 use silicon_browser_backend::store::Store;
 use silicon_browser_backend::{AppState, production_router, spawn_ttl_reaper};
 
@@ -72,6 +74,17 @@ async fn run() -> Result<(), String> {
         search,
     )?
     .with_language_keepers(LanguageKeepers::new()?);
+    let state = match &config.recordings {
+        Some(settings) => state.with_recording_store(RecordingStore::new(
+            Aws::new(&settings.region, |name| std::env::var(name).ok())?,
+            settings.bucket.clone(),
+            settings.compressor.clone(),
+        )),
+        None => {
+            tracing::warn!("recordings are not stored; links to them stop working after an hour");
+            state
+        }
+    };
     let mut app = production_router(state.clone());
     if let Some(webhook) = webhook {
         app = app.merge(webhook);

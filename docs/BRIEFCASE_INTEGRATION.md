@@ -4,8 +4,9 @@ Browser 0.4.0 uses Silicon Accounts. The previous IAM OBO authorization and
 Briefcase delivery protocol are retired and are not mounted by the current API.
 Browser sessions no longer require Briefcase credentials or OBO consent to start.
 
-The Browser recording list retains session metadata and the remote provider's
-native recording status. Local controller recording commands still save files
+Browser keeps recordings in its own storage, described in
+[the deployment guide](DEPLOYMENT.md#recordings). The fields `briefcase_link` and
+`briefcase_path` keep their names for older clients. Local controller recording commands still save files
 on the caller's machine. Automatic storage into Briefcase is not configured by
 this release. Existing delivery receipts and historical database migrations are
 retained; they must not be retried using a different account authority.

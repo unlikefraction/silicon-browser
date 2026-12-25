@@ -21,6 +21,16 @@ pub struct Config {
     pub accounts_webhook_secret: Option<String>,
     pub browser_use_api_key: String,
     pub tinyfish_api_keys: Vec<String>,
+    pub recordings: Option<RecordingSettings>,
+}
+
+/// Where recordings are stored. Without it, Browser hands out the provider's short-lived links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingSettings {
+    pub region: String,
+    pub bucket: String,
+    /// Name of the function which compresses them.
+    pub compressor: String,
 }
 
 impl Config {
@@ -53,6 +63,16 @@ impl Config {
             .filter(|key| !key.is_empty())
             .map(str::to_owned)
             .collect();
+        let setting = |name: &str| var(name).filter(|value| !value.trim().is_empty());
+        let recordings = match (setting("SB_RECORDINGS_BUCKET"), setting("SB_RECORDINGS_COMPRESSOR")) {
+            (Some(bucket), Some(compressor)) => Some(RecordingSettings {
+                region: setting("SB_RECORDINGS_REGION").unwrap_or_else(|| "us-east-1".into()),
+                bucket,
+                compressor,
+            }),
+            (None, None) => None,
+            _ => return Err("SB_RECORDINGS_BUCKET and SB_RECORDINGS_COMPRESSOR belong together".into()),
+        };
         Ok(Self {
             bind: SocketAddr::from(([0, 0, 0, 0], port)),
             origin,
@@ -65,6 +85,7 @@ impl Config {
             accounts_webhook_secret: var("ACCOUNTS_WEBHOOK_SECRET").filter(|value| !value.is_empty()),
             browser_use_api_key: need("BROWSER_USE_API_KEY")?,
             tinyfish_api_keys,
+            recordings,
         })
     }
 }
@@ -119,6 +140,26 @@ mod tests {
         assert_eq!(config.accounts_app_id, "browser");
         assert_eq!(config.database_url, "sqlite://silicon-browser-accounts.db?mode=rwc");
         assert!(!config.database_url.contains("silicon-browser.db"));
+    }
+    #[test]
+    fn recordings_need_both_a_bucket_and_a_compressor() {
+        let config = |extra: &'static [(&'static str, &'static str)]| {
+            Config::from_vars(|name| {
+                let base = [
+                    ("SB_ORIGIN", "https://browser.example"),
+                    ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+                    ("ACCOUNTS_APP_SECRET", "sa_app_private"),
+                    ("BROWSER_USE_API_KEY", "bu_private"),
+                ];
+                base.iter().chain(extra).find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
+            })
+        };
+        assert_eq!(config(&[]).unwrap().recordings, None);
+        assert!(config(&[("SB_RECORDINGS_BUCKET", "videos")]).is_err());
+        let both = config(&[("SB_RECORDINGS_BUCKET", "videos"), ("SB_RECORDINGS_COMPRESSOR", "compress")]);
+        let expected =
+            RecordingSettings { region: "us-east-1".into(), bucket: "videos".into(), compressor: "compress".into() };
+        assert_eq!(both.unwrap().recordings, Some(expected));
     }
     #[test]
     fn dotenv_never_overrides_process_environment() {

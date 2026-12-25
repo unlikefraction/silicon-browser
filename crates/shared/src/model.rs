@@ -578,6 +578,20 @@ pub enum RecordingStatus {
     Failed,
 }
 
+/// Where a stored video is. After its first day it moves to an archive, where it has to be
+/// requested before anyone can watch it again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingStorage {
+    /// It can be watched now, until `ready_until`.
+    Ready,
+    /// It can be requested.
+    Archived,
+    /// It was requested. That takes up to 48 hours.
+    Requested,
+}
+
 /// The video of one session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -598,9 +612,19 @@ pub struct Recording {
     pub participant_ids: Vec<IdentityId>,
     /// Actual path returned by Briefcase; empty until a verified video receipt exists.
     pub briefcase_path: String,
-    /// Link to the video while it is available. Treat it as private.
+    /// Link to the video while it can be watched. It works for an hour: read the recording again
+    /// for a new one. Treat it as private.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub briefcase_link: Option<String>,
+    /// Where the video is, once it is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<RecordingStorage>,
+    /// While `storage` is `ready`: when the video goes back to the archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_until: Option<DateTime<Utc>>,
+    /// When the video was last requested from the archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_at: Option<DateTime<Utc>>,
     /// Stable non-secret delivery diagnostic, when an artifact is waiting or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_error: Option<String>,
@@ -611,6 +635,7 @@ pub struct Recording {
     pub created_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trashed_at: Option<DateTime<Utc>>,
+    /// When the video is deleted for good.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purge_at: Option<DateTime<Utc>>,
 }

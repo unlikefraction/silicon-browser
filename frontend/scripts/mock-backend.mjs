@@ -16,7 +16,7 @@ export const ATTEMPT = '22222222-2222-4222-8222-222222222222';
 export const STATE = `${ATTEMPT}.${'5f'.repeat(32)}`;
 export const SLT = 'slt_e2e-Token_0123456789';
 
-export const S1 = '0192f6a4-7c1e-7b2a-9d3e-5f1a2b3c4d5e', S2 = '0192f5d1-2a3b-7c4d-8e5f-6a7b8c9d0e1f', S3 = '0192f4b2-9c8d-7e6f-a5b4-c3d2e1f0a9b8', S4 = '0192f7e3-1d2c-7b3a-8f4e-5d6c7b8a9f0e';
+export const S1 = '0192f6a4-7c1e-7b2a-9d3e-5f1a2b3c4d5e', S2 = '0192f5d1-2a3b-7c4d-8e5f-6a7b8c9d0e1f', S3 = '0192f4b2-9c8d-7e6f-a5b4-c3d2e1f0a9b8', S4 = '0192f7e3-1d2c-7b3a-8f4e-5d6c7b8a9f0e', OLD = '0192c1a7-6b5c-7d4e-9f3a-2b1c0d9e8f7a';
 const usage = (seconds, bytesIn, bytesOut, unclassified, micros) => ({ browser_seconds: seconds, proxy_bytes_in: bytesIn, proxy_bytes_out: bytesOut, proxy_bytes_unclassified: unclassified, ...(micros === undefined ? {} : { cost: { total: { micros, currency: 'USD' } } }) });
 export const LIVE_GRANT = 'lg_9f2c41d07be35a68';
 export const EXTRA_ACCESS = '44444444-4444-4444-8444-444444444444';
@@ -42,6 +42,7 @@ export function fixtures() {
       { session_id: S2, owner_id: ADA.id, session_name: 'Checkout flow audit', session_description: 'Walk the staging checkout and note every friction point.', status: 'available', created_at: minutes(-1429), duration_seconds: 2580, size_bytes: 48_200_000, briefcase_link: 'https://briefcase.example/recordings/checkout-flow-audit' },
       { session_id: S1, owner_id: ADA.id, session_name: 'Vendor research', session_description: 'Compare three CRM vendors on pricing, API limits, and support.', status: 'pending', created_at: minutes(-1), duration_seconds: 1260, size_bytes: 0 },
       { session_id: S3, owner_id: ADA.id, session_name: 'Supplier onboarding', session_description: 'Fill the supplier portal forms with the shared test data.', status: 'failed', created_at: minutes(-2884), duration_seconds: 120, size_bytes: 0, delivery_error: 'native_recording_unavailable', briefcase_link: 'http://briefcase.example/insecure' },
+      { session_id: OLD, owner_id: ADA.id, session_name: 'Hotel prices', session_description: 'Compare rooms for the team week.', status: 'available', created_at: minutes(-9 * 1440), duration_seconds: 3480, size_bytes: 4_100_000, storage: 'archived', purge_at: minutes(171 * 1440) },
     ],
     usage: [
       { session_id: S1, started_at: minutes(-21), ...usage(1260, 520_000_000, 180_000_000, 60_000_000, 12_300) },
@@ -132,6 +133,7 @@ export function createBackend(origin, { data = {}, failLimits = false } = {}) {
       if (++recordingCalls > 1) for (const item of db.recordings) if (item.status === 'pending') Object.assign(item, { status: 'available', size_bytes: 31_500_000, briefcase_link: 'https://briefcase.example/recordings/vendor-research' });
       return list([...db.recordings].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)), query, item => item.session_id);
     }],
+    ['POST', /^\/recordings\/([^/]+)\/request$/, ({ params: [id] }) => Object.assign(db.recordings.find(item => item.session_id === id), { storage: 'requested', requested_at: minutes(0) })],
     ['POST', /^\/recordings\/([^/]+)\/trash$/, ({ params: [id] }) => { db.recordings = db.recordings.filter(item => item.session_id !== id); return { session_id: id, status: 'trashed' }; }],
     ['GET', /^\/usage$/, ({ query }) => list(db.usage, query, item => item.session_id, { between: item => !!item })],
     ['GET', /^\/usage\/limits$/, () => { if (failLimits) throw new HttpError(503, 'Capacity check unavailable.'); return db.limits; }],

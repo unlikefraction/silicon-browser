@@ -230,6 +230,11 @@ impl Client {
         self.get(&format!("/api/v1/recordings/{}", segment(session_id)?))
     }
 
+    /// Ask for an archived recording. It is ready to watch within 48 hours. Asking again changes nothing.
+    pub fn request_recording(&self, session_id: &str) -> Result<Recording, Error> {
+        self.post(&format!("/api/v1/recordings/{}/request", segment(session_id)?), &Value::Null)
+    }
+
     pub fn trash_recording(&self, session_id: &str) -> Result<Recording, Error> {
         self.post(&format!("/api/v1/recordings/{}/trash", segment(session_id)?), &Value::Null)
     }
@@ -522,6 +527,7 @@ mod tests {
             assert!(matches!(client.profile(id), Err(Error::Local(_))));
             assert!(matches!(client.session(id), Err(Error::Local(_))));
             assert!(matches!(client.trash_recording(id), Err(Error::Local(_))));
+            assert!(matches!(client.request_recording(id), Err(Error::Local(_))));
         }
         assert!(transport.0.lock().unwrap().is_empty());
     }

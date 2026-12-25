@@ -8,7 +8,7 @@ import styles from '@/site/site.module.css';
 export const config = { unstable_runtimeJS: false };
 
 const facts: [string, string][] = [
-  ['Every session is recorded', 'Incognito ones too. Tell the people who use it, and check what your own rules say about recording.'],
+  ['Every session is recorded', 'Incognito ones too. A video can be watched for a day, then it stays in an archive for 180 days. Tell the people who use it, and check your own rules.'],
   ['Access follows the account', 'When Silicon Accounts ends someone’s access, Browser stops answering them within 15 seconds.'],
   ['Names can’t be taken over', 'Access belongs to the account, not to its name. Someone who gets an old ID later gets none of its access.'],
   ['Joining lasts', 'Someone who opened a live link can still see that session and its recording afterwards. Send links with that in mind.'],

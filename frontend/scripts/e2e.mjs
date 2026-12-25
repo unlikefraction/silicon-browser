@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
-import { ADA, ADA_AUTH, ATLAS, ATLAS_AUTH, ATTEMPT, BACKEND, createBackend, EMPTY, EXTRA_ACCESS, LIVE_GRANT, S1, S2, S3, S4, saved, SLT, STATE } from './mock-backend.mjs';
+import { ADA, ADA_AUTH, ATLAS, ATLAS_AUTH, ATTEMPT, BACKEND, createBackend, EMPTY, EXTRA_ACCESS, LIVE_GRANT, S1, S2, OLD, S3, S4, saved, SLT, STATE } from './mock-backend.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STORAGE_KEY = `silicon-browser:session:v4:${BACKEND}`;
@@ -427,15 +427,22 @@ scenario('profiles shared by someone else are read-only', { accounts: [ATLAS_AUT
   await page.getByRole('link', { name: 'Start session' }).waitFor();
 });
 
-scenario('recordings, usage and settings: polling, safe links, hide, totals, account', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
+scenario('recordings, usage and settings: polling, safe links, archive, hide, totals, account', { accounts: [ADA_AUTH], allowConsole: [/status of 503/] }, async ({ page, backend }) => {
   await page.goto(`${origin}/recordings`, { waitUntil: 'load' });
   const list = rows(page, 'Recordings'), links = page.getByRole('list', { name: 'Recordings' }).getByRole('link', { name: /^Watch / });
   await list.first().waitFor();
-  assert.deepEqual(await page.getByRole('list', { name: 'Recordings' }).locator('strong').allInnerTexts(), ['Vendor research', 'Checkout flow audit', 'Supplier onboarding'], 'newest first');
+  assert.deepEqual(await page.getByRole('list', { name: 'Recordings' }).locator('strong').allInnerTexts(), ['Vendor research', 'Checkout flow audit', 'Supplier onboarding', 'Hotel prices'], 'newest first');
   await list.getByText('This recording is not available yet.').waitFor(); await list.getByText('The browser service did not provide a recording for this session.').waitFor();
   assert.equal(await links.count(), 1, 'only the safe https link renders');
   assert.deepEqual(await links.first().evaluate(link => [link.getAttribute('href'), link.target, link.rel]), ['https://briefcase.example/recordings/checkout-flow-audit', '_blank', 'noopener noreferrer']);
   await until(async () => await links.count() === 2, 'the recording to become ready by itself', 13000);
+  const old = list.filter({ hasText: 'Hotel prices' });
+  await old.getByText('In the archive. Getting it back takes up to 2 days. It is deleted on').waitFor();
+  backend.fail(`POST /recordings/${OLD}/request`, 503, 'The archive did not take the request.', 'archive_unavailable');
+  await old.getByRole('button', { name: 'Get Hotel prices back' }).click(); await toast(page, 'Could not ask for it').waitFor();
+  backend.restore(`POST /recordings/${OLD}/request`);
+  await old.getByRole('button', { name: 'Get Hotel prices back' }).click(); await toast(page, 'Asked for the recording').waitFor();
+  await old.getByText('Coming back from the archive. You can watch it by').waitFor(); await old.getByRole('button', { name: /back$/ }).waitFor({ state: 'detached' });
   const audit = list.filter({ hasText: 'Checkout flow audit' });
   await audit.getByRole('button', { name: 'Hide' }).click();
   assert.equal(backend.sent(`POST /recordings/${S2}/trash`).length, 0, 'hiding asks first');

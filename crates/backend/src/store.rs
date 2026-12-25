@@ -28,6 +28,7 @@ use crate::language::{LanguageTarget, needs_keeper};
 mod account_access;
 pub mod account_uuids;
 mod connection;
+mod recording_storage;
 // Retired IAM migration source is retained in store/public_identifiers*.rs, outside the compiled API.
 #[cfg(test)]
 mod accounts_tests;
@@ -190,6 +191,8 @@ pub struct UsageSample {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    /// Recordings are kept in our own storage, so the provider's links are never handed out.
+    stored_recordings: bool,
     #[cfg(test)]
     usage_write_test_hook: Option<UsageWriteTestHook>,
 }
@@ -301,6 +304,7 @@ impl Store {
         let pool = SqlitePoolOptions::new().max_connections(max_connections).connect_with(options).await?;
         let store = Self {
             pool,
+            stored_recordings: false,
             #[cfg(test)]
             usage_write_test_hook: None,
         };
@@ -3672,14 +3676,15 @@ impl Store {
         }
         sqlx::query(
             "UPDATE recordings SET status = 'trashed', trashed_at = COALESCE(trashed_at, ?), \
-             purge_after = NULL WHERE session_id = ? AND status <> 'trashed'",
+             purge_after = CASE WHEN stored_at IS NULL THEN NULL ELSE purge_after END \
+             WHERE session_id = ? AND status <> 'trashed'",
         )
         .bind(timestamp(now))
         .bind(session_id)
         .execute(&mut *transaction)
         .await?;
-        // This is a local hide only. Briefcase does not expose OBO deletion;
-        // retain its existing files and do not promise a remote purge deadline.
+        // This only hides it. The archive charges for its whole term either way, and
+        // deletes the video at the end of it.
         sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, ?) WHERE id = ?")
             .bind(timestamp(now))
             .bind(format!("recording.store:{session_id}"))
@@ -3734,7 +3739,8 @@ impl Store {
                 })
                 .transpose()?
         };
-        let native_link = if org_id == "browser" && status != "trashed" && secrets.is_some() {
+        let native_link = if !self.stored_recordings && org_id == "browser" && status != "trashed" && secrets.is_some()
+        {
             row.try_get::<Option<String>, _>("provider_recording_url_enc")?
                 .map(|encrypted| {
                     secrets
@@ -3754,6 +3760,16 @@ impl Store {
         } else {
             None
         };
+        let requested_at =
+            optional_timestamp(row.try_get::<Option<&str>, _>("requested_at")?, "recording.requested_at")?;
+        let video = optional_timestamp(row.try_get::<Option<&str>, _>("stored_at")?, "recording.stored_at")?
+            .filter(|_| status == "available")
+            .map(|stored_at| {
+                let restored_until =
+                    optional_timestamp(row.try_get::<Option<&str>, _>("restored_until")?, "recording.restored_until")?;
+                StoreResult::Ok(crate::recordings::storage(stored_at, requested_at, restored_until, Utc::now()))
+            })
+            .transpose()?;
         let native_available = native_link.is_some();
         let link = link.or(native_link);
         let duration_ms: Option<i64> = row.try_get("duration_ms")?;
@@ -3780,6 +3796,9 @@ impl Store {
                 String::new()
             },
             briefcase_link: link,
+            storage: video.map(|(storage, _)| storage),
+            ready_until: video.and_then(|(_, until)| until),
+            requested_at,
             delivery_error,
             duration_seconds: nonnegative(duration_ms.unwrap_or(0), "recording.duration_ms")? / 1_000,
             size_bytes: nonnegative(size_bytes.unwrap_or(0), "recording.size_bytes")?,

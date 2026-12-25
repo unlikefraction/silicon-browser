@@ -166,6 +166,7 @@ doesn't exist. Something you may see but not change answers `403 forbidden`.
 | **Recordings** | |
 | `GET /api/v1/recordings` | List |
 | `GET /api/v1/recordings/{session_id}` | Read, with the link to the video |
+| `POST /api/v1/recordings/{session_id}/request` | Ask for an archived video |
 | `POST /api/v1/recordings/{session_id}/trash` | Trash |
 | **Usage** | |
 | `GET /api/v1/usage` | List by session |
@@ -327,10 +328,30 @@ Every session is recorded, incognito ones too. Tell the people who use your inte
 After a session ends, its recording is `pending` for a while. Read
 `GET /recordings/{session_id}` every 15 seconds or so until `status` is `available`,
 then open `briefcase_link`. The link gives access to the video, so don't publish it.
+It works for an hour: read the recording again for a new one.
 The other states are `failed` and `trashed`.
 
-Trashing hides a recording from everyone in Browser. It does not promise that the
-provider deletes its copy at that moment.
+A video can be watched for one day. Then it moves to an archive, where it stays until
+`purge_at`, 180 days after it was stored. `storage` says where it is:
+
+| `storage` | Meaning | What to do |
+| --- | --- | --- |
+| `ready` | It can be watched until `ready_until` | Open `briefcase_link` |
+| `archived` | It is in the archive, and there is no link | `POST /recordings/{session_id}/request` |
+| `requested` | It is on its way. That takes up to 48 hours. | Read it again every hour or so |
+
+A requested video is `ready` for a week, and can be requested again after that. For example:
+
+```sh
+curl -X POST "$API/recordings/$SESSION/request" -H "Authorization: Bearer $TOKEN"
+```
+
+Videos are AV1 in an MP4 file, which makes them small: a busy hour takes about 5 MB, and
+pauses take almost nothing. Current Chrome, Edge and Firefox play them. Safari needs a newer
+Apple device, such as a Mac with an M3 chip or an iPhone 15 Pro. Recordings without `storage`
+were made before this and are H.264.
+
+Trashing hides a recording from everyone in Browser. Its video is deleted at `purge_at`.
 
 ## Reading the web
 
@@ -428,6 +449,7 @@ at fault, `retry_after_ms` says how long to wait.
 | 429 | `provider_rate_limited`, `accounts_unavailable` | Wait for `Retry-After`, then repeat |
 | 501 | `provider_unsupported` | Leave the option out |
 | 502, 503 | `provider_failure`, `provider_unavailable`, `accounts_unavailable`, `provider_queue_full` | Wait, then repeat as below |
+| 503 | `archive_unavailable` | The archive did not take the request. Repeat it in a few minutes. |
 | 503 | `search_unavailable` | Search and fetch are switched off here |
 
 What is safe to repeat:

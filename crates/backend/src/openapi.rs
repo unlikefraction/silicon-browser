@@ -5,7 +5,7 @@
 
 use std::sync::LazyLock;
 
-use chrono::{DateTime, TimeZone as _, Utc};
+use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use schemars::JsonSchema;
 use schemars::generate::{SchemaGenerator, SchemaSettings};
 use serde_json::{Map, Value, json};
@@ -93,6 +93,8 @@ const RUNNING: Failure =
 const REUSED: Failure = (409, "idempotency_key_reused", "This `Idempotency-Key` belongs to a different request.");
 const NOT_ACTIVE: Failure = (409, "session_not_active", "The session has ended.");
 const STATE: Failure = (409, "invalid_state", "Not possible in its present state, which `details.status` names.");
+const ARCHIVE: Failure =
+    (503, "archive_unavailable", "The archive did not take the request. Try again in a few minutes.");
 const NO_DISCOVERY: Failure = (503, "search_unavailable", "Search and fetch are switched off on this server.");
 const UNSUPPORTED: Failure = (501, "provider_unsupported", "An option which is not supported yet. Leave it out.");
 const BAD_SEARCH: Failure = (400, "invalid_provider_request", "The search provider cannot take this request.");
@@ -196,7 +198,10 @@ fn recording() -> Recording {
         status: RecordingStatus::Available,
         created_at: at(9, 0),
         trashed_at: None,
-        purge_at: None,
+        purge_at: Some(at(9, 0) + TimeDelta::days(180)),
+        storage: Some(RecordingStorage::Ready),
+        ready_until: Some(at(9, 0) + TimeDelta::days(1)),
+        requested_at: None,
     }
 }
 
@@ -382,6 +387,15 @@ fn operations(schemas: &mut Schemas) -> Vec<Operation> {
         operation!("get" "/api/v1/recordings/{session_id}" "getRecording" "Recordings" Kind::Plain,
             "Read a recording", "Poll this after a session ends, until `status` is no longer `pending`.",
             returns Recording => recording(), errors &[NOT_FOUND]),
+        operation!("post" "/api/v1/recordings/{session_id}/request" "requestRecording" "Recordings" Kind::Plain,
+            "Request an archived recording",
+            "A day after its session, a video moves to an archive. This asks for it back, which takes up to 48 \
+             hours. Read the recording until `storage` is `ready`: it can then be watched for a week. Asking \
+             again changes nothing.",
+            returns Recording => Recording {
+                briefcase_link: None, storage: Some(RecordingStorage::Requested), ready_until: None,
+                requested_at: Some(at(11, 0)), ..recording() },
+            errors &[NOT_FOUND, STATE, ARCHIVE]),
         operation!("post" "/api/v1/recordings/{session_id}/trash" "trashRecording" "Recordings" Kind::Plain,
             "Trash a recording", "Only the person who started the session can. It disappears for everyone.",
             returns Recording => Recording {

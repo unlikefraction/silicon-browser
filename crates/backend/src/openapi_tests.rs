@@ -109,7 +109,8 @@ fn the_guide_names_only_what_exists() {
         let line = |path: &str| guide.contains(&format!("| `{} {path}` |", method.to_uppercase()));
         assert!(line(&path) || line(&session) || path == "/api/v1/accounts", "{route} is not in the guide");
     }
-    let server = concat!(include_str!("server.rs"), include_str!("store.rs"));
+    let server =
+        concat!(include_str!("server.rs"), include_str!("server/recording_storage.rs"), include_str!("store.rs"));
     let errors = guide.split_once("| Status | Codes |").unwrap().1.split_once("\n\n").unwrap().0;
     for row in errors.lines().skip(2) {
         let codes = row.split('|').nth(2).unwrap();
