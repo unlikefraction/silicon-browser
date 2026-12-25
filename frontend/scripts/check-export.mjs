@@ -17,7 +17,7 @@ async function walk(directory) {
   return files;
 }
 
-for (const required of ['index.html', '404.html', 'boot.js', 'docs/index.html', 'docs/CLI.md', 'licenses/silicon-ui.txt']) {
+for (const required of ['index.html', '404.html', 'boot.js', 'docs.html', 'app.html', 'callback.html', 'docs/CLI.md', 'docs/openapi.json', 'llms.txt', 'sitemap.xml', 'robots.txt', 'og.png', 'licenses/silicon-ui.txt']) {
   if (!(await stat(path.join(out, required)).catch(() => null))?.isFile()) failures.push(`missing ${required}`);
 }
 

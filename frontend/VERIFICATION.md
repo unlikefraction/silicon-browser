@@ -1,5 +1,23 @@
 # Frontend verification
 
+## New website and dashboard — 25 December 2026
+
+The public pages, the documentation and the dashboard were rebuilt on Silicon UI 0.9.0 from npm. This section replaces the build, component and end-to-end notes of the older sections below, which stay as a record. `sync-silicon-ui.mjs` and the copied registry files are gone.
+
+`npx --yes pnpm@10.33.0 --dir frontend test` passes 57 tests. New ones cover dashboard addresses, the answer cache (joined requests, failed refreshes, account switches), long lists, one repeat for reading only, UTC usage days, the redirect from `/docs/`, and `boot.js` keeping plain anchors and sending a signed-in visitor to `/sessions`.
+
+`npx --yes pnpm@10.33.0 --dir frontend e2e` passes 38 scenarios in about 45 seconds, four at a time. Every guarantee of the previous suite is kept, including the profile sharing rules below. New scenarios cover the public pages (no framework script, no API request, every link and anchor leads somewhere), the browser history, opening every dashboard address directly, one browser after a lost answer or a double click, long lists, a second tab, and a busy server. Every page is opened at 1440, 1024, 768 and 390 px in light and dark.
+
+The API is mocked in these checks. A real Carbon sign-in, a real Silicon token, a live view and a recording still need one pass against the deployed service. The nginx configuration in the deployment guide has not been run: check it with `nginx -t`.
+
+## Profile sharing by account ID — 15 October 2026
+
+`npm test` passes 50 tests, including optional access metadata and preservation of stored UUID selectors. The complete headless Chrome suite passes all 39 scenarios, including light/dark layouts at 1440, 1024, 768, and 390 px.
+
+Profile scenarios validate Carbon and Silicon IDs with optional `@`, reject malformed new IDs, resolve known IDs to UUID grants, preserve and remove pending grants across reloads, show activation after refresh, keep the owner immutable, and retain UUID grants when display handles change or are reused. Name-only edits omit access. A separate 390 px check covers the pending-grants editor. With `E2E_SCREENSHOTS` set, the suite saves pending profile cards, the desktop/mobile access editor, and the activated grants.
+
+The API remains mocked for these frontend checks; Accounts resolution and activation are verified separately by backend tests.
+
 ## Next.js and Silicon UI — 13 October 2026
 
 The website is now a Next.js static export (Pages Router, `output: 'export'`) that uses Silicon UI components installed verbatim from the registry. Run the checks with the pinned package manager, `npx --yes pnpm@10.33.0`, from the repository root.

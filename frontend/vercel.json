@@ -3,18 +3,45 @@
   "framework": "nextjs",
   "buildCommand": "npx --yes pnpm@10.33.0 run build",
   "installCommand": "npx --yes pnpm@10.33.0 install --frozen-lockfile",
+  "redirects": [
+    {
+      "source": "/docs/",
+      "destination": "/docs",
+      "permanent": true
+    }
+  ],
   "rewrites": [
     {
-      "source": "/docs",
-      "destination": "/docs/index.html"
-    },
-    {
       "source": "/auth/callback",
-      "destination": "/index.html"
+      "destination": "/callback.html"
     },
     {
-      "source": "/sessions/:id/live",
-      "destination": "/index.html"
+      "source": "/sessions",
+      "destination": "/app.html"
+    },
+    {
+      "source": "/sessions/:path*",
+      "destination": "/app.html"
+    },
+    {
+      "source": "/profiles",
+      "destination": "/app.html"
+    },
+    {
+      "source": "/profiles/:path*",
+      "destination": "/app.html"
+    },
+    {
+      "source": "/recordings",
+      "destination": "/app.html"
+    },
+    {
+      "source": "/usage",
+      "destination": "/app.html"
+    },
+    {
+      "source": "/settings",
+      "destination": "/app.html"
     }
   ],
   "headers": [
@@ -23,7 +50,7 @@
       "headers": [
         {
           "key": "Cache-Control",
-          "value": "no-store"
+          "value": "no-cache"
         },
         {
           "key": "X-Content-Type-Options",
@@ -40,7 +67,43 @@
       ]
     },
     {
+      "source": "/auth/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        }
+      ]
+    },
+    {
+      "source": "/sessions/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        }
+      ]
+    },
+    {
       "source": "/_next/static/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    },
+    {
+      "source": "/fonts/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    },
+    {
+      "source": "/art/(.*)",
       "headers": [
         {
           "key": "Cache-Control",

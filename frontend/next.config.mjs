@@ -9,6 +9,8 @@ const nextConfig = {
   productionBrowserSourceMaps: false,
   poweredByHeader: false,
   images: { unoptimized: true },
+  // Silicon UI ships CSS modules next to its JavaScript.
+  transpilePackages: ['@teamofsilicons/silicon-ui'],
   // `next dev` would otherwise write AGENTS.md and CLAUDE.md into this folder.
   agentRules: false,
   env: { SB_BACKEND_ORIGIN: backendOrigin(process.env.SB_PUBLIC_BACKEND_URL) },
