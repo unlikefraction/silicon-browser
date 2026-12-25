@@ -1,6 +1,6 @@
 # Silicon Browser frontend
 
-The public website, the documentation and the dashboard of Silicon Browser, built with Next.js (Pages Router, `output: 'export'`) and [Silicon UI](https://ui.teamofsilicons.com). The export is a folder of plain files, served by nginx on the AWS host; the Rust API runs separately.
+The public website, the documentation and the dashboard of Silicon Browser, built with Next.js (Pages Router, `output: 'export'`) and [Silicon UI](https://ui.teamofsilicons.com). The export is a folder of plain files, served by Caddy on the AWS server; the Rust API runs separately.
 
 ## Where things are
 
@@ -51,7 +51,7 @@ pnpm --dir frontend run build
 
 The package manager is pinned to pnpm 10.33.0 in `package.json`; run it as `npx --yes pnpm@10.33.0` for a frozen install and build. `build` runs `tsc`, `next build --webpack`, `publish-docs.mjs`, and `scripts/check-export.mjs`. The last step fails if the export contains an executable inline script, an inline event handler, or a source map.
 
-The output in `frontend/out` is static, and the API is called directly, without cookies or redirect following. Addresses, cache rules and security headers are in `vercel.json`; production nginx mirrors them, and [the deployment guide](../docs/DEPLOYMENT.md) has that configuration.
+The output in `frontend/out` is static, and the API is called directly, without cookies or redirect following. Addresses, cache rules and security headers are in `vercel.json`; production Caddy mirrors them, and [the deployment guide](../docs/DEPLOYMENT.md) links to that configuration.
 
 `SB_PUBLIC_BACKEND_URL` is the only frontend configuration. It defaults to `https://backend.browser.teamofsilicons.com` and may be set to `http://127.0.0.1:8091` for local development. Visitor URLs cannot change it. Keep app secrets and provider credentials on the backend.
 
