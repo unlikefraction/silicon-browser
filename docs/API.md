@@ -8,6 +8,7 @@ read the web, from your own interface, app or script.
 - **App ID in Silicon Accounts:** `browser`
 - **Every field and error:** [`/api/v1/openapi.json`](https://backend.browser.teamofsilicons.com/api/v1/openapi.json) (OpenAPI 3.1)
 - **From Rust:** the [`silicon-browser` client](../crates/client/README.md) covers all of it
+- **License:** free for any use, see [License](#license)
 
 ## Start a browser in three requests
 
@@ -474,6 +475,15 @@ Browser does not see or keep what you do in a browser.
 - [Watch a Silicon work, and take over](interfaces/watch-and-take-over.md)
 - [Stay signed in with a shared profile](interfaces/stay-signed-in.md)
 - [Research without opening a browser](interfaces/research.md)
+
+## License
+
+Anyone may use this API to build, distribute and run interfaces, also commercially.
+There is nothing to pay for that permission, and you don't have to credit Browser or
+ask us first.
+
+This is about the API. Browser's source code has its own
+[MIT license](https://github.com/unlikefraction/silicon-browser/blob/main/LICENSE).
 
 ## Something doesn't work?
 

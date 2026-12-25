@@ -74,5 +74,6 @@ and Apple Silicon locally. The receipts are attached to the release.
 | crates.io | `silicon-browser-shared`, `silicon-browser`, `silicon-browser-cli` 3.1.0, from the same commit |
 | npm | tarball prepared, SHA-256 `05dd914862577565974355ecb41072efa29005a37574c00bbb677a83ad95f80e`; publishing needs the owner's confirmation |
 
-The Silicon Apps listing links the interface API guide and three use cases. No interface
-license has been chosen.
+The Silicon Apps listing links the interface API guide and three use cases. The interface
+license was set to `free` later the same day: anyone may build on the API, also
+commercially, without payment or credit.

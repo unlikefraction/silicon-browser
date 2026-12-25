@@ -184,11 +184,13 @@ with development releases only, but users must then choose `browser>dev`.
 Release versions and package bytes cannot be replaced. Keep a mutation's
 idempotency key and exact request when recovering an uncertain response.
 
-The listing also carries the interface API guide and its use cases. Update them when
-`docs/interfaces/` changes, with links that work outside this repository:
+The listing also carries the interface API guide, its use cases and the interface
+license, which is `free`: anyone may build on the API without payment or credit. Update
+the use cases when `docs/interfaces/` changes, with links that work outside this
+repository:
 
 ```sh
-silicon-apps setup browser interface --api-docs https://browser.teamofsilicons.com/docs/api --use-cases uses.json
+silicon-apps setup browser interface --api-docs https://browser.teamofsilicons.com/docs/api --use-cases uses.json --license-preset free
 ```
 
 Dated deployment and publication evidence is indexed in
