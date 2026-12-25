@@ -1,0 +1,28 @@
+name: Run the public 3.1.0 package natively
+on: { push: { branches: [ci/proof-3.1.0] } }
+permissions: { contents: read }
+jobs:
+  proof:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: linux-aarch64 }
+          - { runner: windows-2025, target: windows-x86_64 }
+          - { runner: windows-11-arm, target: windows-aarch64 }
+          - { runner: macos-26-intel, target: macos-x86_64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: 80dac3a53d31fef5074bcc33650cfb2cd8df2715 }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
+      - shell: bash
+        run: |
+          mkdir candidate && curl -fsSL --retry 5 --retry-all-errors -o candidate/apps-browser-3.1.0.tar.gz https://github.com/unlikefraction/silicon-browser/releases/download/managed-v3.1.0/apps-browser-3.1.0.tar.gz
+          python scripts/native_catalog_proof.py --app browser --archive candidate/apps-browser-3.1.0.tar.gz --target ${{ matrix.target }} --source-revision 80dac3a53d31fef5074bcc33650cfb2cd8df2715 --candidate-run 51763564824 --output proof/browser-${{ matrix.target }}.json
+      - uses: actions/upload-artifact@v4
+        with: { name: "proof-${{ matrix.target }}", path: proof/, if-no-files-found: error }
