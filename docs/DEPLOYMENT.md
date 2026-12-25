@@ -1,9 +1,10 @@
 # Deployment
 
 The frontend runs at `https://browser.teamofsilicons.com`; a native Rust API runs
-at `https://backend.browser.teamofsilicons.com`. Both are served from the existing
-AWS host, with nginx serving the built website. Local CLI controllers connect
-directly to remote browsers. The API host needs no Chromium or browser controller.
+at `https://backend.browser.teamofsilicons.com`. Both are served from an AWS
+server shared with other products, where Caddy serves the built website and passes
+API requests on. Browser's part of that server is in `deploy/shared-host/`. Local
+CLI controllers connect directly to remote browsers. The API host needs no Chromium or browser controller.
 
 ## Backend configuration
 
@@ -17,7 +18,7 @@ is required; search is enabled by a comma-separated `TINYFISH_API_KEYS` pool.
 Any website may call the API with an access token: it answers every origin, never
 with credentials, and lets browsers remember that for two hours. Only the website's
 own sign-in, `/api/v1/auth/attempts*`, is limited to `SB_ORIGIN`. Do not add CORS
-headers in nginx.
+headers in Caddy.
 
 While a session runs, the API keeps one WebSocket to its remote browser, which
 makes pages open in the session's language. The host therefore needs outbound
@@ -112,7 +113,9 @@ opened on an earlier release can still load their hashed files; a same-named
 file with different bytes is an error. Retain the previous directory for
 rollback.
 
-The vhost `/etc/nginx/conf.d/browser-frontend.conf` mirrors `frontend/vercel.json`:
+Browser's part of `/etc/caddy/Caddyfile` is
+[deploy/shared-host/Caddyfile](../deploy/shared-host/Caddyfile). It mirrors
+`frontend/vercel.json`:
 
 | Address | File | `Cache-Control` |
 | --- | --- | --- |
@@ -130,62 +133,20 @@ the addresses that can carry a sign-in code or a live invitation. Files under
 `/fonts/` and `/art/` carry a version in their name: change the name when you
 change the file.
 
-This replaces the location blocks and the `Cache-Control` header of the previous
-vhost. The maps belong inside `http {}`, the rest in the 443 `server`:
+The other products on the server have their own parts of that file: change only
+Browser's. Caddy gets and renews the certificates itself. The service's memory limit
+there is `deploy/shared-host/90-shared-host.conf`, installed in
+`/etc/systemd/system/silicon-browser.service.d/`. It replaces the limit in
+`deploy/silicon-browser.service`.
 
-```nginx
-map $status $silicon_browser_found {
-    200     1;
-    206     1;
-    304     1;
-    308     1;
-    default 0;
-}
-# $request_uri, because try_files changes $uri to the file it found.
-map "$silicon_browser_found:$request_uri" $silicon_browser_cache {
-    "~^1:/(_next/static|fonts|art)/" "public, max-age=31536000, immutable";
-    "~^1:/(auth|sessions)/"          "no-store";
-    "~^1:"                           "no-cache";
-    default                          "no-store";
-}
-
-# 443 server
-http2 on;
-gzip on;
-gzip_vary on;
-gzip_min_length 1024;
-gzip_types text/css text/markdown text/plain text/javascript application/javascript application/json application/xml image/svg+xml;
-
-add_header Cache-Control $silicon_browser_cache always;
-add_header X-Content-Type-Options "nosniff" always;
-add_header Referrer-Policy "no-referrer" always;
-add_header Content-Security-Policy "<the policy from vercel.json>" always;
-
-error_page 404 /404.html;
-absolute_redirect off;
-
-location = /                { try_files /index.html =404; }
-location = /docs/           { return 308 /docs; }
-location = /auth/callback   { try_files /callback.html =404; }
-location ~ ^/(sessions|profiles)(/[^/]+)*$   { try_files /app.html =404; }
-location ~ ^/(recordings|usage|settings)$    { try_files /app.html =404; }
-location ~ ^/(app|callback|index|404)$       { return 404; }
-location ~ \.html$          { internal; }
-location /                  { try_files $uri $uri.html =404; }
-```
-
-Keep all headers at server level: an `add_header` inside a location drops every
-inherited one. Use `listen 443 ssl http2;` instead of `http2 on;` before nginx
-1.25.1. Keep the port-80 redirect and the HTTP webroot `/var/www/certbot`, used
-for certificate renewal, as they are.
-
-Run `nginx -t` on the candidate before replacing the live file, then switch the
-root and the configuration together in one `systemctl reload nginx`. Verify the
-table above, one copy of each header, and that misses such as `/api/v1/me`,
-`/auth/callback/`, `/app`, `/app.html` and a missing `/_next/static/` file return
-404 with the branded page and `no-store`. To roll back, restore the previous
-vhost file, which brings back the old root and rules together, and reload; tabs
-opened on the new release must then be reloaded. Preserve the API vhost.
+Run `caddy validate --config <file> --adapter caddyfile` on the candidate before
+replacing the live file. Point `/opt/silicon-browser/web-current` at the new
+release directory, and run `systemctl reload caddy` when the configuration changed.
+Verify the table above, one copy of each header, and that misses such as
+`/api/v1/me`, `/auth/callback/`, `/app`, `/app.html` and a missing
+`/_next/static/` file return 404 with the branded page and `no-store`. To roll
+back, point `web-current` at the previous directory; tabs opened on the new
+release must then be reloaded.
 Production does not depend on Vercel: `vercel.json` drives preview builds, the
 local preview and the tests.
 
@@ -204,7 +165,7 @@ npx --yes pnpm@10.33.0 --dir frontend preview
 ```
 
 The preview (`dev.mjs`) serves `frontend/out` on `http://127.0.0.1:8092` with
-the routes and headers from `vercel.json`, which mirror nginx, including the
+the routes and headers from `vercel.json`, which mirror Caddy, including the
 branded 404. With the same local-API build,
 `npx --yes pnpm@10.33.0 --dir frontend e2e` runs the end-to-end suite in
 headless Google Chrome against an in-memory API mock, so no backend is needed;

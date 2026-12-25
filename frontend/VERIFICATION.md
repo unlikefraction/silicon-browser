@@ -8,7 +8,7 @@ The public pages, the documentation and the dashboard were rebuilt on Silicon UI
 
 `npx --yes pnpm@10.33.0 --dir frontend e2e` passes 38 scenarios in about 45 seconds, four at a time. Every guarantee of the previous suite is kept, including the profile sharing rules below. New scenarios cover the public pages (no framework script, no API request, every link and anchor leads somewhere), the browser history, opening every dashboard address directly, one browser after a lost answer or a double click, long lists, a second tab, and a busy server. Every page is opened at 1440, 1024, 768 and 390 px in light and dark.
 
-The API is mocked in these checks. A real Carbon sign-in, a real Silicon token, a live view and a recording still need one pass against the deployed service. The nginx configuration in the deployment guide has not been run: check it with `nginx -t`.
+The API is mocked in these checks. A real Carbon sign-in, a real Silicon token, a live view and a recording still need one pass against the deployed service.
 
 ## Profile sharing by account ID — 15 October 2026
 

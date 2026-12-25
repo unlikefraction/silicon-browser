@@ -1,0 +1,65 @@
+# Browser's part of the shared server's /etc/caddy/Caddyfile, as it runs since 2026-12-25.
+# The rest of that file belongs to the other products on the server.
+# The website part mirrors frontend/vercel.json.
+
+browser.teamofsilicons.com {
+    root * /opt/silicon-browser/web-current
+    encode zstd gzip
+    map {http.request.orig_uri.path} {browser_cache} {
+        ~^/(_next/static|fonts|art)/ "public, max-age=31536000, immutable"
+        ~^/(auth|sessions)/ "no-store"
+        default "no-cache"
+    }
+    header Cache-Control {browser_cache}
+    header X-Content-Type-Options "nosniff"
+    header Referrer-Policy "no-referrer"
+    header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src https://backend.browser.teamofsilicons.com http://127.0.0.1:8091; img-src 'self' data:; frame-src https:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    route {
+        redir /docs/ /docs 308
+        @app path_regexp ^/((sessions|profiles)(/[^/]+)*|recordings|usage|settings)$
+        @callback path /auth/callback
+        @hidden path_regexp (^/(app|callback|index|404)$|\.html$)
+        handle @app {
+            rewrite * /app.html
+            file_server {
+                disable_canonical_uris
+            }
+        }
+        handle / {
+            rewrite * /index.html
+            file_server {
+                disable_canonical_uris
+            }
+        }
+        handle @callback {
+            rewrite * /callback.html
+            file_server {
+                disable_canonical_uris
+            }
+        }
+        handle @hidden {
+            error 404
+        }
+        handle {
+            try_files {path} {path}.html =404
+            file_server {
+                disable_canonical_uris
+            }
+        }
+    }
+    handle_errors {
+        header Cache-Control "no-store"
+        rewrite * /404.html
+        file_server {
+            disable_canonical_uris
+        }
+    }
+}
+backend.browser.teamofsilicons.com {
+    request_body {
+        max_size 1MiB
+    }
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Forwarded-For {client_ip}
+    }
+}
