@@ -1,6 +1,6 @@
 # Silicon Browser architecture
 
-Browser 3.1.0 uses Silicon Accounts for identity and Silicon Apps for CLI
+Browser 3.2.0 uses Silicon Accounts for identity and Silicon Apps for CLI
 distribution. Carbons sign in on the website; Silicons exchange a Browser-bound
 short-lived token from `silicon-accounts`. There is no organization selection.
 Login persists across CLI invocations and website reloads. The CLI's

@@ -2,7 +2,7 @@
 
 `browser` uses Silicon Accounts and is distributed through Silicon Apps. Install
 on supported Linux targets with `silicon-apps install browser`. macOS and Linux
-can also use `npm install -g silicon-browser@3.1.0`. Apps owns
+can also use `npm install -g silicon-browser@3.2.0`. Apps owns
 updates; Browser does not run a second updater.
 
 ## Discovery and sign-in
@@ -159,7 +159,7 @@ command's help for the accepted fields. `recording rm` hides a Browser record.
 A recording can be watched for a day. Then its video moves to an archive for 180 days.
 `recording request` asks for it back. That takes up to 48 hours, and it can then be
 watched for a week. `recording show` prints where the video is and until when.
-`recording request` needs a CLI newer than 3.1.0.
+`recording request` needs CLI 3.2.0 or newer.
 
 Automatic Briefcase delivery is retired with the old OBO protocol; see
 [recording status](BRIEFCASE_INTEGRATION.md). Native local recording commands

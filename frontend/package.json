@@ -1,7 +1,7 @@
 {
   "name": "silicon-browser-frontend",
   "private": true,
-  "version": "3.1.0",
+  "version": "3.2.0",
   "type": "module",
   "scripts": {
     "build": "NEXT_TELEMETRY_DISABLED=1 tsc --noEmit && NEXT_TELEMETRY_DISABLED=1 next build --webpack && node publish-docs.mjs && node scripts/check-export.mjs",

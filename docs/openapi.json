@@ -1332,7 +1332,7 @@
     "description": "Read the guide at https://browser.teamofsilicons.com/docs/api first: it explains sign-in, errors, retries and how to drive a browser.",
     "summary": "Start real browsers, watch them live, and read the web.",
     "title": "Silicon Browser API",
-    "version": "3.1.0"
+    "version": "3.2.0"
   },
   "openapi": "3.1.0",
   "paths": {
