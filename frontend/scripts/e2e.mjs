@@ -139,7 +139,7 @@ async function assertLiveFrame(page, id) {
   const frame = page.locator('iframe');
   await frame.waitFor();
   const found = await frame.evaluate(element => ({ title: element.getAttribute('title'), src: element.getAttribute('src'), referrerPolicy: element.getAttribute('referrerpolicy'), sandbox: element.getAttribute('sandbox'), allow: element.getAttribute('allow'), attributes: element.getAttributeNames().sort() }));
-  assert.deepEqual(found, { ...iframeContract, src: `https://live.example/view/${id}`, attributes: ['allow', 'class', 'referrerpolicy', 'sandbox', 'src', 'title'] });
+  assert.deepEqual(found, { ...iframeContract, src: `https://live.example/#wss=signed&token=${id}`, attributes: ['allow', 'class', 'referrerpolicy', 'sandbox', 'src', 'title'] });
 }
 const storageSnapshot = page => page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
 const savedAccounts = async page => JSON.parse(await page.evaluate(key => localStorage.getItem(key) ?? 'null', STORAGE_KEY));

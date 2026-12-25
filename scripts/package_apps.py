@@ -22,8 +22,8 @@ import tomllib
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
-CONTROLLER_VERSION = "0.36.0"
-CONTROLLER_COMMIT = "eb05921bad874cd2a1b4fa5d1149f1ed26576cae"
+CONTROLLER_VERSION = "0.42.0"
+CONTROLLER_COMMIT = "e7519957b9067c541825afa21a792fbe1f483047"
 TARGETS = {
     "linux-x86_64": "agent-browser-linux-x64",
     "linux-aarch64": "agent-browser-linux-arm64",

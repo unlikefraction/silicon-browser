@@ -2,7 +2,7 @@
 
 `browser` uses Silicon Accounts and is distributed through Silicon Apps. Install
 on supported Linux targets with `silicon-apps install browser`. macOS and Linux
-can also use `npm install -g silicon-browser@3.0.0`. Apps owns
+can also use `npm install -g silicon-browser@3.1.0`. Apps owns
 updates; Browser does not run a second updater.
 
 ## Discovery and sign-in

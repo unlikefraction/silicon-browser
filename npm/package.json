@@ -1,6 +1,6 @@
 {
   "name": "silicon-browser",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Silicon Browser managed CLI",
   "license": "MIT",
   "type": "module",

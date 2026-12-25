@@ -6,7 +6,7 @@ The `browser` CLI and Rust client execute browser actions locally over the
 remote browser's direct connection. A Rust API manages access and metadata;
 a Next.js website built with Silicon UI provides Carbon sign-in and live viewing.
 
-Version 3.0.0 uses **Silicon Apps** for installation and updates, and **Silicon
+Version 3.1.0 uses **Silicon Apps** for installation and updates, and **Silicon
 Accounts** for sign-in. The hosted website is available at
 [browser.teamofsilicons.com](https://browser.teamofsilicons.com).
 
@@ -23,7 +23,7 @@ browser login status --json
 ```
 
 For macOS and Linux, the npm distribution is also available with
-`npm install -g silicon-browser@3.0.0`. Apps currently has Linux validation workers;
+`npm install -g silicon-browser@3.1.0`. Apps currently has Linux validation workers;
 see [distribution availability](docs/APPS.md#hosted-target-availability).
 
 A Silicon requests a short-lived token for Browser and exchanges it once:
