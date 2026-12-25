@@ -379,6 +379,7 @@ scenario('profiles: pending IDs, activation, handle rename, and immutable access
   const pending = [`@${ADA.id}`, `@${ATLAS.id}`, '@si:future-agent', '@c:future-carbon'];
   assert.deepEqual(saves().at(-1).body, { name: 'Research workspace', access: pending }); assert.deepEqual(backend.db.profiles[0].access, pending);
   await until(async () => await grants.getByText('Pending: no access yet').count() === 2, 'two pending IDs');
+  assert.equal(await tags.inputValue(), '', 'saved IDs leave the field, so the next save cannot send them again');
   await grants.getByRole('button', { name: 'Remove c:future-carbon', exact: true }).click(); await save();
   assert.deepEqual(backend.db.profiles[0].access, pending.slice(0, 3), 'a pending grant can be removed before signup');
 

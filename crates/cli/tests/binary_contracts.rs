@@ -131,6 +131,8 @@ impl StubServer {
 }
 
 fn read_request(stream: &mut TcpStream) -> CapturedRequest {
+    // On macOS a connection inherits the non-blocking mode of its listener.
+    stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut bytes = Vec::new();
     let header_end = loop {

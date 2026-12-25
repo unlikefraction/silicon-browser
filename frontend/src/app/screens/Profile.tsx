@@ -97,7 +97,7 @@ function Grants({ profile, grants, onRemove, disabled }: { profile: ProfileData;
 
 function Edit({ profile }: { profile: ProfileData }) {
   const workspace = useWorkspace(), { toast } = useToastStack();
-  const [removed, setRemoved] = useState<string[]>([]), [added, setAdded] = useState<string[]>([]);
+  const [removed, setRemoved] = useState<string[]>([]), [added, setAdded] = useState<string[]>([]), [saves, setSaves] = useState(0);
   const field = useRef<HTMLFieldSetElement>(null);
   const grants = profileAccess(profile).filter(grant => !removed.includes(grant.selector));
   const save = useAction(async (name: string) => {
@@ -107,7 +107,8 @@ function Edit({ profile }: { profile: ProfileData }) {
     const next = [...new Set([...grants.map(grant => grant.selector), ...additions])];
     const changed = next.length !== profile.access.length || next.some((selector, index) => selector !== profile.access[index]);
     await workspace.saveProfile(profile.id, { name, ...(changed ? { access: next } : {}) });
-    setRemoved([]); setAdded([]);
+    // The field keeps its own draft, which would be sent again by the next save and give back access just removed. A new field starts empty.
+    setRemoved([]); setAdded([]); setSaves(count => count + 1);
     toast({ type: 'success', title: 'Profile saved', description: name });
   });
   const submit = (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); void save.run(String(new FormData(event.currentTarget).get('name')).trim()); };
@@ -115,7 +116,7 @@ function Edit({ profile }: { profile: ProfileData }) {
     <form className={styles.form} data-column onSubmit={submit}>
       <Input name="name" label="Name" required maxLength={100} defaultValue={profile.name} autoComplete="off" />
       <Grants profile={profile} grants={grants} disabled={save.pending} onRemove={selector => setRemoved(current => [...current, selector])} />
-      <Access field={field} label="Add people or Silicons" value={added} onChange={setAdded} disabled={save.pending} />
+      <Access key={saves} field={field} label="Add people or Silicons" value={added} onChange={setAdded} disabled={save.pending} />
       <Failure error={save.error} />
       <div className={styles.buttons}><Button type="submit" loading={save.pending} onMouseDown={keepFocus}>Save changes</Button></div>
     </form>

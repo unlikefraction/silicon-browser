@@ -34,7 +34,8 @@ test('Next.js builds a static export with no server routes, headers, or source m
 test('vercel.json routes the dashboard and callback statically, never proxies APIs, and sends the strict policy', async () => {
   const config = await readJson('../vercel.json');
   const { packageManager } = await readJson('../package.json');
-  assert.equal(config.framework, 'nextjs');
+  // Vercel previews serve the exported folder as it is, like nginx.
+  assert.equal(config.framework, null); assert.equal(config.outputDirectory, 'out');
   assert.equal(config.outputDirectory, undefined);
   assert.equal(config.buildCommand, `npx --yes ${packageManager} run build`);
   assert.equal(config.installCommand, `npx --yes ${packageManager} install --frozen-lockfile`);
