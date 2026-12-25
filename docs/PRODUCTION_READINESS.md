@@ -15,7 +15,7 @@ their output. See [deployment](DEPLOYMENT.md), [HTTP API](API.md),
 
 | Record | What it establishes |
 | --- | --- |
-| [Browser 3.1.0 release](operations/browser-3.1.0-2026-12-25.md) | Migration rehearsal on real data, backup, API and website switch, English pages from Germany, timings against 3.0.0, six native proofs, and GitHub/Silicon Apps/Cargo publication. |
+| [Browser 3.1.0 release](operations/browser-3.1.0-2026-12-25.md) | Migration rehearsal on real data, backup, API and website switch, English pages from Germany, timings against 3.0.0, six native proofs, and GitHub/Silicon Apps/Cargo/npm publication. |
 | [Next.js and native Silicon UI frontend](operations/frontend-nextjs-2026-10-13.md) | Pre-deployment validation: 49 unit tests, 38 browser scenarios, 178 screenshots and 53 exact registry files; linked frontend release holds deployment evidence. |
 | [Browser 3.0.0 telemetry removal](operations/browser-3.0.0-2026-10-12.md) | 271 Rust/47 frontend checks, six native proofs, live API retirement and zero new telemetry rows, preserved data, and npm/Cargo/GitHub/Silicon Apps 3.0 publication. |
 | [Browser 2.0.0 release](operations/browser-2.0.0-2026-10-10.md) | Organization-free contract, preserved data, 291 Rust/48 frontend checks, six native artifacts, live account/provider smoke and publication evidence. |

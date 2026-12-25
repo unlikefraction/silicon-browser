@@ -23,7 +23,8 @@ merged in [pull request 7](https://github.com/unlikefraction/silicon-browser/pul
 - The website is release `80dac3a53d31fef5074bcc33650cfb2cd8df2715`. The new nginx file was
   tried on a private port first; then all 125 files, the headers, the redirects and the
   404 answers were checked on the live address. The previous vhost is kept as
-  `/etc/nginx/conf.d/browser-frontend.pre-3.1.0`.
+  `/etc/nginx/conf.d/browser-frontend.pre-3.1.0`. Later releases the same day changed only
+  documentation and one sentence on the developers page.
 - Two hours later: no 5xx answers, no restarts, about 27 MB of memory.
 
 ## Live checks
@@ -72,7 +73,7 @@ and Apple Silicon locally. The receipts are attached to the release.
 | [GitHub](https://github.com/unlikefraction/silicon-browser/releases/tag/managed-v3.1.0) | latest |
 | Silicon Apps | production `54dbee57-e19f-4988-95dd-a2366a7b27a2`, all six targets |
 | crates.io | `silicon-browser-shared`, `silicon-browser`, `silicon-browser-cli` 3.1.0, from the same commit |
-| npm | tarball prepared, SHA-256 `05dd914862577565974355ecb41072efa29005a37574c00bbb677a83ad95f80e`; publishing needs the owner's confirmation |
+| npm | `silicon-browser` 3.1.0, latest; tarball SHA-256 `05dd914862577565974355ecb41072efa29005a37574c00bbb677a83ad95f80e`. A fresh install runs 3.1.0, and its four binaries are the ones tested above |
 
 The Silicon Apps listing links the interface API guide and three use cases. The interface
 license was set to `free` later the same day: anyone may build on the API, also
