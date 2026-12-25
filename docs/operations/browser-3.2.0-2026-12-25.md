@@ -38,14 +38,22 @@ works is in [the deployment guide](../DEPLOYMENT.md#recordings).
 | --- | --- | --- |
 | 12.8 minutes, news pages | 22.3 MB | 1.1 MB |
 | 20.9 minutes | 12.9 MB | 0.5 MB |
+| 120.0 minutes, busy; the slowest, 223 s to compress | 64.2 MB | 1.4 MB |
 | 120.1 minutes, a page which did not move | 4.0 MB | 8 KB |
 
 - The first 17 sessions to end after the switch were all stored, on average 28 seconds later.
-- Of the 742 older recordings, about 370 were already deleted by the provider, which keeps
-  them for 8 to 10 days. The rest were being stored, newest first, when this was written.
+- Within 80 minutes every recording the provider still had was stored: 438 videos,
+  35.2 hours, 32 MB. None had to be stored uncompressed. 382 older ones were already gone;
+  the provider keeps them for 8 to 10 days.
+- CLI 3.2.0 from npm, signed in: it listed the recordings, downloaded a stored one at full
+  length, and refused a request for one which is gone. A new session's recording could be
+  watched 27 seconds after the session ended.
 - An archive request was accepted for a test video. Its return, up to 48 hours later, was not
-  yet seen. A busy 2-hour recording had not come through yet either; if one takes too long to
-  compress, the original is stored.
+  yet seen.
+
+Browser was moved to another server at 14:35 UTC that day, in separate work. The backup path
+and the health check above are from the server before it. The two CLI checks ran after the
+move.
 
 ## Packages
 
@@ -71,4 +79,4 @@ and Apple Silicon on the maintainer's Mac. The receipts are attached to the rele
 | [GitHub](https://github.com/unlikefraction/silicon-browser/releases/tag/managed-v3.2.0) | latest |
 | crates.io | `silicon-browser-shared`, `silicon-browser`, `silicon-browser-cli` 3.2.0, from the same content |
 | npm | `silicon-browser` 3.2.0, latest; tarball SHA-256 `4650820e32ac710d3060e4a4f1d811da4c672206b4183c69c349b76a020947bd`. A fresh install runs 3.2.0, and its four binaries are the ones tested above |
-| Silicon Apps | not yet: its login had ended because the Silicon's key was replaced that day |
+| Silicon Apps | production `9fdd17f8-2790-48ca-bb99-aa77875ecdcc`, all six targets. A fresh install runs 3.2.0 |
