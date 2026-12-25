@@ -19,7 +19,7 @@ FRAMES_PER_SECOND = 4
 # A still page is stored again every 30 seconds, so the video never ends much earlier than the session.
 FILTER = f'fps={FRAMES_PER_SECOND}:round=near,mpdecimate=hi=768:lo=320:frac=0.02:keep=3:max=120,format=yuv420p'
 # Slowest and smallest first: the encoder preset, and the frames a second it manages on this function.
-PRESETS = ((4, 5), (6, 12), (8, 30), (10, 60))
+PRESETS = ((4, 4), (6, 10), (8, 20), (10, 26))
 # Leave time to download and store the video.
 ENCODING_SHARE = 0.7
 STORING_SECONDS = 60
