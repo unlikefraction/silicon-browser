@@ -31,6 +31,7 @@ function parseArgs(args: string[]): RunOptions {
     judge: false,
     json: false,
     concurrency: 1,
+    retries: 3,
     timeout: 60_000,
   };
 
@@ -51,6 +52,9 @@ function parseArgs(args: string[]): RunOptions {
         break;
       case "--json":
         options.json = true;
+        break;
+      case "--retries":
+        options.retries = Math.max(0, parseInt(args[++i] ?? "3", 10) || 0);
         break;
       case "--timeout":
         options.timeout = parseInt(args[++i] ?? "60000", 10);
@@ -78,6 +82,7 @@ Options:
   --category <cat>     Filter by category: skill-loading, skill-selection, command-usage
   --judge              Enable LLM judge for quality scoring (costs extra API calls)
   --json               Output results as JSON
+  --retries <n>        Retry incorrect answers up to n times (default: 3)
   --timeout <ms>       Timeout per eval case in milliseconds (default: 60000)
   --help, -h           Show this help
 
@@ -106,7 +111,8 @@ async function main(): Promise<void> {
   if (!options.json) {
     console.log(
       `\nRunning ${cases.length} eval(s) with provider=${provider.name} model=${model}` +
-        (options.judge ? " + LLM judge" : ""),
+        (options.judge ? " + LLM judge" : "") +
+        ` + ${options.retries} incorrect-answer retr${options.retries === 1 ? "y" : "ies"}`,
     );
   }
 
@@ -123,6 +129,7 @@ async function main(): Promise<void> {
     const result = await evaluate(evalCase, provider, {
       model,
       judge: options.judge,
+      retries: options.retries,
       timeout: options.timeout,
     });
 

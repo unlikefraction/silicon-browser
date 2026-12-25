@@ -51,6 +51,8 @@ export interface EvalResult {
   caseName: string;
   category: Category;
   pass: boolean;
+  attempts: number;
+  retriesUsed: number;
   patternResults: PatternResult[];
   judge?: JudgeResult;
   response: string;
@@ -74,5 +76,6 @@ export interface RunOptions {
   judge: boolean;
   json: boolean;
   concurrency: number;
+  retries: number;
   timeout: number;
 }

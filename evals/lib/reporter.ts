@@ -15,8 +15,13 @@ export function printResult(result: EvalResult): void {
   const icon = result.error ? ERR : result.pass ? PASS : FAIL;
   const status = result.error ? "ERROR" : result.pass ? "PASS" : "FAIL";
   const duration = `${DIM}${result.durationMs}ms${RESET}`;
+  const attempts = result.attempts > 1
+    ? ` ${DIM}(${result.attempts} attempts)${RESET}`
+    : "";
 
-  console.log(`  ${icon} ${padRight(result.caseName, 50)} ${status}  ${duration}`);
+  console.log(
+    `  ${icon} ${padRight(result.caseName, 50)} ${status}  ${duration}${attempts}`,
+  );
 
   if (result.error) {
     console.log(`    ${DIM}Error: ${result.error}${RESET}`);
@@ -131,6 +136,8 @@ export function printResultsJson(
       name: r.caseName,
       category: r.category,
       pass: r.pass,
+      attempts: r.attempts,
+      retriesUsed: r.retriesUsed,
       durationMs: r.durationMs,
       error: r.error,
       patterns: r.patternResults,

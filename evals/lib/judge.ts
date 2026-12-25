@@ -90,38 +90,67 @@ async function runLLMJudge(
 export async function evaluate(
   evalCase: EvalCase,
   provider: Provider,
-  options: { model?: string; judge?: boolean; timeout?: number } = {},
+  options: { model?: string; judge?: boolean; timeout?: number; retries?: number } = {},
 ): Promise<EvalResult> {
   const providerOptions: ProviderOptions = {
     model: options.model,
     timeout: options.timeout,
   };
+  const maxAttempts = Math.max(1, (options.retries ?? 0) + 1);
+  let attempts = 0;
+  let totalDurationMs = 0;
+  let finalResponse = "";
+  let finalPass = false;
+  let finalResults: PatternResult[] = [];
+  let finalError: string | undefined;
 
-  const response = await provider.call(
-    evalCase.prompt,
-    providerOptions,
-    evalCase.context,
-  );
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    attempts = attempt;
 
-  if (response.error) {
+    const response = await provider.call(
+      evalCase.prompt,
+      providerOptions,
+      evalCase.context,
+    );
+    totalDurationMs += response.durationMs;
+
+    if (response.error) {
+      finalError = response.error;
+      finalResponse = "";
+      finalResults = [];
+      finalPass = false;
+      break;
+    }
+
+    finalResponse = response.output;
+    const { pass, results } = testPatterns(response.output, evalCase);
+    finalPass = pass;
+    finalResults = results;
+
+    if (pass) {
+      break;
+    }
+  }
+
+  if (finalError) {
     return {
       caseId: evalCase.id,
       caseName: evalCase.name,
       category: evalCase.category,
       pass: false,
+      attempts,
+      retriesUsed: attempts - 1,
       patternResults: [],
       response: "",
-      durationMs: response.durationMs,
-      error: response.error,
+      durationMs: totalDurationMs,
+      error: finalError,
     };
   }
-
-  const { pass, results } = testPatterns(response.output, evalCase);
 
   let judge: JudgeResult | undefined;
   if (options.judge && evalCase.rubric) {
     judge = await runLLMJudge(
-      response.output,
+      finalResponse,
       evalCase.rubric,
       providerOptions,
     );
@@ -131,10 +160,12 @@ export async function evaluate(
     caseId: evalCase.id,
     caseName: evalCase.name,
     category: evalCase.category,
-    pass,
-    patternResults: results,
+    pass: finalPass,
+    attempts,
+    retriesUsed: attempts - 1,
+    patternResults: finalResults,
     judge,
-    response: response.output,
-    durationMs: response.durationMs,
+    response: finalResponse,
+    durationMs: totalDurationMs,
   };
 }

@@ -44,6 +44,9 @@ bun run run.ts --judge
 # JSON output (for CI or further analysis)
 bun run run.ts --json
 
+# Retry incorrect answers up to 3 times (default behavior)
+bun run run.ts --retries 3
+
 # Combine options
 bun run run.ts --provider codex --category skill-selection --judge
 ```
@@ -86,9 +89,10 @@ Tests that the agent produces correct agent-browser commands for common workflow
 
 1. Each eval case provides a user task prompt
 2. The thin `skills/agent-browser/SKILL.md` is injected as context (simulating a skill installation)
-3. The chosen provider CLI is called to get a single response
+3. The chosen provider CLI is called to get a response
 4. Pattern matching checks for expected/forbidden command patterns (pass/fail)
-5. Optionally, a second Claude call judges response quality on a 1-5 scale
+5. If the answer is incorrect, the eval retries up to 3 times by default
+6. Optionally, a second Claude call judges the final response quality on a 1-5 scale
 
 ## Adding Cases
 
@@ -114,7 +118,7 @@ Then import and add the cases to `ALL_CASES` in `run.ts`.
 
 ## Output
 
-Console mode shows pass/fail per case with failed pattern details:
+Console mode shows pass/fail per case with failed pattern details, including attempt counts when retries were needed:
 
 ```
 skill-loading
