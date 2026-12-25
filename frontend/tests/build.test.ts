@@ -54,7 +54,6 @@ test('vercel.json routes the dashboard and callback statically, never proxies AP
   for (const secret of ['/auth/(.*)', '/sessions/(.*)']) assert.deepEqual(block(secret), { 'Cache-Control': 'no-store' }, 'addresses that can carry one-use secrets are never kept');
   assert.equal(headers['X-Content-Type-Options'], 'nosniff');
   assert.equal(headers['Referrer-Policy'], 'no-referrer');
-  assert.equal(headers['Cross-Origin-Opener-Policy'], undefined, 'COOP would cut window.opener and break popup sign-in');
   for (const versioned of ['/_next/static/(.*)', '/fonts/(.*)', '/art/(.*)']) assert.deepEqual(block(versioned), { 'Cache-Control': 'public, max-age=31536000, immutable' });
 });
 

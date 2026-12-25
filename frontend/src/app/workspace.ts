@@ -1,7 +1,7 @@
 // Who is signed in, and everything that changes something. Reading goes through the cache (cache.ts, resources.ts).
 import { createContext, useContext, useSyncExternalStore } from 'react';
 import { acceptAuth, publicError, safeHttps, segment } from '@/lib/api';
-import { readEntry, signInPopup, type LoginAttempt } from '@/lib/auth';
+import { goToAccounts, readEntry, type LoginAttempt } from '@/lib/auth';
 import { contextKey } from '@/lib/session';
 import type { AuthSession, PendingLive, Profile, Recording, Session } from '@/lib/types';
 import { Cache, useResource, type Resource } from './cache';
@@ -16,7 +16,7 @@ export interface WorkspaceState {
   accounts: AuthSession[];
   /** Why the sign-in page is showing, when there is a reason. */
   notice: string;
-  /** The Accounts sign-in window is open. */
+  /** This tab is on its way to Accounts. */
   signingIn: boolean;
   /** Someone sent a live link, and it waits for a sign-in. */
   invited: boolean;
@@ -29,7 +29,6 @@ export class Workspace {
   private state: WorkspaceState;
   private readonly listeners = new Set<() => void>();
   private invitation: PendingLive | null;
-  private abort: AbortController | null = null;
   /** The key a create was sent with, so pressing the button again after a lost answer never makes a second one. */
   private created: { body: string; key: string } | null = null;
   private opening = new Map<string, Promise<string>>();
@@ -48,7 +47,7 @@ export class Workspace {
   private check() {
     if (!this.state.auth || this.api.currentSession()) return;
     this.cache.clear();
-    this.set({ auth: null, accounts: this.saved.all(), notice: 'Your sign-in ended. Sign in again to continue.' });
+    this.set({ auth: null, accounts: this.saved.all(), notice: 'Your sign-in ended. Log in again to continue.' });
   }
   /** Runs a change. Its error is for the caller to show; a lost sign-in shows the sign-in page as well. */
   private async change<T>(task: () => Promise<T>): Promise<T> { try { return await task(); } catch (error) { this.check(); throw error; } }
@@ -60,18 +59,15 @@ export class Workspace {
     this.set({ auth: result, accounts: this.saved.all(), notice: '' });
     if (adding || !match(location.pathname)) navigate(paths.sessions);
   }
-  /** Carbon sign-in in the Accounts window, or in this tab when windows are blocked. */
+  /** Carbons sign in on the Accounts page. This tab goes there and comes back signed in. */
   signIn = async () => {
-    if (this.abort) return;
-    const abort = this.abort = new AbortController(); this.set({ signingIn: true, notice: '' });
-    try {
-      const { attempt_id, ...body } = await signInPopup(() => this.api.request<LoginAttempt>('/auth/attempts', 'POST', { identity_kind: 'carbon' }, null), abort.signal);
-      const result = acceptAuth(await this.api.request<AuthSession>(`/auth/attempts/${segment(attempt_id)}/exchange`, 'POST', { ...body, contract_version: 2 }, null), undefined, 'carbon');
-      if (abort.signal.aborted) throw new Error('Sign-in cancelled. Your workspace is unchanged.');
-      await this.enter(result);
-    } finally { this.abort = null; this.set({ signingIn: false }); }
+    if (this.state.signingIn) return;
+    this.set({ signingIn: true, notice: '' });
+    // Back to the page that asked, with the live invitation that waits there. Another account starts with its sessions.
+    const next = this.state.auth || !match(location.pathname) ? paths.sessions : location.pathname + (this.invitation ? `#${new URLSearchParams({ grant: this.invitation.grant })}` : '');
+    try { goToAccounts(await this.api.request<LoginAttempt>('/auth/attempts', 'POST', { identity_kind: 'carbon' }, null), next); }
+    catch (error) { this.set({ signingIn: false }); throw error; }
   };
-  cancelSignIn = () => { this.abort?.abort(); };
   /** Silicon sign-in with a token that works once. Nothing keeps it. */
   signInSilicon = async (value: string) => {
     const token = value.trim();
@@ -105,8 +101,10 @@ export class Workspace {
       else this.follow(next, false);
     };
     const stored = (event: StorageEvent) => { if (event.key === this.saved.storageKey || event.key === null) synchronize(); };
-    window.addEventListener('storage', stored); window.addEventListener('focus', synchronize);
-    return () => { window.removeEventListener('storage', stored); window.removeEventListener('focus', synchronize); };
+    // Back from Accounts without signing in: the browser shows this page as it was left.
+    const returned = (event: PageTransitionEvent) => { if (event.persisted) { this.set({ signingIn: false }); synchronize(); } };
+    window.addEventListener('storage', stored); window.addEventListener('focus', synchronize); window.addEventListener('pageshow', returned);
+    return () => { window.removeEventListener('storage', stored); window.removeEventListener('focus', synchronize); window.removeEventListener('pageshow', returned); };
   };
 
   // ---- changes ----

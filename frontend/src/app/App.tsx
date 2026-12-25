@@ -111,7 +111,7 @@ function Frame() {
       links={elsewhere.map(link => <ButtonLink key={link.href} href={link.href} variant="soft" size="xs">{link.label}</ButtonLink>)}>
       <Page path={path} />
     </AppShell>
-    <Dialog open={adding} onOpenChange={open => { if (!open) workspace.cancelSignIn(); setAdding(open); }}>
+    <Dialog open={adding} onOpenChange={setAdding}>
       <DialogContent title="Add another account" description="Both stay signed in, and you switch between them in the menu."><SignInOptions onDone={() => setAdding(false)} /></DialogContent>
     </Dialog>
   </div>;

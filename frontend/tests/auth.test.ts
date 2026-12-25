@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loginUrl, readEntry, matchingCallback, matchingRedirect, signInPopup, ACCOUNTS_ORIGIN } from '../src/lib/auth';
+import { goToAccounts, loginUrl, readEntry, takeAttempt, ACCOUNTS_ORIGIN } from '../src/lib/auth';
 
 const origin = 'https://browser.teamofsilicons.com';
 function attempt() {
@@ -41,39 +41,37 @@ test('retired organization and testing invitations cannot be redeemed in Browser
 test('unrelated and malformed routes cannot create a live handoff', () => {
   for (const path of ['/other#grant=x', '/sessions/%zz/live#grant=x', '/sessions/id/live']) assert.equal(readEntry(new URL(`${origin}${path}`)).pending, null);
 });
-test('popup handoff requires exact origin, source window, state, attempt and authorization code', () => {
-  const popup = {} as Window, request = attempt();
-  const valid = {origin,source:popup,data:{type:'silicon-browser:sign-in',nonce:request.state,attempt:request.attempt_id,code:'sac_fresh'}};
-  assert.equal(matchingCallback(valid,origin,popup,request),'sac_fresh');
-  for (const event of [ {...valid, origin:'https://evil.example'}, {...valid, source:{} as Window}, {...valid, data:{...valid.data,nonce:'different'}}, {...valid, data:{...valid.data,attempt:'different'}}, {...valid, data:{...valid.data,type:'other'}}, {...valid, data:{...valid.data,code:'sar_wrong'}}, {...valid, data:{...valid.data,code:'sac_bad\nvalue'}} ]) assert.equal(matchingCallback(event,origin,popup,request),null);
-});
-test('popup is reserved before the backend attempt and resolves only its exact code', async () => {
-  const originalWindow = globalThis.window, originalLocation = globalThis.location;
-  let receive!: (event: unknown) => void; const calls: string[] = [];
-  const popup = { closed: false, location: { href: '' }, focus() {}, close() { this.closed = true; } };
-  globalThis.window = { open() { calls.push('popup'); return popup; }, addEventListener(_type: string, listener: typeof receive) { receive = listener; }, removeEventListener() {} } as unknown as Window & typeof globalThis;
-  globalThis.location = { origin } as Location;
-  try {
-    const request = attempt();
-    const pending = signInPopup(async () => { calls.push('backend'); return request; });
-    await Promise.resolve();
-    assert.deepEqual(calls, ['popup', 'backend']);
-    receive({ origin, source: popup, data: {type:'silicon-browser:sign-in',nonce:request.state,attempt:request.attempt_id,code:'sac_once'} });
-    assert.deepEqual(await pending, {attempt_id:request.attempt_id,state:request.state,code:'sac_once'});
-    assert.equal(popup.closed, true);
-  } finally { globalThis.window = originalWindow; globalThis.location = originalLocation; }
-});
-
-test('full-page fallback requires its tab-bound attempt and rejects expired state', () => {
-  const original = globalThis.sessionStorage, request = attempt();
-  let saved: unknown = { attempt_id:request.attempt_id, state:request.state, created:Date.now() };
-  globalThis.sessionStorage = { getItem() { return JSON.stringify(saved); } } as unknown as Storage;
-  const callback = {nonce:request.state,attempt:request.attempt_id,code:'sac_once'};
-  try {
-    assert.equal(matchingRedirect(callback), true);
-    assert.equal(matchingRedirect({...callback, nonce:'another'}), false);
-    assert.equal(matchingRedirect({...callback, code:'sar_wrong'}), false);
-    saved = {attempt_id:request.attempt_id, state:request.state, created:Date.now()-600001};
-    assert.equal(matchingRedirect(callback), false);
-  } finally { globalThis.sessionStorage = original; }
-});
+/** Runs with this tab's own storage and address. */
+function inTab(run: (tab: { opened: string[]; stored: Map<string, string> }) => void) {
+  const before = { sessionStorage: globalThis.sessionStorage, location: globalThis.location }, opened: string[] = [], stored = new Map<string, string>();
+  globalThis.sessionStorage = { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value); }, removeItem: (key: string) => { stored.delete(key); } } as unknown as Storage;
+  globalThis.location = { origin, assign: (url: string) => { opened.push(url); } } as unknown as Location;
+  try { run({ opened, stored }); } finally { Object.assign(globalThis, before); }
+}
+test('signing in moves this tab to Accounts, and only its own answer is accepted, once', () => inTab(({ opened }) => {
+  const request = attempt(), callback = { nonce: request.state, attempt: request.attempt_id, code: 'sac_once' };
+  assert.equal(takeAttempt(callback), null, 'a sign-in this tab did not start');
+  for (const wrong of [{ ...callback, nonce: 'another' }, { ...callback, attempt: 'another' }, { ...callback, code: 'sar_wrong' }, { ...callback, code: 'sac_bad\nvalue' }, { ...callback, code: null }]) {
+    goToAccounts(request, '/sessions');
+    assert.equal(takeAttempt(wrong), null);
+    assert.equal(takeAttempt(callback), null, 'a wrong answer ends the attempt');
+  }
+  goToAccounts(request, '/sessions');
+  assert.equal(opened.at(-1), request.authorize_url);
+  assert.equal(takeAttempt(callback)?.attempt_id, request.attempt_id);
+  assert.equal(takeAttempt(callback), null);
+}));
+test('an attempt ends after ten minutes, and never starts for another address', () => inTab(({ opened, stored }) => {
+  const request = attempt(), callback = { nonce: request.state, attempt: request.attempt_id, code: 'sac_once' };
+  goToAccounts(request, '/sessions');
+  const [key, value] = [...stored][0]!;
+  stored.set(key, JSON.stringify({ ...JSON.parse(value), created: Date.now() - 600001 }));
+  assert.equal(takeAttempt(callback), null);
+  assert.throws(() => goToAccounts({ ...request, authorize_url: 'https://evil.example/authorize' }, '/sessions'));
+  assert.equal(opened.length, 1); assert.equal(stored.size, 0);
+}));
+test('a tab remembers the page it came from', () => inTab(() => {
+  const request = attempt();
+  goToAccounts(request, '/profiles');
+  assert.equal(takeAttempt({ nonce: request.state, attempt: request.attempt_id, code: 'sac_once' })?.next, '/profiles');
+}));

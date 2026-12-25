@@ -50,7 +50,7 @@ async function until(predicate, label, timeout = 5000) {
 
 /**
  * Runs one scenario in a fresh browser context: optional saved accounts, theme, and redirect attempt; the mocked backend;
- * and tracking of CSP violations, page errors, and console errors in every page of the context (popups included).
+ * and tracking of CSP violations, page errors, and console errors in every page of the context.
  */
 const queue = [];
 function scenario(name, options, run) { if (!ONLY || ONLY.split('|').some(part => name.includes(part))) queue.push(() => perform(name, options, run)); }
@@ -75,7 +75,7 @@ async function perform(name, options, run) {
   await context.route('https://accounts.teamofsilicons.com/**', route => {
     const login = new URL(route.request().url());
     const callback = new URL(login.searchParams.get('redirect_uri'));
-    callback.search = new URLSearchParams({ state: login.searchParams.get('state'), code: 'sac_popup-code_42' }).toString();
+    callback.search = new URLSearchParams({ state: login.searchParams.get('state'), code: 'sac_accounts-code_42' }).toString();
     return route.fulfill({ status: 200, headers: { 'Content-Type': 'text/html' }, body: `<!doctype html><title>Silicon Accounts</title><h1>Silicon Accounts</h1><a href="${callback.href}">Approve Browser</a>` });
   });
   const watch = page => {
@@ -146,9 +146,9 @@ const storageSnapshot = page => page.evaluate(() => JSON.stringify({ local: { ..
 const savedAccounts = async page => JSON.parse(await page.evaluate(key => localStorage.getItem(key) ?? 'null', STORAGE_KEY));
 async function silicon(page, token) {
   const field = page.getByLabel('Short-lived token', { exact: true });
-  if (!await field.isVisible()) await page.getByRole('button', { name: 'I am a Silicon' }).click();
+  if (!await field.isVisible()) await page.getByRole('button', { name: 'Are you a Silicon?' }).click();
   await field.fill(token);
-  await page.getByRole('button', { name: 'Sign in as Silicon' }).click();
+  await page.getByRole('button', { name: 'Log in as a Silicon' }).click();
   return field;
 }
 
@@ -195,7 +195,7 @@ scenario('public pages: anchors stay, code copies, and someone signed in goes st
 
 scenario('Silicon sign-in: the token is validated, cleared before the request, sent once, and never stored', {}, async ({ page, backend }) => {
   await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
-  await heading(page, 'Sign in to Silicon Browser').waitFor();
+  await heading(page, 'Log in to Silicon Browser').waitFor();
   assert.deepEqual(backend.sent(), [], 'signed out, nothing is requested');
   const field = await silicon(page, 'not-a-token');
   assert.deepEqual(await field.evaluate(input => [input.name, input.type, input.required, input.maxLength, input.autocomplete, input.spellcheck, input.placeholder]), ['slt', 'password', true, 16384, 'off', false, 'slt_…']);
@@ -218,23 +218,41 @@ scenario('Silicon sign-in: the token is validated, cleared before the request, s
   await until(async () => await rows(page, 'Sessions').count() === 2, 'the two sessions Atlas can see');
 });
 
-scenario('Carbon sign-in: the Accounts window can be cancelled, then hands its code back to this tab', {}, async ({ page, context, backend }) => {
-  await page.goto(`${origin}/sessions`, { waitUntil: 'load' });
-  const start = page.getByRole('button', { name: 'Sign in with Silicon Accounts' });
-  let opened = context.waitForEvent('page'); await start.click();
-  let popup = await opened;
-  await popup.getByRole('heading', { name: 'Silicon Accounts' }).waitFor();
-  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await page.getByText('Sign-in cancelled.').waitFor();
-  await until(() => popup.isClosed(), 'the cancelled window to close');
-  opened = context.waitForEvent('page'); await start.click();
-  popup = await opened;
-  const closed = popup.waitForEvent('close');
-  await popup.getByRole('link', { name: 'Approve Browser' }).click(); await closed;
-  await heading(page, 'Sessions').waitFor();
+scenario('Carbon sign-in: this tab goes to Accounts, may come back empty-handed, and returns signed in', {}, async ({ page, context, backend }) => {
+  await page.goto(`${origin}/profiles`, { waitUntil: 'load' });
+  const start = page.getByRole('button', { name: 'Log in with Silicon Accounts' }), accounts = page.getByRole('heading', { name: 'Silicon Accounts' });
+  assert.equal(await page.getByRole('textbox').count(), 0, 'nothing to type here: Accounts asks');
+  await start.click(); await accounts.waitFor();
+  await page.goBack(); await start.click(); await accounts.waitFor();
+  await page.getByRole('link', { name: 'Approve Browser' }).click();
+  await heading(page, 'Profiles').waitFor(); assert.equal(page.url(), `${origin}/profiles`, 'back to the page that asked');
+  assert.equal(context.pages().length, 1, 'no window was opened');
   assert.deepEqual(backend.sent('POST /auth/attempts').map(item => item.body), [{ identity_kind: 'carbon' }, { identity_kind: 'carbon' }]);
-  assert.deepEqual(backend.sent(`POST /auth/attempts/${ATTEMPT}/exchange`).map(item => item.body), [{ state: STATE, code: 'sac_popup-code_42', contract_version: 2 }], 'the code is exchanged once, by this tab');
+  assert.deepEqual(backend.sent(`POST /auth/attempts/${ATTEMPT}/exchange`).map(item => item.body), [{ state: STATE, code: 'sac_accounts-code_42', contract_version: 2 }], 'the code is exchanged once');
   assert.equal((await savedAccounts(page)).active, `${ADA.id}/browser`);
+  assert(!(await storageSnapshot(page)).includes('sac_'), 'the code is not kept');
+});
+
+scenario('Carbon sign-in: a second account joins the one that is signed in', { accounts: [ATLAS_AUTH] }, async ({ page }) => {
+  await page.goto(`${origin}/usage`, { waitUntil: 'load' });
+  await accountButton(page, 'Atlas').click(); await page.getByRole('button', { name: 'Add another account' }).or(page.getByRole('menuitem', { name: 'Add another account' })).click();
+  await page.getByRole('button', { name: 'Log in with Silicon Accounts' }).click(); await page.getByRole('link', { name: 'Approve Browser' }).click();
+  await heading(page, 'Sessions').waitFor(); await accountButton(page, 'Ada').waitFor();
+  const stored = await savedAccounts(page);
+  assert.equal(stored.active, `${ADA.id}/browser`); assert.deepEqual(stored.sessions.map(item => item.identity.id).sort(), [ADA.id, ATLAS.id].sort(), 'both stay signed in');
+});
+
+scenario('Carbon sign-in: an invited person lands in the live browser, and a refused start can be repeated', { allowConsole: [/status of 503/] }, async ({ page, backend }) => {
+  const item = backend.db.sessions.find(entry => entry.id === S2); Object.assign(item, { status: 'active', expires_at: new Date(Date.now() + 6e5).toISOString() });
+  await page.goto(`${origin}/sessions/${S2}/live#grant=invite-grant-7c1e`, { waitUntil: 'load' });
+  const start = page.getByRole('button', { name: 'Log in with Silicon Accounts' });
+  backend.fail('POST /auth/attempts', 503, 'Accounts is busy.', 'provider_unavailable');
+  await start.click(); await page.getByText('Accounts is busy.').waitFor();
+  backend.restore('POST /auth/attempts');
+  await start.click(); await page.getByRole('link', { name: 'Approve Browser' }).click();
+  await assertLiveFrame(page, S2);
+  assert.deepEqual(backend.sent(`POST /sessions/${S2}/live/redeem`).map(entry => [entry.body, entry.authorization]), [[{ grant: 'invite-grant-7c1e' }, `Bearer ${ADA_AUTH.access_token}`]]);
+  assert(!page.url().includes('grant')); assert(!(await storageSnapshot(page)).includes('invite-grant'), 'the invitation is not kept');
 });
 
 scenario('sessions: tabs, search, detail, live view, end, and the browser history', { accounts: [ADA_AUTH] }, async ({ page, backend }) => {
@@ -458,7 +476,7 @@ scenario('accounts: theme, switching, isolation, keyboard, and signing out only 
   assert.equal(backend.sent('GET /sessions').at(-1).authorization, `Bearer ${ATLAS_AUTH.access_token}`);
   await accountButton(page, 'Atlas').click();
   await page.getByRole('button', { name: 'Sign out' }).or(page.getByRole('menuitem', { name: 'Sign out' })).click();
-  await heading(page, 'Sign in to Silicon Browser').waitFor();
+  await heading(page, 'Log in to Silicon Browser').waitFor();
   const stored = await savedAccounts(page);
   assert.equal(stored.active, null); assert.deepEqual(stored.sessions.map(item => item.identity.id), [ADA.id], 'only the current account signs out');
 });
@@ -469,7 +487,7 @@ scenario('a second tab: signing out there signs out here, and a refused renewal 
   await other.goto(`${origin}/settings`, { waitUntil: 'load' });
   // Each tab gets its own copy of the starting accounts in this test, so sign out in this one and look at the other.
   await other.getByRole('button', { name: 'Sign out' }).last().click();
-  await heading(page, 'Sign in to Silicon Browser').waitFor();
+  await heading(page, 'Log in to Silicon Browser').waitFor();
   assert.deepEqual(backend.unauthorized, []);
 });
 
@@ -489,7 +507,7 @@ scenario('callback: ?state=&code= leave the address bar at once, never return, a
   const response = await page.goto(`${origin}/auth/callback?state=${STATE}&code=sac_secret-code`, { waitUntil: 'commit' });
   assert.equal(response.headers()['cache-control'], 'no-store');
   await page.waitForURL(`${origin}/auth/callback`);
-  await page.getByText('This sign-in link is missing its original attempt.').waitFor();
+  await page.getByText('This sign-in was started somewhere else, or it took too long.').waitFor();
   assert.equal(await page.evaluate(() => '__sbEntry' in window), false, 'the captured entry URL is read once and dropped');
   assert(!(await page.content()).includes('sac_secret-code'));
   assert.deepEqual(backend.sent(), [], 'the callback page makes no requests with the saved session');
@@ -500,7 +518,7 @@ scenario('callback: ?state=&code= leave the address bar at once, never return, a
   assert.deepEqual(backend.sent(), []);
 });
 
-scenario('callback: a same-tab (window blocked) sign-in exchanges its code once and opens the dashboard', { redirectAttempt: { attempt_id: ATTEMPT, state: STATE } }, async ({ page, backend }) => {
+scenario('callback: a sign-in started in this tab exchanges its code once and opens the dashboard', { redirectAttempt: { attempt_id: ATTEMPT, state: STATE, next: '/sessions' } }, async ({ page, backend }) => {
   await page.goto(`${origin}/docs`, { waitUntil: 'load' });
   await page.goto(`${origin}/auth/callback?state=${STATE}&code=sac_redirect-code`, { waitUntil: 'commit' });
   await heading(page, 'Sessions').waitFor(); assert.equal(page.url(), `${origin}/sessions`);
@@ -514,7 +532,7 @@ scenario('live invitation: #grant= is stripped, waits for sign-in, then is redee
   await page.goto(`${origin}/docs`, { waitUntil: 'load' });
   await page.goto(`${origin}/sessions/${S2}/live#grant=invite-grant-7c1e`, { waitUntil: 'commit' });
   await page.waitForURL(`${origin}/sessions/${S2}/live`);
-  await page.getByText('You have a live browser invitation. Sign in to continue.').waitFor();
+  await page.getByText('You have a live browser invitation. Log in to continue.').waitFor();
   assert.deepEqual(backend.sent(), []);
   const item = backend.db.sessions.find(entry => entry.id === S2); Object.assign(item, { status: 'active', expires_at: new Date(Date.now() + 6e5).toISOString() });
   await silicon(page, SLT);
@@ -559,7 +577,7 @@ for (const [width, height, theme] of [[1440, 900, 'light'], [1440, 900, 'dark'],
   const tag = `${width}-${theme}`, common = { theme, viewport: { width, height }, reducedMotion: 'reduce', colorScheme: theme };
   scenario(`gallery ${tag}: public pages and sign-in`, { ...common, allowConsole: [/status of 404/] }, async ({ page }) => {
     for (const [route] of [...SITE.slice(0, 8), ['/nothing']]) { await page.goto(origin + route, { waitUntil: 'load' }); await shoot(page, `site${route.replaceAll('/', '-')}-${tag}`); }
-    await page.goto(`${origin}/sessions`, { waitUntil: 'load' }); await page.getByRole('button', { name: 'I am a Silicon' }).click(); await shoot(page, `sign-in-${tag}`);
+    await page.goto(`${origin}/sessions`, { waitUntil: 'load' }); await page.getByRole('button', { name: 'Are you a Silicon?' }).click(); await shoot(page, `sign-in-${tag}`);
   });
   scenario(`gallery ${tag}: dashboard`, { ...common, accounts: [ADA_AUTH, ATLAS_AUTH] }, async ({ page }) => {
     for (const [route, ready, name] of [['/sessions', 'Price monitor', 'sessions'], [`/sessions/${S1}`, 'Use it from a terminal', 'session'], [`/sessions/${S2}`, 'Watch recording', 'session-over'], ['/sessions/new', 'Start browser', 'new-session'], ['/profiles', 'Shared with si:atlas', 'profiles'], ['/profiles/new', 'Create profile', 'new-profile'], ['/profiles/prf_research', 'Save changes', 'profile'], ['/recordings', 'Supplier onboarding', 'recordings'], ['/usage', 'By session', 'usage'], ['/settings', 'Appearance', 'settings']]) {

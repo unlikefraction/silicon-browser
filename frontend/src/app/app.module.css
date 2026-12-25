@@ -102,6 +102,8 @@
 .card h1 { font-family: var(--font-display); font-size: 1.5rem; font-weight: 600; letter-spacing: -.025em; line-height: 1.2; text-wrap: balance; }
 .home { display: block; margin-bottom: 6px; color: var(--foreground); }
 .options { display: grid; width: 100%; gap: 10px; margin-top: 10px; }
+.aside { justify-self: center; padding: 6px 10px; border: 0; background: none; color: var(--text-secondary); font: var(--small); letter-spacing: var(--small-tracking); cursor: pointer; }
+.aside:hover { color: var(--foreground); }
 .token .command { padding-left: 12px; }
 .token .command code { font-size: .75rem; }
 .token { display: grid; gap: 14px; padding-top: 14px; border-top: 1px solid var(--border-subtle); text-align: start; }
