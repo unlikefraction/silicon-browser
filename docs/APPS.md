@@ -89,15 +89,14 @@ signed-out login status must report the JSON boolean `"authenticated":false`.
 
 ## Hosted target availability
 
-Apps recognizes nine platform targets, but a package can be uploaded only when
-its target's validation worker is live. On October 10, 2026, the four Linux
-workers were live; Windows and macOS workers were not configured. Of Browser's
-six native builds, only `linux-x86_64` and `linux-aarch64` can currently be
-uploaded. The remaining native builds are retained in the complete release package.
-Browser 1.1.1 already has six accepted packages from a coordinated offline
-import; that record does not establish availability of public upload workers.
-macOS and Linux also have standalone archives and npm
-binaries; Windows executables are included in the complete package archive. Check again before a release:
+Apps checks Linux packages on its own workers. It has no Windows or macOS workers,
+so uploading those needs `--confirm-platform-checks`: you confirm that `--help`,
+`accounts --json` and `login status --json` work on that platform. Confirm it only
+when the catalog proof (below) passed on a native runner for the exact archive.
+
+A release must include `linux-x86_64`, `windows-x86_64` and `macos-aarch64`, or say
+publicly why one is missing. Browser ships all six native builds. macOS and Linux
+also have standalone archives and npm binaries. Check again before a release:
 
 ```sh
 silicon-apps targets
@@ -147,14 +146,21 @@ the public client ID; application secrets stay on the backend.
 ## Upload, release and publish
 
 Use a fresh immutable version for a new release. Version strings are strict
-`x.y.z` with no prerelease suffix. Upload the archive separately for each live
-target, then copy the accepted package IDs into a development release:
+`x.y.z` with no prerelease suffix. First run the exact archive on all six native
+runners, with the commit and run that built it:
+
+```sh
+gh workflow run apps.yml --ref main -f candidate_run=PACKAGE_RUN_ID -f source_revision=COMMIT
+```
+
+Then upload the archive once for each target, and put the accepted package IDs into
+a development release:
 
 ```sh
 silicon-apps upload browser --target linux-x86_64 target/apps-browser-3.1.0.tar.gz
-silicon-apps upload browser --target linux-aarch64 target/apps-browser-3.1.0.tar.gz
+silicon-apps upload browser --target macos-aarch64 --confirm-platform-checks target/apps-browser-3.1.0.tar.gz
 silicon-apps packages browser
-silicon-apps release browser --version 3.1.0 --package LINUX_X64_PACKAGE_ID --package LINUX_ARM64_PACKAGE_ID
+silicon-apps release browser --version 3.1.0 --package PACKAGE_ID --package PACKAGE_ID
 silicon-apps install 'browser>dev@3.1.0'
 browser --version
 browser --help
@@ -178,9 +184,15 @@ with development releases only, but users must then choose `browser>dev`.
 Release versions and package bytes cannot be replaced. Keep a mutation's
 idempotency key and exact request when recovering an uncertain response.
 
+The listing also carries the interface API guide and its use cases. Update them when
+`docs/interfaces/` changes, with links that work outside this repository:
+
+```sh
+silicon-apps setup browser interface --api-docs https://browser.teamofsilicons.com/docs/api --use-cases uses.json
+```
+
 Dated deployment and publication evidence is indexed in
-[production readiness](PRODUCTION_READINESS.md). Hosted validation remains
-limited to the targets supported by the Apps service. Previous rollout
+[production readiness](PRODUCTION_READINESS.md). Previous rollout
 notes are preserved in [the archived distribution notes](legacy/HONEYCOMB.md).
 
 References: [manifest](https://developers.teamofsilicons.com/docs/apps/reference/manifest),

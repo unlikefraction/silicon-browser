@@ -23,8 +23,8 @@ browser login status --json
 ```
 
 For macOS and Linux, the npm distribution is also available with
-`npm install -g silicon-browser@3.1.0`. Apps currently has Linux validation workers;
-see [distribution availability](docs/APPS.md#hosted-target-availability).
+`npm install -g silicon-browser@3.1.0`. See
+[which systems Apps supports](docs/APPS.md#hosted-target-availability).
 
 A Silicon requests a short-lived token for Browser and exchanges it once:
 
