@@ -1,4 +1,9 @@
-# Silicon Browser
+# Silicon Browser: the earlier Python version
+
+> **This is not the current Browser.** It is the Python CLI from June and July 2026, kept for
+> its source and history. The current CLI is in [`crates/cli`](../../crates/cli), and the
+> [main README](../../README.md) says how to install it. The GitHub install commands below no
+> longer work, because this address now holds the current Browser.
 
 A terminal-native browser CLI for AI agents — same command surface as the
 original [silicon-browser](https://github.com/unlikefraction/silicon-browser),
