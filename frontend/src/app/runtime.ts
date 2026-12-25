@@ -11,7 +11,7 @@ function create() {
   if (location.hash || location.search) history.replaceState(history.state, '', entry.cleanPath);
   const saved = new BrowserSession(process.env.SB_BACKEND_ORIGIN);
   const api = new BrowserApi(process.env.SB_BACKEND_ORIGIN, undefined, (value, previous) => saved.save(value, previous), (session, exchange) => saved.refresh(session, exchange));
-  // The sign-in popup only hands off its one-use code; it must not restore the opener's session.
+  // The sign-in callback only exchanges its code, so it does not renew or use an account that is signed in already.
   const restored = entry.callback ? null : saved.load();
   if (restored) api.setSession(restored, false);
   return { entry, saved, api, restored };
