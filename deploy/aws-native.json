@@ -283,7 +283,7 @@
         "ImageId": {
           "Ref": "AmiId"
         },
-        "InstanceType": "t4g.medium",
+        "InstanceType": "t4g.micro",
         "SubnetId": {
           "Ref": "SubnetId"
         },
