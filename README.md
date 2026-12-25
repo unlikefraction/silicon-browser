@@ -52,7 +52,7 @@ release](docs/APPS.md) for native targets, validation and publication.
 
 ```sh
 browser proxy ls
-browser profile new --name Research --location US
+browser profile new --name Research --location US --access 'c:alice,si:assistant'
 browser session new PROFILE_ID --name Research --description "Vendor comparison" --ttl 30m
 browser run SESSION_ID "open https://example.com"
 browser run SESSION_ID "snapshot -i"
@@ -61,7 +61,9 @@ browser session end SESSION_ID --note done
 ```
 
 Profiles keep cookies and a fixed proxy location. Incognito sessions have no
-profile. Sessions expose live links for authenticated viewers:
+profile. Pages open in English wherever the browser is; `--language de` or
+`--language location` changes that for a session. Sessions expose live links for
+authenticated viewers:
 
 ```sh
 browser session live SESSION_ID
@@ -69,9 +71,11 @@ browser recording ls
 browser usage limits
 ```
 
-Ownership uses the permanent, canonical Accounts UUIDv4, such as
-`550e8400-e29b-41d4-a716-446655440000`. Public `c:` and
-`si:` handles can change and are resolved when sharing. Accounts has no
+Share with Carbon IDs such as `c:alice` or Silicon IDs such as `si:assistant`.
+Browser maps them to permanent Accounts UUIDs internally. IDs that do not exist
+yet stay pending until their current owner authenticates in Browser; pending
+entries give no access. Bound grants stay with the same account through ID
+changes or reuse. Accounts has no
 organization or tag membership; Browser controls its own profile access inside
 one application. There is no organization selection. A custodian receives no implicit access to a
 Silicon's Browser data.
@@ -87,6 +91,22 @@ The CLI executes commands and streams their output locally. It does not collect,
 queue or send command telemetry. No telemetry is sent to Space Station or any
 other analytics service. Files and recordings created by local controller
 commands write to the caller's machine.
+
+## Build on it
+
+Everything the website does is an HTTP API which your own interface, app or script
+can use: start browsers, embed the live view, control them with Playwright, read
+recordings and usage, search and fetch.
+
+- [Interface API guide](docs/API.md): sign-in, permissions, examples, errors, limits
+- [OpenAPI 3.1 document](docs/openapi.json), also served at `/api/v1/openapi.json`
+- [Rust client](crates/client/README.md)
+- Ideas: [watch and take over](docs/interfaces/watch-and-take-over.md),
+  [stay signed in](docs/interfaces/stay-signed-in.md),
+  [research](docs/interfaces/research.md)
+
+`docs/openapi.json` is generated. After changing a route or a type, run
+`UPDATE_OPENAPI=1 cargo test -p silicon-browser-backend openapi`.
 
 ## Run from source
 
@@ -118,8 +138,7 @@ exact frontend origin. With the same local build,
 `npx --yes pnpm@10.33.0 --dir frontend e2e` runs the end-to-end suite in
 headless Google Chrome against a mocked API. See
 [deployment](docs/DEPLOYMENT.md), [frontend setup](frontend/README.md), and the
-[CLI reference](docs/CLI.md). The [HTTP API reference](docs/API.md) documents
-the org-free authentication and resource endpoints.
+[CLI reference](docs/CLI.md).
 
 The default database is `silicon-browser-accounts.db`. Keep the previous IAM
 database, encryption key and recording receipts as a separate backup. Startup
@@ -139,7 +158,6 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo doc --workspace --no-deps
 npx --yes pnpm@10.33.0 --dir frontend test
 npx --yes pnpm@10.33.0 --dir frontend build
-node frontend/scripts/sync-silicon-ui.mjs --check
 python3 scripts/test_apps_package.py
 python3 scripts/test_installer.py
 ```

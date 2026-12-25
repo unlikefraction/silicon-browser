@@ -50,10 +50,10 @@ repeated.
 
 ```sh
 browser proxy ls
-browser profile new --name Research --location US --access '[@550e8400-e29b-41d4-a716-446655440000]'
+browser profile new --name Research --location US --access 'c:alice,si:assistant'
 browser profile ls
 browser profile show PROFILE_ID
-browser profile set PROFILE_ID --access '[@550e8400-e29b-41d4-a716-446655440000,@si:assistant]'
+browser profile set PROFILE_ID --access '[c:alice,@si:assistant,si:future]'
 browser profile end PROFILE_ID --note done
 browser session new PROFILE_ID --name Research --description "Read vendor docs" --ttl 30m
 browser session new --incognito --name Quick --description "One task" --ttl 15m
@@ -63,16 +63,48 @@ browser session live SESSION_ID
 browser session end SESSION_ID --note done
 ```
 
-Ownership and grants store canonical lowercase, hyphenated Accounts UUIDv4s.
-Legacy short account IDs are retired and cannot be used as authentication or
-sharing aliases. A public `c:` or
-`si:` selector is resolved to the account UUID when access changes. The owner
-is always retained. Accounts provides no tag or organization authority;
-Browser enforces explicit sharing. Login, setup and ordinary commands need no
-organization flag or selection.
+Share with lowercase Carbon IDs (`c:alice`) or Silicon IDs (`si:assistant`).
+The `@` prefix and list brackets are optional. Handles contain 3–30 lowercase
+letters, digits, `_` or `-`. Existing canonical Accounts UUIDs remain accepted
+for compatibility; retired short IDs and membership tags grant no access.
+
+Browser resolves an existing Accounts ID to its permanent UUID even when that
+account has never used Browser. If an ID genuinely does not exist yet, Browser
+keeps it as pending. It grants no access until the account currently owning that
+ID authenticates in Browser and its current Accounts identity is verified.
+Lookup outages or rejected accounts are not treated as unknown IDs.
+
+`profile show` and `profile set` display friendly IDs when the server supplies
+them, and mark unresolved entries such as `@si:future (Pending)`. Older servers
+and grants without a known display ID retain UUID text. JSON output keeps the
+canonical `access` array and includes the server's `access_grants` display
+metadata; see the [interface API guide](API.md#sharing).
+
+Once a grant is bound to a UUID it stays with that account if its ID changes or
+someone later reuses its old ID. The owner is always retained. Accounts
+provides no tag or organization authority. Login, setup and ordinary commands
+need no organization flag or selection.
 
 Each profile has at most one active session. Profile sessions accept 15m, 30m,
 45m, 60m, 120m or 240m; incognito defaults to 15m.
+
+`ls` can also be written `list`. If the answer to `session new` or `profile new`
+is lost on the way, the CLI asks again and gets the same one instead of a second.
+
+### Language
+
+Browsers ask websites for English pages, wherever their location is. Choose
+another language for one session, or the language of the place:
+
+```sh
+browser session new PROFILE_ID --name Research --description "Prices" --language de
+browser session new PROFILE_ID --name Research --description "Prices" --language location
+```
+
+The location's address and time zone stay the same, so a website which goes only
+by the address can still answer in its own language. The first page of a new
+pop-up window, and of `tab new URL`, can also still use the language of the place;
+`tab new` followed by `open URL` avoids that.
 
 ## Local actions
 
@@ -84,6 +116,14 @@ browser run SESSION_ID "fill @e2 'hello world'"
 browser run SESSION_ID "screenshot ./page.png"
 browser run SESSION_ID "upload input[type=file] ./document.pdf"
 ```
+
+The first action of a session connects to its browser, and the connection then
+stays open on your machine, so the actions after it take about as long as the
+website does. `session new` already connects in the background. The connection
+closes by itself when the session ends, or after 30 minutes without an action.
+
+`open` waits until the page has loaded completely. `snapshot -i` lists only what
+can be clicked or filled, which is faster than a full `snapshot`.
 
 `browser run --help` prints the pinned controller's supported commands. Setup
 uses the bundled native controller when available and checks its version and
