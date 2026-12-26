@@ -159,10 +159,10 @@ fi
 check shared
 check message
 
-# The shortest session lasts 15 minutes, so end the time of these in the database.
+# The shortest session lasts 15 minutes, so let these begin 16 minutes earlier, with the same length.
 check timed-start
-sql browser --command \
-    "UPDATE sessions SET expires_at = to_char(now() AT TIME ZONE 'UTC' - interval '1 minute', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') WHERE name LIKE 'timed %'"
+earlier() { echo "$1 = to_char(((left($1, 19) || 'Z')::timestamptz - interval '16 minutes') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') || substr($1, 20)"; }
+sql browser --command "UPDATE sessions SET $(earlier started_at), $(earlier expires_at) WHERE name LIKE 'timed %'"
 check timed
 
 # Asks copy 1 to end, and wants it to do so by itself.
