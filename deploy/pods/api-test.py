@@ -1534,6 +1534,8 @@ def stopping_in_the_middle_of_work(alone):
     """The normal case: 30 seconds to stop, while Browser Use and the compressor need 40."""
     server = alone.start()
     found, lost = new_profile(name="Found")["id"], new_profile(name="Lost")["id"]
+    shop = new_profile(name="Ends")["id"]
+    ending = new_session(name="Ends", profile_id=shop)["id"]
     video = new_session(name="Video")["id"]
     end(video)
     next_answer("lambda", "", about=video, delay=40)
@@ -1547,12 +1549,14 @@ def stopping_in_the_middle_of_work(alone):
     # The browser of the first start exists in the end, but its answer comes too late. The second never exists.
     next_answer("browser-use", "^POST /api/v3/browsers", about='"timeout":15', delay=40)
     next_answer("browser-use", "^POST /api/v3/browsers", about='"timeout":30', delay=40, drop=True)
+    next_answer("browser-use", f"PATCH /api/v3/browsers/{at_provider(ending)['id']}", delay=40)
     with concurrent.futures.ThreadPoolExecutor() as pool:
+        pool.submit(ask, "alice", "POST", f"/sessions/{ending}/end", {"note": "All saved"}, broken=True)
         for body, key in starts.values():
             pool.submit(ask, "alice", "POST", "/sessions", body, key=key, broken=True)
         time.sleep(2)
         took, code = leaves(server, 60)
-    fact(storing and took <= 30, "stopping", "a copy in the middle of two starts and a recording is gone within 30 s",
+    fact(storing and took <= 30, "stopping", "a copy in the middle of two starts, an end and a recording is gone within 30 s",
          "30 s at most", f"{took:.1f} s, code {code}, a recording was being stored: {bool(storing)}")
     ids = dict(sql("SELECT name, id FROM sessions WHERE status = 'starting'", alone.database))
     fact(set(ids) == {"Found", "Lost"}, "stopping", "both starts are still open", "Found and Lost", ids)
@@ -1575,6 +1579,11 @@ def stopping_in_the_middle_of_work(alone):
            {"status": "failed"})
     again = ask("alice", "POST", "/sessions", starts[lost][0])
     expect(again, "after a stop", "and its profile is free", 200, {"status": "active"})
+    wait_for(60, lambda: ask("alice", "GET", f"/sessions/{ending}").data["status"] == "ended")
+    expect(ask("alice", "GET", f"/sessions/{ending}"), "after a stop", "the end is finished, with the person's note", 200,
+           {"status": "ended", "end_note": "All saved"})
+    expect(ask("alice", "POST", "/sessions", {**starts[found][0], "profile_id": shop}), "after a stop",
+           "and its profile is free", 200, {"status": "active"})
     done = wait_for(60, lambda: ask("alice", "GET", f"/recordings/{video}").data["status"] == "available")
     writes = {key: one["writes"] for key, one in stand_in("/objects").items() if video in key}
     fact(done and set(writes.values()) == {1}, "after a stop", "the recording is there and was stored once", "1 each",
@@ -1645,6 +1654,7 @@ def main():
                         "come from the environment; it needs ports 8083 and 9200 to 9206")
     parser.add_argument("--quick", dest="long_waits", action="store_false", help="leave out what takes minutes: the "
                         "archive, the practice copy and a long stop")
+    parser.add_argument("--long-stop", action="store_true", help="also stop a copy which has 170 seconds for it")
     parser.parse_args(namespace=OPTIONS)
     if len(OPTIONS.copy) != 2:
         parser.error("give --copy twice")
@@ -1698,7 +1708,7 @@ def main():
         section(on_its_own, a_practice_copy, stopping_in_the_middle_of_work)
     if archived:
         section(archived)
-    if OPTIONS.program and OPTIONS.long_waits:
+    if OPTIONS.program and OPTIONS.long_stop:
         section(on_its_own, stopping_with_170_seconds)
 
     print("\nWhat has a test")
