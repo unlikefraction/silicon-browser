@@ -210,7 +210,7 @@ async fn fill(path: &Path, rows: usize, accounts: bool) {
                         }
                         _ => any[(row + at) % any.len()],
                     };
-                    query = query.bind(Some(number).filter(|_| !empty));
+                    query = query.bind((!empty).then_some(number));
                 } else {
                     let odd = ODD[(row + at) % ODD.len()];
                     let account = accounts && ["owner_id", "started_by", "actor_id"].contains(&name);
@@ -227,7 +227,7 @@ async fn fill(path: &Path, rows: usize, accounts: bool) {
                         _ if indexed.iter().any(|column| column == name) => format!("{odd}{row}"),
                         _ => odd.into(),
                     };
-                    query = query.bind(Some(text).filter(|_| !empty));
+                    query = query.bind((!empty).then_some(text));
                 }
             }
             query.execute(&mut connection).await.unwrap_or_else(|error| panic!("{} {row}: {error}", table.name));
@@ -334,6 +334,46 @@ async fn rows_that_are_only_in_the_wal_file() {
     let crashed = Fixture { _folder: folder, path: crashed, new: fixture.new.clone() };
     assert_eq!(rows(&crashed.run(false).await.unwrap(), "outbox"), 1);
     assert_eq!(crashed.new_rows().await, 1);
+}
+
+/// As in a container: a copy made by SQLite's `.backup`, in a folder where nothing can be written.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backup_in_a_folder_that_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::filled().await;
+    let folder = fixture.path.parent().unwrap().to_owned();
+    let only = folder.join("only this");
+    std::fs::create_dir(&only).unwrap();
+    let path = only.join("back up?.db");
+    fixture.old_sql(&format!("VACUUM INTO '{}'", path.display())).await;
+    // A backup keeps the mark of a database with a -wal file, and a VACUUM does not, so set it again.
+    writer(&path).await.close().await.unwrap();
+    let lock = |mode| std::fs::set_permissions(&only, std::fs::Permissions::from_mode(mode)).unwrap();
+    let backup = Fixture { path, ..fixture };
+
+    lock(0o555);
+    for check in [false, true] {
+        assert_eq!(rows(&backup.run(check).await.unwrap(), "sessions"), 30);
+    }
+    assert_eq!(std::fs::read_dir(&only).unwrap().count(), 1);
+
+    // A change is noticed here too, although SQLite does not watch the file.
+    let old = Old::open(&backup.path).await.unwrap();
+    std::fs::File::options().append(true).open(&backup.path).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    assert!(transfer(old, &backup.new, true).await.unwrap_err().contains("Stop the old server"));
+
+    // Records outside the main file cannot be read here. Leaving them out would lose them.
+    for ending in ["-wal", "-journal"] {
+        lock(0o755);
+        let second = PathBuf::from(format!("{}{ending}", backup.path.display()));
+        std::fs::write(&second, "records").unwrap();
+        lock(0o555);
+        let problem = run(&backup.path, &backup.new, true).await.unwrap_err();
+        assert!(problem.contains("a folder that can be written"), "{problem}");
+        lock(0o755);
+        std::fs::remove_file(second).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -580,7 +620,9 @@ async fn the_program_prints_each_table_and_fails_with_an_exit_code() {
     assert_eq!(code, Some(0));
     assert_eq!(copied.lines().filter(|line| line.contains(" rows  sha256 ")).count(), 26, "{copied}");
     let (code, checked, _) = program(&["--check", "--from", from], Some(&fixture.new));
-    assert_eq!((code, &checked), (Some(0), &copied));
+    let without_time = |printed: &str| printed.split("The old file has ").next().unwrap().to_owned();
+    assert_eq!((code, without_time(&checked)), (Some(0), without_time(&copied)));
+    assert!(copied.trim_end().ends_with(" seconds."), "{copied}");
 
     fixture.new_sql("DELETE FROM usage").await;
     let (code, printed, problem) = program(&["--from", from, "--check"], Some(&fixture.new));
