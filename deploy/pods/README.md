@@ -10,7 +10,7 @@ keeps nothing for itself: all records are in Postgres, all videos are in S3.
 | `Dockerfile` | The image: `/server`, `/move-data`, certificates, and nothing else. No shell, no Node |
 | `deploy/pod.yaml` | What the server needs: settings, secrets, rights, size |
 | `deploy/pods/test.sh` | Runs all tests against a finished image |
-| `deploy/pods/two-copies.sh` | The proof that two copies work together, and that the old records arrive |
+| `deploy/pods/two-copies.sh` | One copy with its restarts, two copies together, and the move of old records |
 | `deploy/pods/api-test.sh` | Calls every API route on two copies |
 | `deploy/pods/stand-ins.py` | Plays Accounts, Browser Use, TinyFish, S3 and Lambda for tests |
 | `crates/move-data` | Copies the old SQLite records to Postgres, once |
@@ -22,10 +22,18 @@ You need Docker, and nothing else:
     docker build --tag tos-browser-pod .
     bash deploy/pods/test.sh tos-browser-pod
 
-It starts Postgres 18, stand-ins for all outside services and two copies with a read-only disk, prints one line for
-each check and removes everything again. It ends with 0 only if every test ran and passed. The whole test takes about
-15 minutes. `--quick` after the name leaves out what the API test only sees by waiting, and takes about half as long.
-GitHub does the same after each push to `next/pods` that changes these files (`pod-two-copies.yml`).
+It starts Postgres 18, stand-ins for all outside services and the server with a read-only disk, prints one line for
+each check and removes everything again. At the end it gives separate results for one copy, two copies and the API.
+It ends with 0 only if all of them ran and passed. `--quick` after the name leaves out what the API test only sees by
+waiting. GitHub does the same after each push to `next/pods` that changes these files (`pod-two-copies.yml`).
+
+## One copy for now
+
+`deploy/pod.yaml` says `update: stop_first`: the old copy ends, then the new one starts. **What is missing for two
+copies: the two copies test has not run yet.** When it passes, `deploy/pod.yaml` gets its other set of values.
+
+Until then an update takes Browser away for about half a minute. Starting or ending a browser can fail once at that
+moment. A start that was cut off is finished or cleaned up by the new copy, about 7 minutes later.
 
 ## Commands
 
@@ -71,10 +79,10 @@ It looks every 15 seconds, and one copy does each piece of work for all:
 So a copy of the real records with the real keys would stop the browsers of real people. A practice copy has no way
 out to the internet and these settings instead of the real ones:
 
-- `SB_PRACTICE_COPY`: `true`
-- `BROWSER_USE_API_KEY`, `TINYFISH_API_KEYS` and `SB_RECORDINGS_COMPRESSOR`: the word `practice`
-
-**The server does not read `SB_PRACTICE_COPY` yet, so today it protects nothing.**
+- `SB_PRACTICE_COPY`: `true`. The server then calls no provider, opens no browser, runs no timer and reads no stored
+  secret. What needs one of them answers 503. `SB_RECORDINGS_BUCKET` is ignored.
+- `BROWSER_USE_API_KEY`, `TINYFISH_API_KEYS` and `SB_RECORDINGS_COMPRESSOR`: the word `practice`. With anything else
+  the server does not start, so a real key cannot get in by mistake.
 
 ## What surprises people
 
@@ -94,6 +102,6 @@ out to the internet and these settings instead of the real ones:
 
 ## Known gaps
 
-- Nothing here has run yet: the image was never built, and `two-copies.sh` was never started.
+- No result yet: the tests of this folder have not passed once.
 - A fetch of many addresses (`POST /api/v1/fetch` takes up to 1,000) can take longer than 300 seconds. A load
   balancer ends it then, and a stopping copy cuts it off after `SB_STOP_SECONDS`.

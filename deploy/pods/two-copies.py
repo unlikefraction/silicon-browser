@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
-"""The checks of two-copies.sh. It starts this inside the network of the two copies, one part at a time."""
+"""The checks of two-copies.sh. It starts this inside the network of the copies, one part at a time.
+
+With ONE_COPY=1 the same copy plays both parts, so the same checks show that one copy works alone.
+"""
 
 import json
+import os
 import sys
 import threading
 import time
@@ -10,9 +14,11 @@ import urllib.parse
 import urllib.request
 import uuid
 
-COPIES = {1: "http://127.0.0.1:8081", 2: "http://127.0.0.1:8082"}
+ONE = os.environ.get("ONE_COPY") == "1"
+COPIES = {1: "http://127.0.0.1:8081", 2: "http://127.0.0.1:8081" if ONE else "http://127.0.0.1:8082"}
 CONTROL = "http://127.0.0.1:9100"
 NOTES = "/tmp/notes.json"
+ENOUGH = "/tmp/enough"
 ALICE = "test.alice.token"
 BOB = "test.bob.token"
 
@@ -92,7 +98,7 @@ def is_ready(copy):
 
 
 def ready():
-    for copy in COPIES:
+    for copy in [1] if ONE else COPIES:
         wait_for(lambda: is_ready(copy), 60, f"copy {copy} is not ready")
 
 
@@ -133,7 +139,8 @@ def shared():
     need(on(1, "GET", "/api/v1/me", token=signed_in["access_token"]), "copy 1 does not know the new sign-in")
     on(1, "POST", path, finish, None, expect=(401,))
     notes(profile=profile["id"], session=session["id"], token=signed_in["access_token"])
-    print("ok 1. Saved on copy 1, read and changed on copy 2. A sign-in begun on copy 1 is finished on copy 2")
+    print("ok 1. " + ("Saved, changed and read again. The same request twice makes one session, and sign-in works" if ONE
+                      else "Saved on copy 1, read and changed on copy 2. A sign-in begun on copy 1 is finished on copy 2"))
 
 
 def message():
@@ -149,7 +156,8 @@ def message():
     took, all_in_all = time.monotonic() - told, time.monotonic() - began
     need(all_in_all < 12, f"it took {all_in_all:.0f} seconds, so copy 2 may only have forgotten by itself")
     control("POST", "/people", {"name": "bob", "tokens": True})
-    print(f"ok 2. A message from Accounts to copy 1 ended a remembered sign-in on copy 2 after {took:.1f} s")
+    where = "" if ONE else " to copy 1"
+    print(f"ok 2. A message from Accounts{where} ended a remembered sign-in{where and ' on copy 2'} after {took:.1f} s")
 
 
 def timed_start():
@@ -227,6 +235,40 @@ def stop():
     print(f"      {done[1]} requests on copy 1 and {done[2]} on copy 2")
 
 
+def restarts():
+    """Save profiles without a pause while two-copies.sh ends the only copy twice. What was answered must be there."""
+    answered, asked, lock = [], [], threading.Lock()
+
+    def work(number):
+        turn = 0
+        while not os.path.exists(ENOUGH):
+            turn += 1
+            name = f"restart {number} {turn}"
+            with lock:
+                asked.append(name)
+            try:
+                status, answer, _ = ask("POST", COPIES[1] + "/api/v1/profiles", {"name": name, "location": "US"}, ALICE)
+            except OSError:
+                status, answer = 0, None  # nobody is there for a moment, or the answer was cut off
+            if status in (200, 201):
+                with lock:
+                    answered.append((answer["data"]["id"], name))
+            time.sleep(0.1 if status else 0.5)
+
+    threads = [threading.Thread(target=work, args=[one]) for one in range(6)]
+    [one.start() for one in threads]
+    [one.join() for one in threads]
+    need(len(answered) > 30, f"only {len(answered)} profiles were saved, too few to prove anything")
+    need(len(asked) > len(answered), "no request met a restart, so this proves nothing")
+    there = on(1, "GET", "/api/v1/profiles")
+    names = [one["name"] for one in there if one["name"].startswith("restart ")]
+    need(len(names) == len(set(names)), "a profile is there twice")
+    missing = [name for id, name in answered if not any(one["id"] == id and one["name"] == name for one in there)]
+    need(not missing, f"{len(missing)} of {len(answered)} saved profiles are gone")
+    print(f"ok 4. The copy was stopped and then killed during work, and a new one started with nothing kept: "
+          f"all {len(answered)} saved profiles are there, each once")
+
+
 def kept():
     known = notes()
     for copy in COPIES:
@@ -240,9 +282,9 @@ def kept():
     on(2, "GET", f"/api/v1/sessions/{known['session']}/connection")
     on(1, "POST", f"/api/v1/sessions/{known['session']}/end", {"note": "done"})
     need(on(2, "GET", f"/api/v1/sessions/{known['session']}")["status"] == "ended", "copy 2 does not see the end")
-    print("ok 5. Two new copies: profile, session, sign-in and recordings are still there")
+    print(f"ok 5. {'A new copy' if ONE else 'Two new copies'}: profile, session, sign-in and recordings are still there")
 
 
 if __name__ == "__main__":
     {"ready": ready, "shared": shared, "message": message, "timed-start": timed_start, "timed": timed, "stop": stop,
-     "kept": kept}[sys.argv[1]]()
+     "restarts": restarts, "kept": kept}[sys.argv[1]]()
