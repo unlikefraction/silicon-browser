@@ -25,6 +25,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -1070,8 +1071,26 @@ def sessions_that_run_out():
     next_answer("browser-use", match, status=500)
     for session in many + [slow]:
         run_out(session)
+    # The timers take these sessions within 15 seconds. All that time the lists are read from both copies.
+    lists_read, until = [], time.time() + 25
+
+    def read_lists(number):
+        for turn in itertools.count(number):
+            if time.time() > until:
+                return
+            path = ["/recordings", "/recordings?filter=is:mine", "/sessions", "/usage"][turn % 4]
+            lists_read.append(ask("carol", "GET", path, copy=number % 2))
+
+    readers = [threading.Thread(target=read_lists, args=(number,), daemon=True) for number in range(4)]
+    for reader in readers:
+        reader.start()
 
     def finish():
+        for reader in readers:
+            reader.join(40)
+        wrong = [answer for answer in lists_read if answer.status != 200]
+        fact(lists_read and not wrong, name, f"{len(lists_read)} lists read at that time from both copies all come",
+             "200 each time", f"{len(wrong)} others, the first: {wrong[0] if wrong else 'none was read'}")
         strange = []
 
         def states():
