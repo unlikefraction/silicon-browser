@@ -110,6 +110,10 @@ def ask(who, method, path, body=None, copy=None, key=None, **headers):
     full = path if path.startswith(("/healthz", "/readyz", "/webhooks", "/api", "/nothing")) else API + path
     status, received, text = http(method, OPTIONS.copy[copy] + full, data, headers)
     answer = Answer(method, full, data, copy + 1, status, received, text)
+    if status in (0, 500):  # nothing that is planned here may end like this, whatever the check around it says
+        when = time.strftime("%H:%M:%S", time.gmtime())
+        report(False, f"{method} {template(method, full)} [every call]", "is never answered with 500", "another status",
+               f"{answer} (copy {copy + 1}, {when} UTC, request {received.get('x-request-id')})")
     documented_shape(answer)
     return answer
 
@@ -900,7 +904,11 @@ def lists():
         answer = ask("dave", "GET", f"{path}?{urllib.parse.urlencode({'filter': filter_})}")
         expect(answer, "filter", f"{filter_}", 200,
                lambda data, wanted=wanted: len(data) >= 5 if wanted is None else len(data) == wanted)
-    expect(ask("dave", "GET", "/sessions?filter=for:c:nobody"), "filter", "an ID which nobody has", 400, "invalid_request")
+    # Account IDs are public: everybody may look one up, here as well as when sharing a profile.
+    for path in ("/sessions", "/recordings", "/usage"):
+        expect(ask("dave", "GET", f"{path}?filter=for:c:alice"), "filter", "the ID of an account", 200, [])
+        expect(ask("dave", "GET", f"{path}?filter=for:c:nobody"), "filter", "an ID which no account has", 400,
+               "invalid_request")
     return made + [extra]
 
 
@@ -1360,7 +1368,8 @@ def main():
     parser.add_argument("--backend", default="", help="the server's SILICON_BROWSER_BACKEND_URL")
     parser.add_argument("--program", help="the server program, to test stopping and the practice copy. Its settings "
                         "come from the environment; it needs ports 8083 and 9200 to 9206")
-    parser.add_argument("--quick", dest="long_waits", action="store_false", help="leave out what takes five minutes")
+    parser.add_argument("--quick", dest="long_waits", action="store_false", help="leave out what takes minutes: the "
+                        "archive, the practice copy and a long stop")
     parser.parse_args(namespace=OPTIONS)
     if len(OPTIONS.copy) != 2:
         parser.error("give --copy twice")
@@ -1406,7 +1415,7 @@ def main():
         section(stopped)
     section(webhooks)
     section(accounts_fails)
-    if OPTIONS.program:
+    if OPTIONS.program and OPTIONS.long_waits:
         section(a_practice_copy_and_stopping)
     if archived:
         section(archived)
@@ -1426,6 +1435,8 @@ def main():
         fact(needs <= kinds, f"{method} {route}", ", ".join(sorted(kinds)) or "no test at all", sorted(needs),
              f"missing: {sorted(needs - kinds)}")
     count = len(RESULTS["failed"])
+    if not OPTIONS.long_waits:
+        print("\nLeft out because of --quick: a video that comes back from the archive, the practice copy, stopping")
     print(f"\n{SHAPES['checked']} answers compared with openapi.json")
     print(f"{len(TESTED)} routes, {RESULTS['ok'] + count} checks, {RESULTS['ok']} passed, {count} failed, "
           f"{time.time() - started:.0f} seconds")

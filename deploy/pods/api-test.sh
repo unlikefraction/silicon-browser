@@ -5,6 +5,8 @@
 #
 # Without IMAGE it builds one from the Dockerfile. It needs only Docker: no ports on this computer, no
 # outside service and no keys. Everything it starts is named tos-browser-api-… and removed at the end.
+# RELEASED_CLI="3.2.0 3.1.0" also uses these versions of the `browser` command, which come from npm. With
+# ONLY_CLI=1 as well, nothing else is tested.
 # The whole test takes about eight minutes, because the archive is looked at every five.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -101,8 +103,13 @@ program="$(docker inspect -f '{{index .Config.Entrypoint 0}}' "$image")"
 docker cp "$name-one:$program" - | docker cp - "$name-net:/"
 
 result=0
-inside python3 /pods/api-test.py --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
+[ -n "${ONLY_CLI:-}" ] || inside python3 /pods/api-test.py --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
     --database postgres://postgres@127.0.0.1:5432/postgres --source /source \
     --backend https://backend.browser.stand-in.test --program "/$(basename "$program")" "$@" || result=$?
+if [ -n "${RELEASED_CLI:-}" ]; then
+    # shellcheck disable=SC2086 # several versions, several words
+    inside python3 /pods/api-test-cli.py --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
+        ${CLI_OPTIONS:-} $RELEASED_CLI || result=1
+fi
 [ "$result" = 0 ] || show_servers 60
 exit "$result"
