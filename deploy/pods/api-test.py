@@ -1137,7 +1137,7 @@ def recordings(session):
         came = wait_for(75, lambda: state(later) == "available")
         fact(came, covered(answer, "timer"), "a video which comes later is stored too", "available", state(later))
         # Now the compressor fails once. The next try is five minutes later, so the clock is helped.
-        next_answer("lambda", "", status=200, body={"errorType": "Sandbox.Timedout", "errorMessage": "invented"},
+        next_answer("lambda", "", about=broken, status=200, body={"errorType": "Sandbox.Timedout", "errorMessage": "invented"},
                     headers={"x-amz-function-error": "Unhandled"})
         end(broken)
         tried = wait_for(40, lambda: any((call["body"] or {}).get("archive_key") == key for call in outside("lambda")))

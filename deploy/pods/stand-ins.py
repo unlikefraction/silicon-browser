@@ -29,10 +29,12 @@ Control address, http://127.0.0.1:9100, JSON in and out:
   GET  /calls?service=browser-use&match=PATCH     what the server asked: METHOD PATH is searched for "match"
   POST /behave  {"service":"browser-use","match":"PATCH /api/v3/browsers","status":500,"times":1}
        next answers: "status", "body", "headers" instead of the work; "after":true does the work first;
-       "drop":true hangs up; "delay":2 waits first. "times" is 1 unless given.
+       "drop":true hangs up; "delay":2 waits first. "times" is 1 unless given. "about":"TEXT" only plans for
+       requests with this text in the body.
   POST /reset                                     forget the calls and the planned behaviour
   GET  /browsers?session=SESSION_ID               browsers at Browser Use, with "stops": how often each was stopped
-  POST /browsers {"recording":"at-stop"}          when a video exists: at-stop, later (at the next look) or never
+  POST /browsers {"recording":"at-stop"}          when browsers started from now on have a video: at-stop, later (at
+                                                  the next look) or never
   POST /people  {"name":"bob","status":"suspended","tokens":false}      take access away; "active", true gives it back
   POST /webhook {"to":"http://127.0.0.1:8080/webhooks/accounts","type":"membership.access_removed","name":"bob"}
        sends a signed Accounts event and returns the answer. "event_id" repeats one, "secret" signs with another
@@ -216,7 +218,7 @@ def send_webhook(wish):
 
 
 def shown(browser):
-    hidden = {"stops", "looks", "asked"}
+    hidden = {"stops", "looks", "asked", "video"}
     return {name: value for name, value in browser.items() if name not in hidden}
 
 
@@ -265,7 +267,7 @@ def browser_use(request):
                     "liveUrl": f"https://live.stand-in.test/#{secrets.token_hex(8)}",
                     "cdpUrl": f"wss://{OPTIONS.cdp_host}:{OPTIONS.cdp}/{name}", "proxyUsedMb": "0", "proxyCost": "0",
                     "browserCost": "0.001", "recordingUrl": None, "metadata": body.get("metadata", {}),
-                    "stops": 0, "looks": 0, "asked": body}
+                    "stops": 0, "looks": 0, "asked": body, "video": MODE["recording"]}
             BROWSERS[name] = made
             raise Answer(201, shown(made))
         if found := re.fullmatch(r"/api/v3/browsers/([^/]+)", path):
@@ -275,13 +277,13 @@ def browser_use(request):
                 if browser["status"] == "active":
                     browser.update(status="stopped", finishedAt=stamp(now()), browserCost="0.006", proxyCost="0.021",
                                    proxyUsedMb="4.2" if browser["asked"].get("proxyCountryCode") else "0")
-                    if MODE["recording"] == "at-stop":
+                    if browser["video"] == "at-stop":
                         video(browser)
-                    elif MODE["recording"] == "never":
+                    elif browser["video"] == "never":
                         browser["recordingAvailable"] = False
             elif method == "GET":
                 browser["looks"] += 1
-                if browser["status"] == "stopped" and MODE["recording"] != "never":
+                if browser["status"] == "stopped" and browser["video"] != "never":
                     video(browser)
             return shown(browser)
     raise Answer(404, {"detail": "unknown path"})
@@ -517,10 +519,11 @@ def record(service, method, path, status, body):
                       "body": body})
 
 
-def planned(service, line):
+def planned(service, line, body):
     with LOCK:
         for plan in PLANS:
-            if plan["service"] == service and plan["times"] > 0 and re.search(plan["match"], line):
+            if (plan["service"] == service and plan["times"] > 0 and re.search(plan["match"], line)
+                    and plan.get("about", "").encode() in body):
                 plan["times"] -= 1
                 return plan
     return None
@@ -542,7 +545,7 @@ def handler(service, work):
                 self.json = json.loads(self.body)
             elif "form" in self.headers.get("content-type", ""):
                 self.form = dict(urllib.parse.parse_qsl(self.body.decode()))
-            plan = planned(service, f"{self.command} {self.raw}") if service != "control" else None
+            plan = planned(service, f"{self.command} {self.raw}", self.body) if service != "control" else None
             if plan and plan.get("delay"):
                 time.sleep(plan["delay"])
             answer = Answer(200)
