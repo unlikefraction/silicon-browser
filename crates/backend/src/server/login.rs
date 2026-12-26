@@ -71,7 +71,7 @@ pub(super) async fn begin(
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     // This exact fixed URI can be registered once with Accounts. State carries the attempt ID.
     let redirect = format!("{}/auth/callback", state.public_origin);
-    let authorize_url = state.identity.authorization_url(&redirect, &nonce, &challenge)?;
+    let authorize_url = state.identity.authorization_url(&redirect, &nonce, &challenge).await?;
     let sealed = state.secrets.seal_for(&format!("accounts-login:{id}"), &verifier).map_err(storage_error)?;
     let inserted = sqlx::query("INSERT INTO accounts_login_attempts(id,state_hash,code_verifier_enc,redirect_uri,expires_at) SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM accounts_login_attempts) < 4096")
         .bind(id.to_string()).bind(hex::encode(Sha256::digest(nonce.as_bytes()))).bind(sealed).bind(redirect).bind(now+600).execute(state.store.pool()).await.map_err(storage_error)?;

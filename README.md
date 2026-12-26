@@ -124,17 +124,17 @@ URI, and configure the website's origin in Accounts. For local development use
 your exact local frontend origin and its `/auth/callback` URI.
 
 ```sh
-SB_ORIGIN=http://127.0.0.1:8092 PORT=8091 cargo run -p silicon-browser-backend
+PORT=8091 cargo run -p silicon-browser-backend -- --browser-url http://127.0.0.1:8092
 npx --yes pnpm@10.33.0 --dir frontend install --frozen-lockfile
-SB_PUBLIC_BACKEND_URL=http://127.0.0.1:8091 npx --yes pnpm@10.33.0 --dir frontend build
-npx --yes pnpm@10.33.0 --dir frontend preview
+npx --yes pnpm@10.33.0 --dir frontend build
+SILICON_BROWSER_BACKEND_URL=http://127.0.0.1:8091 npx --yes pnpm@10.33.0 --dir frontend preview
 ```
 
-The website is a Next.js static export written to `frontend/out`. The preview
-serves it on `http://127.0.0.1:8092` with the production routes and headers.
-`SB_PUBLIC_BACKEND_URL` is fixed at build time and selects the API; without it
-the build targets the production API. Set the backend's `SB_ORIGIN` to the
-exact frontend origin. With the same local build,
+The website is a Next.js site. The preview serves the build on
+`http://127.0.0.1:8092` with the production routes and headers.
+No address is built in: `SILICON_BROWSER_BACKEND_URL` is read when a page is asked for, and
+without it the pages use the production API. Set the backend's
+`SILICON_BROWSER_URL` to the exact frontend origin. With the same build,
 `npx --yes pnpm@10.33.0 --dir frontend e2e` runs the end-to-end suite in
 headless Google Chrome against a mocked API. See
 [deployment](docs/DEPLOYMENT.md), [frontend setup](frontend/README.md), and the

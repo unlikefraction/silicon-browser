@@ -194,9 +194,73 @@ fn isolated_sb(home: &Path, backend: &str) -> assert_cmd::Command {
     command
         .env_clear()
         .env("SB_HOME", home)
-        .env("SB_BACKEND_URL", backend)
+        .env("SILICON_BROWSER_BACKEND_URL", backend)
         .env("SB_AUTHTOKEN", "jwt.binary_contract.signature");
     command
+}
+
+/// The flag wins, then the environment, then the saved setting, then the default. The earlier name stops the command.
+#[test]
+fn the_backend_address_can_be_changed_in_every_documented_way() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("sb");
+    let browser = |environment: &[(&str, &str)], arguments: &[&str]| {
+        let mut command = cargo_bin_cmd!("browser");
+        command.env_clear().env("SB_HOME", &home).envs(environment.iter().copied()).args(arguments);
+        command
+    };
+    let chosen = |environment: &[(&str, &str)], arguments: &[&str]| {
+        let mut all = vec!["--json", "config"];
+        all.extend(arguments);
+        let output = browser(environment, &all).assert().success().get_output().stdout.clone();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        value["browser-backend-url"]["value"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(chosen(&[], &[]), "https://backend.browser.teamofsilicons.com");
+    browser(&[], &["config", "set", "browser-backend-url", "https://saved.example/"]).assert().success();
+    assert_eq!(chosen(&[], &[]), "https://saved.example");
+    let set = ("SILICON_BROWSER_BACKEND_URL", "https://set.example");
+    assert_eq!(chosen(&[set], &[]), "https://set.example");
+    assert_eq!(chosen(&[set], &["--browser-backend-url", "https://flag.example"]), "https://flag.example");
+    // Without this, a token for a company's own backend would go to the default one.
+    browser(&[("SB_BACKEND_URL", "https://old.example"), ("SB_AUTHTOKEN", "slt_old")], &["login"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Set SILICON_BROWSER_BACKEND_URL instead"));
+    browser(&[], &["--backend", "https://old.example", "config"]).assert().failure();
+    // Only HTTPS, or this machine. A refused address changes nothing.
+    for unsafe_url in ["http://backend.example", "https://user:secret@backend.example", "backend.example"] {
+        browser(&[], &["config", "set", "browser-backend-url", unsafe_url]).assert().failure();
+    }
+    assert_eq!(chosen(&[], &[]), "https://saved.example");
+    browser(&[], &["config", "unset", "browser-backend-url"]).assert().success();
+    assert_eq!(chosen(&[], &[]), "https://backend.browser.teamofsilicons.com");
+    // Damage is reported instead of quietly calling another backend, and can be repaired.
+    fs::write(home.join("settings.json"), "damaged").unwrap();
+    browser(&[], &["login", "status"]).assert().failure().stderr(predicates::str::contains("settings.json"));
+    browser(&[], &["accounts"]).assert().success();
+    browser(&[], &["config", "set", "browser-backend-url", "http://127.0.0.1:9"]).assert().success();
+    assert_eq!(chosen(&[], &[]), "http://127.0.0.1:9");
+}
+
+/// A sign-in belongs to one backend: choosing another never sends it there, and it is still there on return.
+#[test]
+fn a_changed_backend_starts_signed_out_and_keeps_the_earlier_sign_in() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("sb");
+    let first = StubServer::start(vec![]);
+    let second = StubServer::start(vec![]);
+    stored_recovery_home(&home, &first.base_url);
+    let saved = fs::read(home.join("state.json")).unwrap();
+    let browser = |arguments: &[&str]| {
+        let mut command = cargo_bin_cmd!("browser");
+        command.env_clear().env("SB_HOME", &home).args(arguments);
+        command.assert()
+    };
+    browser(&["config", "set", "browser-backend-url", &second.base_url]).success();
+    browser(&["login", "status", "--json"]).stdout(predicates::str::contains(r#""authenticated": false"#));
+    assert_eq!(fs::read(home.join("state.json")).unwrap(), saved);
+    assert!(second.finish().is_empty() && first.finish().is_empty(), "no token was sent anywhere");
 }
 
 #[test]

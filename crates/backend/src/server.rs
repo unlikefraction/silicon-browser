@@ -22,6 +22,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use silicon_browser_shared::endpoints::BROWSER_BACKEND_URL;
 use silicon_browser_shared::{
     AccountsInfo, ApiError, ApiErrorEnvelope, AuthExchangeRequest, AuthRefreshRequest, AuthSession, Envelope,
     FetchRequest, FetchResponse, FieldError, Identity, LiveRedeemRequest, ProfileCreate, ProfileEnd, ProfileUpdate,
@@ -88,6 +89,8 @@ pub struct AppState {
     browser: Arc<dyn BrowserProvider>,
     search: Option<Arc<FairSearchPool>>,
     public_origin: Arc<str>,
+    /// This backend, as programs reach it.
+    backend_url: Arc<str>,
     proxy_locations: Arc<Vec<ProxyLocation>>,
     session_locks: SessionLocks,
     usage_limits: usage_limits::UsageLimitsCache,
@@ -104,7 +107,7 @@ impl AppState {
         browser: Arc<dyn BrowserProvider>,
         search: Option<Arc<FairSearchPool>>,
     ) -> Result<Self, String> {
-        let parsed = Url::parse(public_origin.as_ref()).map_err(|_| "SB_ORIGIN must be an HTTP(S) URL")?;
+        let parsed = Url::parse(public_origin.as_ref()).map_err(|_| "SILICON_BROWSER_URL must be an HTTP(S) URL")?;
         if !matches!(parsed.scheme(), "http" | "https")
             || parsed.host_str().is_none()
             || !parsed.username().is_empty()
@@ -114,7 +117,7 @@ impl AppState {
             || parsed.path() != "/"
             || !is_https_or_loopback_http(&parsed)
         {
-            return Err("SB_ORIGIN must be an HTTP(S) URL".into());
+            return Err("SILICON_BROWSER_URL must be an HTTP(S) URL".into());
         }
         Ok(Self {
             store,
@@ -123,12 +126,18 @@ impl AppState {
             browser,
             search,
             public_origin: Arc::from(parsed.as_str().trim_end_matches('/')),
+            backend_url: Arc::from(BROWSER_BACKEND_URL),
             proxy_locations: Arc::new(default_proxy_locations()),
             session_locks: SessionLocks::default(),
             usage_limits: usage_limits::UsageLimitsCache::default(),
             language: None,
             recordings: None,
         })
+    }
+
+    pub fn with_backend_url(mut self, url: &str) -> Self {
+        self.backend_url = Arc::from(url);
+        self
     }
 
     /// Keep each browser's pages in its session's language instead of its exit location's.
@@ -602,7 +611,7 @@ impl AppState {
     }
 }
 
-/// Native API middleware. `SB_ORIGIN` is the separately hosted frontend origin.
+/// Native API middleware. `SILICON_BROWSER_URL` is the separately hosted frontend origin.
 pub fn production_router(state: AppState) -> Router {
     let origin = HeaderValue::from_str(&state.public_origin).expect("AppState validates an HTTP origin");
     api_middleware(router(state), origin)
@@ -2071,9 +2080,9 @@ fn default_proxy_locations() -> Vec<ProxyLocation> {
         .collect()
 }
 
-async fn openapi() -> impl IntoResponse {
+async fn openapi(State(state): State<AppState>) -> impl IntoResponse {
     let headers = [(CONTENT_TYPE, "application/json"), (CACHE_CONTROL, "public, max-age=300")];
-    (headers, crate::openapi::DOCUMENT.as_str())
+    (headers, crate::openapi::served(&state.public_origin, &state.backend_url))
 }
 
 async fn not_found() -> ApiFailure {

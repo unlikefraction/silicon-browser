@@ -1,23 +1,44 @@
 # Deployment
 
-The frontend runs at `https://browser.teamofsilicons.com`; a native Rust API runs
-at `https://backend.browser.teamofsilicons.com`. Both are served from an AWS
-server shared with other products, where Caddy serves the built website and passes
-API requests on. Browser's part of that server is in `deploy/shared-host/`. Local
-CLI controllers connect directly to remote browsers. The API host needs no Chromium or browser controller.
+Vercel serves the website at `https://browser.teamofsilicons.com`. A native Rust
+API runs at `https://backend.browser.teamofsilicons.com`, on an AWS server shared
+with other products, where Caddy passes requests on to it. Neither goes through the
+other: the pages in a visitor's browser call the API directly. Browser's part of the
+AWS server is in `deploy/shared-host/`. Local CLI controllers connect directly to
+remote browsers. The API host needs no Chromium or browser controller.
 
 ## Backend configuration
 
 Build `cargo build --locked --release -p silicon-browser-backend` for the host.
 Run under its service manager with the private environment shown in
-[.env.example](../.env.example). Set `SB_ORIGIN` to the exact frontend origin,
-`ACCOUNTS_APP_ID=browser`, `ACCOUNTS_APP_SECRET` to Browser's `sa_app_` secret,
-and `ACCOUNTS_URL=https://accounts.teamofsilicons.com`. The browser-provider key
+[.env.example](../.env.example). Set `ACCOUNTS_APP_ID=browser` and
+`ACCOUNTS_APP_SECRET` to Browser's `sa_app_` secret. The browser-provider key
 is required; search is enabled by a comma-separated `TINYFISH_API_KEYS` pool.
+
+Every address has a default, in `crates/shared/src/endpoints.rs`. To change one, use a
+flag, or else a setting in the environment or in `.env`:
+
+| Flag | Setting | Default |
+| --- | --- | --- |
+| `--browser-url` | `SILICON_BROWSER_URL` | `https://browser.teamofsilicons.com` |
+| `--browser-backend-url` | `SILICON_BROWSER_BACKEND_URL` | `https://backend.browser.teamofsilicons.com` |
+| `--accounts-backend-url` | `SILICON_ACCOUNTS_BACKEND_URL` | `https://backend.accounts.teamofsilicons.com` |
+
+The earlier names `SB_ORIGIN`, `SB_BACKEND_URL` and `ACCOUNTS_URL` are gone. The API does
+not start while one of them is set, and says which name to use: remove them from the
+runtime environment before the upgrade.
+
+To use your own Accounts, set only its backend. The API reads the issuer and the
+sign-in page from `/.well-known/openid-configuration` there, when it first needs them.
+The issuer is a name and is never made from the address, so moving the same Accounts to
+another address keeps every sign-in. The database remembers its issuer: with another
+Accounts the API refuses to sign anyone in and logs why, because account IDs and saved
+sign-ins of one Accounts mean nothing to another. Start with a new `SB_DATABASE_URL` then.
 
 Any website may call the API with an access token: it answers every origin, never
 with credentials, and lets browsers remember that for two hours. Only the website's
-own sign-in, `/api/v1/auth/attempts*`, is limited to `SB_ORIGIN`. Do not add CORS
+own sign-in, `/api/v1/auth/attempts*`, is limited to
+`SILICON_BROWSER_URL`. Do not add CORS
 headers in Caddy.
 
 While a session runs, the API keeps one WebSocket to its remote browser, which
@@ -83,9 +104,10 @@ real redirect and webhook registration before deployment.
 
 ## Frontend
 
-The website is a Next.js static export (Pages Router, `output: 'export'`): a
-folder of plain files, with no Node server in production. Use Node 24 or later
-and the locked frontend dependencies:
+The website is a Next.js site (Pages Router) on Vercel. The public pages and the
+documentation are made while building. The dashboard and the sign-in page are made when
+somebody asks for them, because they carry addresses which are settings. Use Node 24 or
+later and the locked frontend dependencies:
 
 ```sh
 npx --yes pnpm@10.33.0 --dir frontend install --frozen-lockfile
@@ -93,62 +115,55 @@ npx --yes pnpm@10.33.0 --dir frontend test
 npx --yes pnpm@10.33.0 --dir frontend build
 ```
 
-`build` runs `tsc`, `next build --webpack`, `publish-docs.mjs` and
-`scripts/check-export.mjs`, and writes `frontend/out` (there is no `dist`). The
-last step fails the build on any executable inline script, inline event handler
-or source map, because the production policy keeps `script-src 'self'`.
+`build` runs `tsc`, `publish-docs.mjs`, `next build --webpack` and
+`scripts/check-build.mjs`. The last step fails the build on any executable inline
+script, inline event handler or source map, because the production policy keeps
+`script-src 'self'`, and on a backend address built into the dashboard.
 
-`SB_PUBLIC_BACKEND_URL` is read once at build time and pinned into the bundle.
-It defaults to `https://backend.browser.teamofsilicons.com`; the only other
-accepted value is `http://127.0.0.1:8091` for local testing, and visitor URLs
-cannot change it. No service secret belongs in frontend configuration. Make the
-production build last, without the override, so an end-to-end build pinned to
-the local API is never deployed: `frontend/out` must contain
-`https://backend.browser.teamofsilicons.com` and not `http://127.0.0.1:8091`.
+`frontend/src/lib/endpoints.ts` holds every address. The settings are read on the server
+when a page is asked for, so one build works for any company;
+[frontend setup](../frontend/README.md) lists them. No service secret belongs in
+frontend configuration.
 
-Stage `frontend/out` in a new release-named directory under
-`/opt/silicon-browser/web-releases/`. Copy the previous release's
-`_next/static/` files into it without overwriting anything, so tabs
-opened on an earlier release can still load their hashed files; a same-named
-file with different bytes is an error. Retain the previous directory for
-rollback.
+On Vercel the project's Root Directory is `frontend`, with files outside it included in
+the build, because the documentation comes from `docs/`. `frontend/vercel.json` sets the
+framework and the commands. Routes and headers are in `frontend/next.config.mjs`. Our own
+addresses need no settings there.
 
-Browser's part of `/etc/caddy/Caddyfile` is
-[deploy/shared-host/Caddyfile](../deploy/shared-host/Caddyfile). It mirrors
-`frontend/vercel.json`:
-
-| Address | File | `Cache-Control` |
+| Address | What answers | `Cache-Control` |
 | --- | --- | --- |
-| `/`, `/poweruser`, `/enterprise`, `/developers`, `/docs`, `/docs/…` | the page of that name, such as `/developers.html` | `no-cache` |
-| `/sessions`, `/profiles`, `/profiles/…`, `/recordings`, `/usage`, `/settings` | `/app.html` | `no-cache` |
-| `/sessions/…` | `/app.html` | `no-store` |
-| `/auth/callback` | `/callback.html` | `no-store` |
+| `/`, `/poweruser`, `/enterprise`, `/developers`, `/docs`, `/docs/…` | the page, made while building | `no-cache` |
+| `/sessions`, `/profiles`, `/recordings`, `/usage`, `/settings`, and below the first two | the dashboard, with the addresses | `no-store` |
+| `/auth/callback` | the sign-in page, with the addresses | `no-store` |
 | `/_next/static/`, `/fonts/`, `/art/` | the file | one year, `immutable` |
 | `/docs/` | redirect to `/docs`; the released CLI links to it | |
-| anything else | `/404.html` with status 404 | `no-store` |
+| `/app`, `/callback` | redirect to `/sessions` | |
+| anything else | the 404 page with status 404 | |
 
 `no-cache` lets a browser keep a page but makes it ask first, so a release shows
-at once and an unchanged page costs one small 304 answer. `no-store` stays on
+at once and an unchanged page costs one small 304 answer. `no-store` is for
 the addresses that can carry a sign-in code or a live invitation. Files under
 `/fonts/` and `/art/` carry a version in their name: change the name when you
 change the file.
 
+After a deployment, verify the table above, and that `/api/v1/me` returns 404. The
+dashboard's `Content-Security-Policy` must name the backend in `connect-src`, and the
+public pages' must say `connect-src 'none'`. To roll back, promote the previous
+deployment in Vercel. A page loads all its files when it opens, so a tab opened on an
+earlier release keeps working.
+
+### The AWS server
+
+Browser's part of `/etc/caddy/Caddyfile` is
+[deploy/shared-host/Caddyfile](../deploy/shared-host/Caddyfile): the backend, and no pages.
 The other products on the server have their own parts of that file: change only
 Browser's. Caddy gets and renews the certificates itself. The service's memory limit
 there is `deploy/shared-host/90-shared-host.conf`, installed in
 `/etc/systemd/system/silicon-browser.service.d/`. It replaces the limit in
-`deploy/silicon-browser.service`.
+`deploy/silicon-browser.service`. Run `caddy validate --config <file> --adapter caddyfile`
+on the candidate before replacing the live file, then `systemctl reload caddy`.
 
-Run `caddy validate --config <file> --adapter caddyfile` on the candidate before
-replacing the live file. Point `/opt/silicon-browser/web-current` at the new
-release directory, and run `systemctl reload caddy` when the configuration changed.
-Verify the table above, one copy of each header, and that misses such as
-`/api/v1/me`, `/auth/callback/`, `/app`, `/app.html` and a missing
-`/_next/static/` file return 404 with the branded page and `no-store`. To roll
-back, point `web-current` at the previous directory; tabs opened on the new
-release must then be reloaded.
-Production does not depend on Vercel: `vercel.json` drives preview builds, the
-local preview and the tests.
+### In the browser
 
 Requests omit cookies and refuse redirects. Sign-ins are saved in
 origin-scoped localStorage shared across tabs, so they survive reloads and
@@ -159,18 +174,16 @@ runs.
 For local checks:
 
 ```sh
-SB_ORIGIN=http://127.0.0.1:8092 PORT=8091 cargo run -p silicon-browser-backend
-SB_PUBLIC_BACKEND_URL=http://127.0.0.1:8091 npx --yes pnpm@10.33.0 --dir frontend build
-npx --yes pnpm@10.33.0 --dir frontend preview
+PORT=8091 cargo run -p silicon-browser-backend -- --browser-url http://127.0.0.1:8092
+npx --yes pnpm@10.33.0 --dir frontend build
+SILICON_BROWSER_BACKEND_URL=http://127.0.0.1:8091 npx --yes pnpm@10.33.0 --dir frontend preview
 ```
 
-The preview (`dev.mjs`) serves `frontend/out` on `http://127.0.0.1:8092` with
-the routes and headers from `vercel.json`, which mirror Caddy, including the
-branded 404. With the same local-API build,
+The preview (`next start`) serves the build on `http://127.0.0.1:8092` with the
+production routes and headers. With the same build,
 `npx --yes pnpm@10.33.0 --dir frontend e2e` runs the end-to-end suite in
 headless Google Chrome against an in-memory API mock, so no backend is needed;
-set `CHROME_PATH` if Chrome is not installed in the default location. Rebuild
-without the override before deploying.
+set `CHROME_PATH` if Chrome is not installed in the default location.
 
 Register the corresponding local Accounts callback URI if exercising hosted
 sign-in. [Frontend setup](../frontend/README.md) describes the UI and tests.

@@ -151,8 +151,9 @@ class PackageTests(unittest.TestCase):
 
             def check_environment(arguments, **kwargs):
                 env = kwargs["env"]
-                self.assertEqual({key for key in env if key.startswith("SB_")}, {"SB_HOME", "SB_BACKEND_URL"})
-                self.assertEqual(env["SB_BACKEND_URL"], "http://127.0.0.1:1")
+                self.assertEqual({key for key in env if key.startswith(("SB_", "SILICON_BROWSER_"))},
+                                 {"SB_HOME", "SILICON_BROWSER_BACKEND_URL"})
+                self.assertEqual(env["SILICON_BROWSER_BACKEND_URL"], "http://127.0.0.1:1")
                 self.assertEqual(env["PATH"], os.environ["PATH"])
                 home = Path(env["SB_HOME"])
                 self.assertNotEqual(home, caller_home)
@@ -175,7 +176,8 @@ class PackageTests(unittest.TestCase):
                     patch.object(package.subprocess, "check_output", side_effect=command_output), \
                     patch.object(package.subprocess, "run", side_effect=check_environment), \
                     patch.dict(os.environ, {"SB_HOME": str(caller_home), "SB_AUTHTOKEN": "live-secret",
-                                            "SB_ORG_ID": "live-org", "SB_BACKEND_URL": "https://live.example",
+                                            "SB_ORG_ID": "live-org",
+                                            "SILICON_BROWSER_BACKEND_URL": "https://live.example",
                                             "SB_OTHER": "live-setting"}):
                 package.stage("linux-x86_64", binary, controller, root / "stage")
                 self.assertTrue((root / "stage/build.json").is_file())

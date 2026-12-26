@@ -1,5 +1,4 @@
-export const SITE = 'https://browser.teamofsilicons.com';
-export const API = 'https://backend.browser.teamofsilicons.com';
+export { ACCOUNTS, BACKEND as API, COMPANY, DEVELOPERS, SITE } from '@/lib/endpoints';
 export const GITHUB = 'https://github.com/unlikefraction/silicon-browser';
 export const APP = '/sessions';
 

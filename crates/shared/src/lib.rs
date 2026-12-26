@@ -5,6 +5,7 @@
 //! Browser itself can safely enforce.
 
 mod access;
+pub mod endpoints;
 mod error;
 mod filter;
 mod language;

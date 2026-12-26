@@ -24,7 +24,7 @@ export interface WorkspaceState {
 export interface NewSession { name: string; description: string; ttl: string; profile_id?: string; language?: string }
 
 export class Workspace {
-  readonly api; readonly cache: Cache;
+  readonly api; readonly endpoints; readonly cache: Cache;
   private readonly saved;
   private state: WorkspaceState;
   private readonly listeners = new Set<() => void>();
@@ -34,8 +34,8 @@ export class Workspace {
   private opening = new Map<string, Promise<string>>();
   private leaving: ReturnType<typeof setTimeout> | undefined;
 
-  constructor({ api, saved, entry, restored }: Runtime) {
-    this.api = api; this.saved = saved; this.invitation = entry.pending;
+  constructor({ api, endpoints, saved, entry, restored }: Runtime) {
+    this.api = api; this.endpoints = endpoints; this.saved = saved; this.invitation = entry.pending;
     this.cache = new Cache(api, () => this.check());
     this.state = { auth: restored, accounts: saved.all(), notice: entry.error, signingIn: false, invited: !!entry.pending };
   }
@@ -65,7 +65,7 @@ export class Workspace {
     this.set({ signingIn: true, notice: '' });
     // Back to the page that asked, with the live invitation that waits there. Another account starts with its sessions.
     const next = this.state.auth || !match(location.pathname) ? paths.sessions : location.pathname + (this.invitation ? `#${new URLSearchParams({ grant: this.invitation.grant })}` : '');
-    try { goToAccounts(await this.api.request<LoginAttempt>('/auth/attempts', 'POST', { identity_kind: 'carbon' }, null), next); }
+    try { goToAccounts(this.endpoints.accounts_url, await this.api.request<LoginAttempt>('/auth/attempts', 'POST', { identity_kind: 'carbon' }, null), next); }
     catch (error) { this.set({ signingIn: false }); throw error; }
   };
   /** Silicon sign-in with a token that works once. Nothing keeps it. */

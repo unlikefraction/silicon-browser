@@ -290,6 +290,30 @@ impl Store {
         check_accounts_ownership(&mut *self.pool.acquire().await?).await
     }
 
+    /// Remember which Accounts the account IDs in this database come from, and refuse any other.
+    /// This is no migration, because the previous release refuses to start on a database with a
+    /// migration it does not know, and it can ignore this table.
+    pub async fn keep_accounts_issuer(&self, issuer: &str) -> StoreResult<()> {
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS accounts_issuer(id INTEGER PRIMARY KEY CHECK(id=1), issuer TEXT NOT NULL)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("INSERT OR IGNORE INTO accounts_issuer(id,issuer) VALUES(1,?)")
+            .bind(issuer)
+            .execute(&self.pool)
+            .await?;
+        let kept: String =
+            sqlx::query_scalar("SELECT issuer FROM accounts_issuer WHERE id=1").fetch_one(&self.pool).await?;
+        if kept != issuer {
+            return Err(StoreError::Invalid(format!(
+                "this database belongs to {kept}, and SILICON_ACCOUNTS_BACKEND_URL leads to {issuer}. Set it back, or \
+                 start with a new SB_DATABASE_URL: accounts of one Accounts do not exist in another."
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }

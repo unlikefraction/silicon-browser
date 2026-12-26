@@ -93,7 +93,7 @@ def main():
             backend = f"http://127.0.0.1:{server.server_port}"
             env = {key: value for key, value in os.environ.items()
                    if not key.startswith(("SB_", "IAM_", "ACCOUNTS_", "SILICON_ACCOUNTS_", "BRIEFCASE_", "AGENT_BROWSER_"))}
-            env.update({"SB_HOME": str(root / "state"), "SB_BACKEND_URL": backend,
+            env.update({"SB_HOME": str(root / "state"), "SILICON_BROWSER_BACKEND_URL": backend,
                         "SB_AUTHTOKEN": "jwt.fixture.signature",
                         "SB_CONTROLLER_BIN": controller})
 

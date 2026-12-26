@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use silicon_browser_backend::auth::AccountsIdentityProvider;
 use silicon_browser_backend::aws::Aws;
-use silicon_browser_backend::config::Config;
+use silicon_browser_backend::config::{Config, address_flags};
 use silicon_browser_backend::crypto::SecretBox;
 use silicon_browser_backend::language::LanguageKeepers;
 use silicon_browser_backend::providers::{BrowserUseV3, FairSearchPool};
@@ -33,10 +33,14 @@ async fn run() -> Result<(), String> {
     if args.first().is_some_and(|arg| arg == "--migrate-account-uuids") {
         return migrate_account_uuids(&args).await;
     }
-    if !args.is_empty() {
-        return Err("usage: silicon-browser-backend [--migrate-account-uuids MAP.csv [--apply --writers-stopped]]; IAM adoption is not supported.".into());
-    }
-    let config = Config::from_env()?;
+    let flags = address_flags(&args).map_err(|error| {
+        format!(
+            "{error}. usage: silicon-browser-backend [--browser-url URL] [--browser-backend-url URL] \
+             [--accounts-backend-url URL], or silicon-browser-backend --migrate-account-uuids MAP.csv \
+             [--apply --writers-stopped]; IAM adoption is not supported."
+        )
+    })?;
+    let config = Config::from_env(&flags)?;
     Store::preflight_accounts_database(&config.database_url).await.map_err(|error| error.to_string())?;
     let store = Store::connect(&config.database_url).await.map_err(|error| error.to_string())?;
     let cache = Arc::new(silicon_browser_backend::auth_cache::AuthorizationCache::default());
@@ -49,13 +53,14 @@ async fn run() -> Result<(), String> {
         })
         .transpose()?;
     let identity = AccountsIdentityProvider::connect(
-        &config.accounts_url,
+        &config.accounts_backend_url,
         config.accounts_app_id.clone(),
         config.accounts_app_secret.clone(),
     )
     .await
     .map_err(|error| error.to_string())?
-    .with_authorization_cache(cache);
+    .with_authorization_cache(cache)
+    .with_store(store.clone());
     let browser = BrowserUseV3::new(&config.browser_use_api_key).map_err(|error| error.to_string())?;
     let search = if config.tinyfish_api_keys.is_empty() {
         tracing::warn!("TinyFish is not configured; search and fetch endpoints will return 503");
@@ -73,6 +78,7 @@ async fn run() -> Result<(), String> {
         Arc::new(browser),
         search,
     )?
+    .with_backend_url(&config.backend_url)
     .with_language_keepers(LanguageKeepers::new()?);
     let state = match &config.recordings {
         Some(settings) => state.with_recording_store(RecordingStore::new(

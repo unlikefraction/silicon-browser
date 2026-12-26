@@ -7,10 +7,11 @@ use std::process::ExitCode;
 
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
+use silicon_browser::shared::endpoints::{BROWSER_BACKEND_URL, BROWSER_BACKEND_URL_VAR, BROWSER_URL, refuse_renamed};
 use silicon_browser::shared::*;
 use silicon_browser::{Auth, Client, Error};
 
-use crate::state::{State, default_home, refresh_lock};
+use crate::state::{Settings, State, default_home, refresh_lock};
 
 const REMOTE_HELP: &str = r#"Remote browser — use this for interaction-heavy work.
 
@@ -57,7 +58,7 @@ Run `browser setup` to install the pinned runner and unlock its version-matched 
     name = "browser",
     version,
     about = "Managed remote browsers and fast web discovery",
-    long_about = "Silicon Browser has two daily paths:\n  remote-browser   interaction-heavy work in an authenticated browser\n  search-and-fetch read-heavy research without a browser session\n\nRun `browser --help remote-browser` or `browser --help search-and-fetch` for the shortest useful flow.\n\nSource: https://github.com/unlikefraction/silicon-browser\nDocs: https://browser.teamofsilicons.com/docs\nRust crate: https://crates.io/crates/silicon-browser",
+    long_about = format!("Silicon Browser has two daily paths:\n  remote-browser   interaction-heavy work in an authenticated browser\n  search-and-fetch read-heavy research without a browser session\n\nRun `browser --help remote-browser` or `browser --help search-and-fetch` for the shortest useful flow.\n\nSource: https://github.com/unlikefraction/silicon-browser\nDocs: {BROWSER_URL}/docs\nRust crate: https://crates.io/crates/silicon-browser"),
     disable_help_subcommand = true,
     arg_required_else_help = false
 )]
@@ -65,8 +66,14 @@ struct Cli {
     /// Print structured JSON instead of concise text. Place before the subcommand.
     #[arg(long)]
     json: bool,
-    /// Override the backend URL; setup saves it with newly exchanged credentials.
-    #[arg(long, global = true, env = "SB_BACKEND_URL", hide_env_values = true)]
+    /// Use this Browser backend for one command. `browser config` saves one for every command.
+    #[arg(
+        long = "browser-backend-url",
+        value_name = "URL",
+        global = true,
+        env = BROWSER_BACKEND_URL_VAR,
+        hide_env_values = true
+    )]
     backend: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -111,6 +118,14 @@ enum Command {
     Setup,
     /// Remove the saved login on this machine.
     Logout,
+    /// Show or change the settings saved on this machine.
+    #[command(
+        long_about = "Show or change the settings saved on this machine.\n\n  browser config\n  browser config set browser-backend-url https://backend.browser.example\n  browser config unset browser-backend-url\n\nA flag or an environment variable wins over a saved setting. Each backend has its own sign-in, so after a change sign in again; the earlier sign-in stays for when you change back."
+    )]
+    Config {
+        #[command(subcommand)]
+        command: Option<ConfigCommand>,
+    },
     /// Manage persistent browser identities.
     Profile(Service<ProfileCommand>),
     /// List proxy locations available to new profiles.
@@ -133,6 +148,19 @@ enum Command {
 enum LoginCommand {
     /// Report whether the stored session is authenticated.
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCommand {
+    /// Save a setting for every later command.
+    Set { name: SettingName, value: String },
+    /// Remove a saved setting.
+    Unset { name: SettingName },
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+enum SettingName {
+    BrowserBackendUrl,
 }
 
 #[derive(Args, Debug)]
@@ -441,9 +469,7 @@ fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Ok(());
     }
-    let root_backend =
-        silicon_browser::normalize_backend_url(cli.backend.as_deref().unwrap_or(silicon_browser::DEFAULT_BACKEND_URL))?;
-    let backend = root_backend.as_str();
+    // These need no backend, so a damaged setting never stops them.
     match &cli.command {
         Some(Command::Accounts) => {
             let info = AccountsInfo { app_id: "browser".into() };
@@ -456,6 +482,20 @@ fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(Command::ReportBug { title, details, pr }) => {
             return report_bug(title, details, pr.as_deref(), cli.json);
+        }
+        Some(Command::Config { command: Some(change) }) => return change_setting(change, cli.json),
+        _ => {}
+    }
+    let (root_backend, chosen_by) = backend_url(cli.backend.as_deref(), &default_home())?;
+    let backend = root_backend.as_str();
+    match &cli.command {
+        Some(Command::Config { .. }) => {
+            if cli.json {
+                print_json(&serde_json::json!({"browser-backend-url": {"value": backend, "from": chosen_by}}))?;
+            } else {
+                println!("browser-backend-url  {backend}  ({chosen_by})");
+            }
+            return Ok(());
         }
         Some(Command::Login { command: Some(LoginCommand::Status), .. }) => {
             return login_status(backend, cli.json);
@@ -546,12 +586,46 @@ fn execute(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     dispatch(&client, command, cli.json, &state, &home)
 }
 
+/// Browser's backend and what chose it: the flag or the environment, then the saved setting, then the default.
+fn backend_url(
+    given: Option<&str>,
+    root: &std::path::Path,
+) -> Result<(String, &'static str), Box<dyn std::error::Error>> {
+    refuse_renamed(&["SB_BACKEND_URL"], |name| std::env::var(name).ok())?;
+    let (url, chosen_by) = match given {
+        Some(url) => (url.to_owned(), "flag or environment"),
+        None => match Settings::load(root)?.browser_backend_url {
+            Some(url) => (url, "saved setting"),
+            None => (BROWSER_BACKEND_URL.to_owned(), "default"),
+        },
+    };
+    Ok((silicon_browser::normalize_backend_url(&url)?, chosen_by))
+}
+
+fn change_setting(change: &ConfigCommand, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let value = match change {
+        ConfigCommand::Set { name: SettingName::BrowserBackendUrl, value } => {
+            Some(silicon_browser::normalize_backend_url(value)?)
+        }
+        ConfigCommand::Unset { name: SettingName::BrowserBackendUrl } => None,
+    };
+    Settings { browser_backend_url: value.clone() }.save(&default_home())?;
+    if json {
+        print_json(&serde_json::json!({"browser-backend-url": value}))?;
+    } else if let Some(url) = value {
+        println!("Saved browser-backend-url {url}. Sign in there with `browser login` if you have not yet.");
+    } else {
+        println!("Removed the saved browser-backend-url.");
+    }
+    Ok(())
+}
+
 fn report_bug(title: &str, details: &str, pr: Option<&str>, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     if title.trim().is_empty() || details.trim().is_empty() {
         return Err("--title and --details must both be non-empty".into());
     }
     let mut body = format!(
-        "## Reproduction and observed behavior\n\n{details}\n\n---\n\nCLI version: {}\nRepository: https://github.com/unlikefraction/silicon-browser\nDocumentation: https://browser.teamofsilicons.com/docs\nRust package: https://crates.io/crates/silicon-browser",
+        "## Reproduction and observed behavior\n\n{details}\n\n---\n\nCLI version: {}\nRepository: https://github.com/unlikefraction/silicon-browser\nDocumentation: {BROWSER_URL}/docs\nRust package: https://crates.io/crates/silicon-browser",
         env!("CARGO_PKG_VERSION")
     );
     if let Some(pr) = pr.filter(|value| !value.trim().is_empty()) {
@@ -884,7 +958,7 @@ fn dispatch(
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Command::Accounts | Command::Login { .. } | Command::ReportBug { .. } => unreachable!(),
-        Command::Setup | Command::Logout => unreachable!(),
+        Command::Setup | Command::Logout | Command::Config { .. } => unreachable!(),
         Command::Profile(service) => profile(client, service.command, json)?,
         Command::Proxy(service) => match service.command {
             None => println!("verbs: ls"),

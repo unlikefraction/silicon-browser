@@ -3,10 +3,13 @@
   "private": true,
   "version": "3.2.0",
   "type": "module",
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
-    "build": "NEXT_TELEMETRY_DISABLED=1 tsc --noEmit && NEXT_TELEMETRY_DISABLED=1 next build --webpack && node publish-docs.mjs && node scripts/check-export.mjs",
+    "build": "NEXT_TELEMETRY_DISABLED=1 tsc --noEmit && node publish-docs.mjs && NEXT_TELEMETRY_DISABLED=1 next build --webpack && node scripts/check-build.mjs",
     "dev": "NEXT_TELEMETRY_DISABLED=1 next dev --webpack --hostname 127.0.0.1 --port 8092",
-    "preview": "node dev.mjs",
+    "preview": "NEXT_TELEMETRY_DISABLED=1 next start --hostname 127.0.0.1 --port 8092",
     "test": "node --import tsx --test tests/*.test.ts",
     "e2e": "node scripts/e2e.mjs"
   },

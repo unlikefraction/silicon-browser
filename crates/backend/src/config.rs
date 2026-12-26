@@ -5,6 +5,10 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use silicon_browser_shared::app_id;
+use silicon_browser_shared::endpoints::{
+    ACCOUNTS_BACKEND_URL, ACCOUNTS_BACKEND_URL_VAR, BROWSER_BACKEND_URL, BROWSER_BACKEND_URL_VAR, BROWSER_URL,
+    BROWSER_URL_VAR, refuse_renamed,
+};
 use url::Url;
 
 use crate::url_policy::is_https_or_loopback_http;
@@ -12,10 +16,13 @@ use crate::url_policy::is_https_or_loopback_http;
 #[derive(Clone)]
 pub struct Config {
     pub bind: SocketAddr,
+    /// Browser's website.
     pub origin: String,
+    /// This backend, as programs reach it.
+    pub backend_url: String,
     pub database_url: String,
     pub encryption_key: [u8; 32],
-    pub accounts_url: String,
+    pub accounts_backend_url: String,
     pub accounts_app_id: String,
     pub accounts_app_secret: String,
     pub accounts_webhook_secret: Option<String>,
@@ -34,19 +41,22 @@ pub struct RecordingSettings {
 }
 
 impl Config {
-    pub fn from_env() -> Result<Self, String> {
-        Self::from_vars(dotenv(Path::new(".env"), |name| std::env::var(name).ok()))
+    /// Addresses given as command-line flags win over the environment, which wins over `.env`.
+    pub fn from_env(flags: &HashMap<&'static str, String>) -> Result<Self, String> {
+        let environment = dotenv(Path::new(".env"), |name| std::env::var(name).ok());
+        Self::from_vars(|name| flags.get(name).cloned().or_else(|| environment(name)))
     }
 
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let need = |name: &str| var(name).filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("{name} is not set"));
         let port =
             var("PORT").unwrap_or_else(|| "8080".into()).parse::<u16>().map_err(|_| "PORT must be a port number")?;
-        let origin = http_url(&need("SB_ORIGIN")?, "SB_ORIGIN")?;
-        let accounts_url = http_url(
-            &var("ACCOUNTS_URL").unwrap_or_else(|| "https://accounts.teamofsilicons.com".into()),
-            "ACCOUNTS_URL",
-        )?;
+        refuse_renamed(&["SB_ORIGIN", "SB_BACKEND_URL", "ACCOUNTS_URL"], &var)?;
+        let setting = |name: &str| var(name).filter(|value| !value.trim().is_empty());
+        let address = |name: &str, default: &str| http_url(setting(name).as_deref().unwrap_or(default), name);
+        let origin = address(BROWSER_URL_VAR, BROWSER_URL)?;
+        let backend_url = address(BROWSER_BACKEND_URL_VAR, BROWSER_BACKEND_URL)?;
+        let accounts_backend_url = address(ACCOUNTS_BACKEND_URL_VAR, ACCOUNTS_BACKEND_URL)?;
         let accounts_app_id = var("ACCOUNTS_APP_ID").unwrap_or_else(|| "browser".into());
         app_id(&accounts_app_id, "ACCOUNTS_APP_ID").map_err(|_| "ACCOUNTS_APP_ID must be a bare application ID")?;
         let key = need("SB_ENCRYPTION_KEY")?;
@@ -63,7 +73,6 @@ impl Config {
             .filter(|key| !key.is_empty())
             .map(str::to_owned)
             .collect();
-        let setting = |name: &str| var(name).filter(|value| !value.trim().is_empty());
         let recordings = match (setting("SB_RECORDINGS_BUCKET"), setting("SB_RECORDINGS_COMPRESSOR")) {
             (Some(bucket), Some(compressor)) => Some(RecordingSettings {
                 region: setting("SB_RECORDINGS_REGION").unwrap_or_else(|| "us-east-1".into()),
@@ -76,10 +85,11 @@ impl Config {
         Ok(Self {
             bind: SocketAddr::from(([0, 0, 0, 0], port)),
             origin,
+            backend_url,
             database_url: var("SB_DATABASE_URL")
                 .unwrap_or_else(|| "sqlite://silicon-browser-accounts.db?mode=rwc".into()),
             encryption_key,
-            accounts_url,
+            accounts_backend_url,
             accounts_app_id,
             accounts_app_secret: need("ACCOUNTS_APP_SECRET")?,
             accounts_webhook_secret: var("ACCOUNTS_WEBHOOK_SECRET").filter(|value| !value.is_empty()),
@@ -106,6 +116,27 @@ fn http_url(value: &str, name: &str) -> Result<String, String> {
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
+/// Read the address flags: `--browser-url`, `--browser-backend-url` and `--accounts-backend-url`.
+pub fn address_flags(args: &[String]) -> Result<HashMap<&'static str, String>, String> {
+    let mut flags = HashMap::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        let name = match flag {
+            "--browser-url" => BROWSER_URL_VAR,
+            "--browser-backend-url" => BROWSER_BACKEND_URL_VAR,
+            "--accounts-backend-url" => ACCOUNTS_BACKEND_URL_VAR,
+            _ => return Err(format!("unknown option {flag}")),
+        };
+        let value = value.or_else(|| args.next().cloned()).ok_or_else(|| format!("{flag} needs an address"))?;
+        flags.insert(name, http_url(&value, flag)?);
+    }
+    Ok(flags)
+}
+
 /// Real environment variables take precedence over a local dotenv file.
 pub fn dotenv<E: Fn(&str) -> Option<String>>(path: &Path, env: E) -> impl Fn(&str) -> Option<String> + use<E> {
     let file: HashMap<String, String> = std::fs::read_to_string(path)
@@ -130,23 +161,62 @@ mod tests {
     #[test]
     fn accounts_configuration_needs_only_current_auth_and_provider_secrets() {
         let values = HashMap::from([
-            ("SB_ORIGIN", "https://browser.example"),
+            ("SILICON_BROWSER_URL", "https://browser.example"),
             ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
             ("ACCOUNTS_APP_SECRET", "sa_app_private"),
             ("BROWSER_USE_API_KEY", "bu_private"),
         ]);
         let config = Config::from_vars(|name| values.get(name).map(ToString::to_string)).unwrap();
-        assert_eq!(config.accounts_url, "https://accounts.teamofsilicons.com");
+        assert_eq!(config.origin, "https://browser.example");
+        assert_eq!(config.backend_url, "https://backend.browser.teamofsilicons.com");
+        assert_eq!(config.accounts_backend_url, "https://backend.accounts.teamofsilicons.com");
         assert_eq!(config.accounts_app_id, "browser");
         assert_eq!(config.database_url, "sqlite://silicon-browser-accounts.db?mode=rwc");
         assert!(!config.database_url.contains("silicon-browser.db"));
+    }
+    #[test]
+    fn addresses_come_from_flags_then_the_environment_and_earlier_names_are_refused() {
+        let config = |flags: &[&str], extra: &[(&str, &str)]| {
+            let flags = address_flags(&flags.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap();
+            let base = [
+                ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+                ("ACCOUNTS_APP_SECRET", "sa_app_private"),
+                ("BROWSER_USE_API_KEY", "bu_private"),
+            ];
+            let values: HashMap<_, _> = base.iter().chain(extra).copied().collect();
+            Config::from_vars(|name| flags.get(name).cloned().or_else(|| values.get(name).map(ToString::to_string)))
+                .map(|config| [config.origin, config.backend_url, config.accounts_backend_url])
+        };
+        assert_eq!(config(&[], &[]).unwrap(), [BROWSER_URL, BROWSER_BACKEND_URL, ACCOUNTS_BACKEND_URL]);
+        let set = [
+            ("SILICON_BROWSER_URL", "https://a.set"),
+            ("SILICON_BROWSER_BACKEND_URL", "https://b.set"),
+            ("SILICON_ACCOUNTS_BACKEND_URL", " "),
+        ];
+        let expected = ["https://a.set", "https://b.set", ACCOUNTS_BACKEND_URL];
+        assert_eq!(config(&[], &set).unwrap(), expected, "a blank setting is not set");
+        for (old, new) in [
+            ("SB_ORIGIN", "SILICON_BROWSER_URL"),
+            ("SB_BACKEND_URL", "SILICON_BROWSER_BACKEND_URL"),
+            ("ACCOUNTS_URL", "SILICON_ACCOUNTS_BACKEND_URL"),
+        ] {
+            let refused = config(&[], &[(old, "https://old.example")]).unwrap_err();
+            assert!(refused.contains(&format!("Set {new} instead")), "{refused}");
+        }
+        let flags =
+            ["--browser-url", "https://a.flag", "--accounts-backend-url=https://c.flag", "--browser-backend-url"];
+        assert!(address_flags(&flags.map(str::to_owned)).is_err(), "a flag needs its address");
+        assert_eq!(config(&flags[..3], &set).unwrap(), ["https://a.flag", "https://b.set", "https://c.flag"]);
+        for wrong in ["--accounts-backend-url=http://accounts.example", "--unknown=https://a.example", "serve"] {
+            assert!(address_flags(&[wrong.to_owned()]).is_err(), "{wrong}");
+        }
     }
     #[test]
     fn recordings_need_both_a_bucket_and_a_compressor() {
         let config = |extra: &'static [(&'static str, &'static str)]| {
             Config::from_vars(|name| {
                 let base = [
-                    ("SB_ORIGIN", "https://browser.example"),
+                    ("SILICON_BROWSER_URL", "https://browser.example"),
                     ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
                     ("ACCOUNTS_APP_SECRET", "sa_app_private"),
                     ("BROWSER_USE_API_KEY", "bu_private"),
@@ -165,18 +235,18 @@ mod tests {
     fn dotenv_never_overrides_process_environment() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".env");
-        std::fs::write(&path, "PORT=9000\nSB_ORIGIN='https://file.example/'\n").unwrap();
+        std::fs::write(&path, "PORT=9000\nSILICON_BROWSER_URL='https://file.example/'\n").unwrap();
         let read = dotenv(&path, |name| (name == "PORT").then(|| "8000".into()));
         assert_eq!(read("PORT").as_deref(), Some("8000"));
-        assert_eq!(read("SB_ORIGIN").as_deref(), Some("https://file.example/"));
+        assert_eq!(read(BROWSER_URL_VAR).as_deref(), Some("https://file.example/"));
     }
     #[test]
     fn service_urls_refuse_plaintext_and_embedded_secrets() {
         for value in
             ["http://accounts.example", "https://user:secret@accounts.example", "https://accounts.example?secret=x"]
         {
-            assert!(http_url(value, "ACCOUNTS_URL").is_err());
+            assert!(http_url(value, ACCOUNTS_BACKEND_URL_VAR).is_err());
         }
-        assert!(http_url("http://127.0.0.1:8081", "ACCOUNTS_URL").is_ok());
+        assert!(http_url("http://127.0.0.1:8081", ACCOUNTS_BACKEND_URL_VAR).is_ok());
     }
 }

@@ -2,19 +2,22 @@ import { useEffect, useState } from 'react';
 import Head from 'next/head';
 import { ButtonLink } from '@teamofsilicons/silicon-ui/button-link';
 import { BrandMark } from '@/brand/BrandMark';
-import { runtime } from '@/app/runtime';
+import { start } from '@/app/runtime';
 import styles from '@/app/app.module.css';
 import { acceptAuth, publicError, segment } from '@/lib/api';
 import { takeAttempt } from '@/lib/auth';
+import type { Endpoints } from '@/lib/endpoints';
 import type { AuthSession } from '@/lib/types';
+
+export { withEndpoints as getServerSideProps } from '@/lib/serve';
 
 type Outcome = { message: string; failed: boolean };
 /** The one-use code is exchanged once per page, even when React runs effects twice in development. */
 let started = false;
 
 /** Finishes sign-in in the tab that started it: exchanges the code, then opens the page that was waiting. */
-async function complete(): Promise<Outcome | null> {
-  const { entry, api } = runtime();
+async function complete(endpoints: Endpoints): Promise<Outcome | null> {
+  const { entry, api } = start(endpoints);
   if (entry.error) return { message: entry.error, failed: true };
   if (!entry.callback) { location.replace('/sessions'); return null; }
   const pending = takeAttempt(entry.callback);
@@ -26,9 +29,9 @@ async function complete(): Promise<Outcome | null> {
   } catch (error) { return { message: `${publicError(error)} Start again.`, failed: true }; }
 }
 
-export default function Callback() {
+export default function Callback({ endpoints }: { endpoints: Endpoints }) {
   const [outcome, setOutcome] = useState<Outcome>({ message: 'Returning to Browser…', failed: false });
-  useEffect(() => { if (started) return; started = true; void complete().then(result => { if (result) setOutcome(result); }); }, []);
+  useEffect(() => { if (started) return; started = true; void complete(endpoints).then(result => { if (result) setOutcome(result); }); }, [endpoints]);
   return <>
     <Head><title>Sign in · Silicon Browser</title><meta key="robots" name="robots" content="noindex" /></Head>
     <main className={styles.door}><div className={styles.card}>

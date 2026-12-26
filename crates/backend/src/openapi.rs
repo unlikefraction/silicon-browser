@@ -9,17 +9,21 @@ use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use schemars::JsonSchema;
 use schemars::generate::{SchemaGenerator, SchemaSettings};
 use serde_json::{Map, Value, json};
+use silicon_browser_shared::endpoints::{BROWSER_BACKEND_URL, BROWSER_URL};
 use silicon_browser_shared::*;
 
-const SERVER: &str = "https://backend.browser.teamofsilicons.com";
 const PROFILE: &str = "01a2ab33-7c26-7fe3-826c-5df812a60a0c";
 const SESSION: &str = "01a2ab44-059a-7620-9d6a-ca93830eec87";
 const OWNER: &str = "550e8400-e29b-41d4-a716-446655440000";
 const OTHER: &str = "550e8400-e29b-41d4-a716-446655440001";
 
-/// The document as it is served.
-pub static DOCUMENT: LazyLock<String> =
+static DOCUMENT: LazyLock<String> =
     LazyLock::new(|| serde_json::to_string(&document()).expect("the document is plain JSON"));
+
+/// The document as it is served, with the addresses of this website and this backend.
+pub fn served(website: &str, backend: &str) -> String {
+    DOCUMENT.replace(BROWSER_BACKEND_URL, backend).replace(BROWSER_URL, website)
+}
 
 /// Reads and writes differ in what is required, so each has its own generator.
 struct Schemas {
@@ -370,7 +374,7 @@ fn operations(schemas: &mut Schemas) -> Vec<Operation> {
             "Make a link to watch",
             "A link to the Browser website for other people. It opens only for someone signed in, and stops with \
              the session. What follows `#grant=` can be redeemed for the view itself.",
-            returns LiveLink => live(&format!("https://browser.teamofsilicons.com/sessions/{SESSION}/live#grant=…")),
+            returns LiveLink => live(&format!("{BROWSER_URL}/sessions/{SESSION}/live#grant=…")),
             errors &[NOT_FOUND, NOT_ACTIVE]),
         operation!("post" "/api/v1/sessions/{session_id}/live/redeem" "redeemLiveLink" "Sessions" Kind::Plain,
             "Show the browser in your page",
@@ -548,11 +552,11 @@ fn document() -> Value {
             "title": "Silicon Browser API",
             "version": env!("CARGO_PKG_VERSION"),
             "summary": "Start real browsers, watch them live, and read the web.",
-            "description": "Read the guide at https://browser.teamofsilicons.com/docs/api first: it explains \
-                sign-in, errors, retries and how to drive a browser.",
+            "description": format!("Read the guide at {BROWSER_URL}/docs/api first: it explains \
+                sign-in, errors, retries and how to drive a browser."),
             "contact": { "name": "Report a problem", "url": "https://github.com/unlikefraction/silicon-browser/issues" }
         },
-        "servers": [{ "url": SERVER }],
+        "servers": [{ "url": BROWSER_BACKEND_URL }],
         "security": [{ "accessToken": [] }],
         "tags": tags,
         "paths": paths,

@@ -208,7 +208,7 @@ fn background(job: &str, session: &str, backend: &str, output: Stdio) -> Option<
     let mut command = Command::new(std::env::current_exe().ok()?);
     command
         .args(["background", job, session])
-        .env("SB_BACKEND_URL", backend)
+        .env(silicon_browser::shared::endpoints::BROWSER_BACKEND_URL_VAR, backend)
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(Stdio::null());

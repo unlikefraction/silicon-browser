@@ -47,11 +47,6 @@ jobs:
         run: pnpm --dir frontend build
       - name: Frontend contracts
         run: pnpm --dir frontend test
-      - name: Frontend end-to-end build
-        # The suite mocks the API at the local backend origin, so it needs a build pinned to it.
-        env:
-          SB_PUBLIC_BACKEND_URL: http://127.0.0.1:8091
-        run: pnpm --dir frontend build
       - name: Frontend end-to-end
         # Headless Google Chrome, preinstalled on GitHub's Ubuntu runners.
         env:
