@@ -987,6 +987,24 @@ def reading_the_web():
            "provider_unavailable")
 
 
+def a_character_which_postgres_cannot_keep():
+    """NUL in every kind of text. The answer says 400, or that there is no such item, but never 500."""
+    session = {"incognito": True, "name": "x", "description": "x", "ttl": "15m"}
+    for method, path, body in [
+        ("POST", "/profiles", {"name": "a\0b", "location": "de"}),
+        ("POST", "/sessions", {**session, "name": "a\0b"}), ("POST", "/sessions", {**session, "description": "a\0b"}),
+        ("POST", "/sessions", {**session, "incognito": False, "profile_id": "a\0b"}),
+        ("GET", "/profiles/a%00b", None), ("GET", "/sessions/a%00b", None), ("GET", "/recordings/a%00b", None),
+        ("GET", "/usage/a%00b", None), ("POST", "/sessions/a%00b/end", {"note": "x"}),
+        ("GET", "/sessions?filter=name:a%00b", None), ("GET", "/recordings?filter=profile:a%00b", None),
+        ("GET", "/recordings?filter=contains:a%00b", None), ("GET", "/sessions?limit=5&cursor=a%00b", None),
+    ]:
+        answer = ask("alice", method, path, body)
+        kept = method == "GET" and "?" in path and answer.status == 200 and answer.data == []
+        fact(answer.status in (400, 404) or kept, covered(answer, WRONG), f"a NUL in {path if body is None else body}",
+             "400, 404 or an empty list", answer)
+
+
 def removed_operations():
     for method, path in [("GET", f"/sessions/{NOT_THERE}/logs"), ("POST", f"/sessions/{NOT_THERE}/commands")]:
         answer = ask(None, method, path, b"private" if method == "POST" else None)
@@ -1424,6 +1442,7 @@ def main():
     section(browser_use_fails_at_sessions)
     section(languages)
     section(reading_the_web)
+    section(a_character_which_postgres_cannot_keep)
     section(removed_operations)
     if ready_later:
         section(ready_later)

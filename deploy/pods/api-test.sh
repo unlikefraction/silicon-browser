@@ -90,6 +90,8 @@ show_servers() {
     for copy in one two; do
         echo "--- the last lines of copy $copy"
         docker logs --tail "${1:-40}" "$name-$copy" 2>&1 || true
+        echo "--- its errors, and requests which ended with 500"
+        docker logs "$name-$copy" 2>&1 | grep -E '"level":"ERROR"|"status":"?500' | tail -40 || true
     done
 }
 for port in 8081 8082; do
