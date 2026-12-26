@@ -1,5 +1,6 @@
 //! The new Postgres database. Everything happens in one transaction, and rows are only ever added.
 
+use std::io::ErrorKind;
 use std::str::FromStr as _;
 
 use sqlx::migrate::Migrator;
@@ -12,6 +13,9 @@ use crate::table::{Row, Table, Value, quoted};
 /// Only the first one matters here: it is the old database. Tables of later ones are not looked at.
 pub static MIGRATIONS: Migrator = sqlx::migrate!("../backend/migrations");
 
+const ENCRYPTION: &str = "the encrypted connection to Postgres failed. Check the root certificate and the name of the \
+                          server in SB_DATABASE_URL";
+
 /// Never the message of Postgres itself: it can hold values, or parts of the address.
 pub fn failed(error: sqlx::Error) -> String {
     match &error {
@@ -21,8 +25,13 @@ pub fn failed(error: sqlx::Error) -> String {
             Some("3D000") => "the database in SB_DATABASE_URL does not exist".into(),
             code => format!("Postgres answered with error {}", code.unwrap_or("without a code")),
         },
+        // This is how a certificate that does not fit arrives here.
+        sqlx::Error::Io(error) if error.kind() == ErrorKind::InvalidData => ENCRYPTION.into(),
+        sqlx::Error::Io(error) if error.kind() == ErrorKind::NotFound => {
+            "a file named in SB_DATABASE_URL was not found".into()
+        }
         sqlx::Error::Io(error) => format!("the connection to Postgres failed: {}", error.kind()),
-        sqlx::Error::Tls(_) => "the encrypted connection to Postgres failed".into(),
+        sqlx::Error::Tls(_) => ENCRYPTION.into(),
         _ => "Postgres gave an answer that could not be read".into(),
     }
 }
