@@ -37,3 +37,8 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Two copies
         run: bash deploy/pods/two-copies.sh tos-browser-pod
+      - name: Every API route, and the released command
+        if: success() || failure()
+        env:
+          RELEASED_CLI: 3.2.0 3.1.0
+        run: bash deploy/pods/api-test.sh tos-browser-pod
