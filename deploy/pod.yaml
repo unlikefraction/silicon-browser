@@ -1,0 +1,80 @@
+# What Browser's backend needs to run as a pod. How to run and test it: deploy/pods/README.md
+name: browser
+group: app
+host: backend.browser.teamofsilicons.com
+serve: ["/server", "serve"]
+migrate: ["/server", "migrate"]
+port: 8080
+needs:
+  postgres: true
+  files:
+    # The server only reads here, asks for archived videos back and signs links. The function named in
+    # SB_RECORDINGS_COMPRESSOR writes the videos, with a role of its own. deploy/recordings.json has the bucket,
+    # its rules for deleting and the exact rights.
+    # Two rights go beyond reading: s3:ListBucket on this bucket for recordings/*, because without it a missing
+    # video answers 403 instead of 404, and s3:RestoreObject (below).
+    - name: recordings
+      holds: Compressed videos of browser sessions
+      env: SB_RECORDINGS_BUCKET
+      browser: true            # people watch with signed links
+  valkey: false                # Postgres carries the messages between copies
+  other: []
+  aws:
+    - "lambda:InvokeFunction"  # only the one function named in SB_RECORDINGS_COMPRESSOR
+    - "s3:RestoreObject"       # only recordings/archive/* in the bucket above
+env:
+  SILICON_BROWSER_URL: The website, exactly. Sign-in from other websites is refused, and live links lead there
+  SILICON_BROWSER_BACKEND_URL: This backend, as programs reach it
+  SILICON_ACCOUNTS_BACKEND_URL: Where Accounts answers
+  ACCOUNTS_APP_ID: Browser's name at Accounts, usually browser
+  SB_DATABASE_CONNECTIONS: Most connections of one copy to Postgres, usually 5
+  SB_RECORDINGS_BUCKET: Bucket for the videos. Belongs together with SB_RECORDINGS_COMPRESSOR
+  SB_RECORDINGS_COMPRESSOR: Name of the function that compresses videos
+  SB_RECORDINGS_REGION: Region of both, usually us-east-1
+  SB_PRACTICE_COPY: true on a practice copy. The server does not read it yet, so today it protects nothing
+  BROWSER_USE_API_URL: Only for tests. Another address instead of Browser Use
+  TINYFISH_SEARCH_URL: Only for tests. Another address instead of TinyFish search
+  TINYFISH_FETCH_URL: Only for tests. Another address instead of TinyFish fetch
+  SB_STOP_SECONDS: The longest a copy takes to end. 170 in pods, a little less than stop_seconds below
+  RUST_LOG: How much the server writes to its log
+secrets:
+  - SB_DATABASE_URL
+  - SB_ENCRYPTION_KEY          # exactly the key of today, or saved links and running sessions are lost
+  - ACCOUNTS_APP_SECRET
+  - ACCOUNTS_WEBHOOK_SECRET
+  - BROWSER_USE_API_KEY
+  - TINYFISH_API_KEYS
+# The server starts without these. Without the webhook secret, a sign-out at Accounts takes up to 15 seconds
+# here; without the TinyFish keys, search and fetch answer 503; without the two recording settings, links to
+# videos stop working after an hour. Production has all of them.
+optional:
+  - SILICON_BROWSER_URL
+  - SILICON_BROWSER_BACKEND_URL
+  - SILICON_ACCOUNTS_BACKEND_URL
+  - ACCOUNTS_APP_ID
+  - ACCOUNTS_WEBHOOK_SECRET
+  - SB_DATABASE_CONNECTIONS
+  - SB_RECORDINGS_BUCKET
+  - SB_RECORDINGS_COMPRESSOR
+  - SB_RECORDINGS_REGION
+  - SB_PRACTICE_COPY
+  - BROWSER_USE_API_URL
+  - TINYFISH_SEARCH_URL
+  - TINYFISH_FETCH_URL
+  - TINYFISH_API_KEYS
+  - RUST_LOG
+# A practice copy does not start without a value for each of these in its settings file: true for the first one,
+# invented keys for the others. Without real keys it cannot stop the browsers of real people.
+practice_stand_ins: [SB_PRACTICE_COPY, BROWSER_USE_API_KEY, TINYFISH_API_KEYS]
+calls: [accounts]
+size: { cpu: 100m, memory: 128Mi, memory_limit: 256Mi, tmp: 1Mi }   # the server writes no files at all
+scale: { min: 1, max: 6, cpu_percent: 70 }     # two copies run during every update
+max_request_mb: 3              # the server takes 2 MiB (MAX_REQUEST_BODY), which is a little more than 2 MB
+# One question to TinyFish may take 150 seconds, and starting or ending a browser may take two questions to
+# Browser Use of 70 seconds each. 300 leaves room for waiting in the search queue.
+max_request_seconds: 300
+# Starting or ending a browser may take this long. A copy with nothing running leaves at once.
+stop_seconds: 180
+live_connections: false
+jobs: []                       # the server does its timed work itself, once for all copies
+data_today: sqlite             # /move-data in the same image copies it
