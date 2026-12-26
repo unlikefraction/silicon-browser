@@ -369,6 +369,33 @@ curl "$API/fetch" -H "Authorization: Bearer $TOKEN" -H "Content-Type: applicatio
 succeed, so check `status` on each. Ten pages are read at a time, so set a long
 timeout for long lists.
 
+When the answer is not ready after 15 seconds, status 200 and the headers are sent, then
+a space every 15 seconds and the JSON at the end. This keeps the connection alive. JSON
+allows spaces in front, so `response.json()` reads it as ever; only read it to the end.
+From then on a failure no longer ends the request. The pages it concerns carry the
+error, and all others are kept:
+
+```json
+{
+  "data": {
+    "items": [
+      { "url": "https://example.com", "status": "ok", "content": "# Example Domain…", "cached": false },
+      {
+        "url": "https://example.org", "status": "error", "cached": false,
+        "error": {
+          "code": "not_loaded", "retry_after_ms": 1000,
+          "message": "the server is restarting, so this page was not loaded; try again"
+        }
+      }
+    ],
+    "queued_ms": 0
+  }
+}
+```
+
+Besides the codes [below](#errors-and-retries), a page can have `answer_full`: the whole
+answer has no room left for it, so ask for it in a request of its own.
+
 A few options in the OpenAPI document are marked as not supported yet. They answer
 `501 provider_unsupported`; leave them out.
 
@@ -449,6 +476,8 @@ at fault, `retry_after_ms` says how long to wait.
 | 429 | `provider_rate_limited`, `accounts_unavailable` | Wait for `Retry-After`, then repeat |
 | 501 | `provider_unsupported` | Leave the option out |
 | 502, 503 | `provider_failure`, `provider_unavailable`, `accounts_unavailable`, `provider_queue_full` | Wait, then repeat as below |
+| 503 | `busy` | Our records could not be reached in time. Wait, then repeat as below. |
+| 503 | `session_stopping` | Another request is stopping this session. Wait for `Retry-After`, then read it again. |
 | 503 | `archive_unavailable` | The archive did not take the request. Repeat it in a few minutes. |
 | 503 | `search_unavailable` | Search and fetch are switched off here |
 

@@ -56,6 +56,7 @@ use crate::url_policy::{has_forbidden_host, is_https_or_loopback_http};
 
 mod cut_off_starts;
 mod login;
+mod long_fetch;
 mod recording_storage;
 mod stopping;
 mod usage_limits;
@@ -99,6 +100,8 @@ pub struct AppState {
     backend_url: Arc<str>,
     proxy_locations: Arc<Vec<ProxyLocation>>,
     usage_limits: usage_limits::UsageLimitsCache,
+    /// How long a fetch stays silent.
+    fetch_patience: Duration,
     language: Option<LanguageKeepers>,
     /// Rings when a session's page language may need a new keeper.
     language_wanted: Arc<Notify>,
@@ -140,6 +143,7 @@ impl AppState {
             backend_url: Arc::from(BROWSER_BACKEND_URL),
             proxy_locations: Arc::new(default_proxy_locations()),
             usage_limits: usage_limits::UsageLimitsCache::default(),
+            fetch_patience: long_fetch::PATIENCE,
             language: None,
             language_wanted: Arc::default(),
             recordings: None,
@@ -761,7 +765,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/usage", get(list_usage))
         .route("/api/v1/usage/{session_id}", get(get_usage))
         .route("/api/v1/search", post(search))
-        .route("/api/v1/fetch", post(fetch))
+        .route("/api/v1/fetch", post(long_fetch::fetch))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY))
@@ -1624,19 +1628,6 @@ async fn search(
     state.needs_the_real_thing()?;
     let pool = state.search.as_ref().ok_or_else(ApiFailure::discovery_unavailable)?;
     let result: SearchResponse = pool.search_for(&actor_key(&scope), request).await.map_err(ApiFailure::from)?;
-    Ok(success(result))
-}
-
-async fn fetch(
-    State(state): State<AppState>,
-    scope: Scope,
-    payload: Result<Json<FetchRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, ApiFailure> {
-    let request = json_payload(payload)?;
-    request.validate().map_err(ApiFailure::validation)?;
-    state.needs_the_real_thing()?;
-    let pool = state.search.as_ref().ok_or_else(ApiFailure::discovery_unavailable)?;
-    let result: FetchResponse = pool.fetch_for(&actor_key(&scope), request).await.map_err(ApiFailure::from)?;
     Ok(success(result))
 }
 
@@ -2584,6 +2575,9 @@ mod tests {
     }
     mod usage_limits_contract {
         include!("server/usage_limits_tests.rs");
+    }
+    mod long_fetch {
+        include!("server/long_fetch_tests.rs");
     }
     mod practice {
         include!("server/practice_tests.rs");
