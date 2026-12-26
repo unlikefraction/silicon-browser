@@ -7,8 +7,8 @@ Login persists across CLI invocations and website reloads. The CLI's
 `browser logout` clears its saved local login.
 
 The native Rust API on AWS owns authorization, profile/session lifecycle,
-recording metadata and resource usage. SQLite stores these
-records on private persistent storage. Accounts UUIDv4s are permanent owner and
+recording metadata and resource usage. All records are in Postgres, so any
+number of identical copies of the API can run. Accounts UUIDv4s are permanent owner and
 access keys; public `c:` and `si:` handles are resolved selectors. Custodians
 receive no implicit access to a Silicon's resources.
 
