@@ -91,7 +91,7 @@ jobs:
         if: success() || failure()
         env:
           RUSTDOCFLAGS: -Dwarnings
-        run: cargo doc --workspace --no-deps --locked 2>&1 | tee docs.txt
+        run: cargo doc --workspace --no-deps --locked --keep-going 2>&1 | tee docs.txt
       - name: What failed
         if: failure()
         run: |

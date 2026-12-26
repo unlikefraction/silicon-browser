@@ -5,7 +5,7 @@
 //! transition is compare-and-swap, so retries and concurrent workers cannot create
 //! two live sessions for one profile.
 //!
-//! Every change to these tables goes through [`Store::begin_write`] or [`Store::write`], which
+//! Every change to these tables goes through `Store::begin_write` or `Store::write`, which
 //! let one writer in at a time across all copies. So a transaction that reads something and
 //! then changes it never works with an old value.
 

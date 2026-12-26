@@ -243,7 +243,7 @@ impl LanguageKeepers {
         }
     }
 
-    /// Keep the claims alive. Call it every [`RENEW_EVERY`].
+    /// Keep the claims alive. Call it every `RENEW_EVERY`.
     pub async fn renew(&self) {
         let Some(store) = &self.store else { return };
         // Only sessions kept before the question are judged by its answer: a claim made meanwhile is not in it.
