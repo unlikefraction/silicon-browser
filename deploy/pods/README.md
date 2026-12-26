@@ -93,6 +93,9 @@ out to the internet and these settings instead of the real ones:
   message tells the others through Postgres, so all of them forget at once.
 - **Storing one video can take 15 minutes**, and a stopping copy does not wait for it. The work is claimed for 20
   minutes; after that another copy looks whether the video has arrived, and only asks again if not.
+- **A fetch of many addresses can take minutes** (`POST /api/v1/fetch` takes up to 1,000). After 15 seconds the server
+  sends a space now and then, so that nobody on the way ends the connection. A stopping copy finishes the pages it is
+  loading and marks the others as not loaded.
 - **At most 5 connections to Postgres per copy**, and one of them only listens to messages. Change it with
   `SB_DATABASE_CONNECTIONS`.
 - **The connection to Postgres is encrypted and checked.** The address ends with
@@ -103,5 +106,3 @@ out to the internet and these settings instead of the real ones:
 ## Known gaps
 
 - No result yet: the tests of this folder have not passed once.
-- A fetch of many addresses (`POST /api/v1/fetch` takes up to 1,000) can take longer than 300 seconds. A load
-  balancer ends it then, and a stopping copy cuts it off after `SB_STOP_SECONDS`.
