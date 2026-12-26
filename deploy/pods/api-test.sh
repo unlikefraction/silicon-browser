@@ -90,6 +90,8 @@ show_servers() {
     for copy in one two; do
         echo "--- the last lines of copy $copy"
         docker logs --tail "${1:-40}" "$name-$copy" 2>&1 || true
+        echo "--- its errors, and requests which ended with 500"
+        docker logs "$name-$copy" 2>&1 | grep -E '"level":"ERROR"|"status":"?500' | tail -40 || true
     done
 }
 for port in 8081 8082; do
@@ -104,6 +106,15 @@ result=0
 [ -n "${ONLY_CLI:-}" ] || inside python3 /pods/api-test.py --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
     --database postgres://postgres@127.0.0.1:5432/postgres --source /source \
     --backend https://backend.browser.stand-in.test --program "/$(basename "$program")" "$@" || result=$?
+cause="unsupported time between sessions.started_at and expires_at"
+if [ -n "${ONLY_CLI:-}" ]; then
+    :
+elif { docker logs "$name-one"; docker logs "$name-two"; } 2>&1 | grep "$cause" > /dev/null; then
+    echo "ok    the log names the cause of an answer with 500"
+else
+    echo "FAIL  the log names the cause of an answer with 500: expected \"$cause\""
+    result=1
+fi
 if [ -n "${RELEASED_CLI:-}" ]; then
     # shellcheck disable=SC2086 # several versions, several words
     docker run --rm --name "$name-download" --volumes-from "$name-net" python:3.13-slim \
