@@ -1,11 +1,15 @@
-//! SQLite-backed domain state and lifecycle transitions.
+//! Domain state and lifecycle transitions, kept in Postgres and shared by every copy of the server.
 //!
-//! Provider calls happen outside this module. The store reserves scarce state
-//! first and every subsequent transition is compare-and-swap, so retries and
-//! concurrent workers cannot create two live sessions for one profile.
+//! Provider calls happen outside this module, and never while a transaction or a
+//! connection is held. The store reserves scarce state first and every subsequent
+//! transition is compare-and-swap, so retries and concurrent workers cannot create
+//! two live sessions for one profile.
+//!
+//! Every change to these tables goes through `Store::begin_write` or `Store::write`, which
+//! let one writer in at a time across all copies. So a transaction that reads something and
+//! then changes it never works with an old value.
 
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -16,8 +20,8 @@ use silicon_browser_shared::{
     ProfileStatus, ProfileUpdate, ProxyLocation, Recording, RecordingFilter, RecordingStatus, Session, SessionCreate,
     SessionEnd, SessionStatus, SessionTtl, Usage, UsageCost, UsageFilter, UsageTotal, Validate,
 };
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
-use sqlx::{Row, SqlitePool};
+use sqlx::Row;
+use sqlx::postgres::{PgConnection, PgPool, PgRow};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -26,26 +30,39 @@ use crate::decimal::decimal_to_millionths;
 use crate::language::{LanguageTarget, needs_keeper};
 
 mod account_access;
-pub mod account_uuids;
-mod connection;
-mod recording_storage;
-// Retired IAM migration source is retained in store/public_identifiers*.rs, outside the compiled API.
 #[cfg(test)]
 mod accounts_tests;
+mod connection;
+mod database;
+mod recording_storage;
+mod shared;
 #[cfg(test)]
-mod migration_tests;
+pub(crate) mod test_database;
+
+pub use database::{LEAST_CONNECTIONS, migrate};
+pub use shared::{QuotaTurn, StopClaim};
 
 pub type StoreResult<T> = Result<T, StoreError>;
+
+/// Everyone who took part in a session, in the order they first appeared.
+const PARTICIPANTS: &str = "SELECT actor_id FROM session_participants WHERE session_id = $1 \
+                            GROUP BY actor_id ORDER BY MIN(first_seen_at), actor_id";
 
 /// Give the provider a short post-stop materialization window before the
 /// first recording lookup. Later retries are scheduled by the maintenance
 /// worker with exponential backoff.
 pub const RECORDING_SOURCE_INITIAL_DELAY: Duration = Duration::from_secs(15);
+/// A copy which stops a browser renews its claim every 10 seconds. After this long without a sign, and
+/// although clocks differ a little, it has gone away.
+const SILENT_STOP: ChronoDuration = ChronoDuration::seconds(60);
 
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
+    Database(#[source] sqlx::Error),
+    /// Nothing was changed, so the caller may try again.
+    #[error("{0}")]
+    DatabaseBusy(&'static str),
     #[error("database migration failed: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
     #[error("invalid input: {0}")]
@@ -68,6 +85,62 @@ pub enum StoreError {
     Corrupt { kind: &'static str, reason: String },
     #[error("secret operation failed: {0}")]
     Crypto(String),
+}
+
+impl From<sqlx::Error> for StoreError {
+    fn from(error: sqlx::Error) -> Self {
+        match &error {
+            sqlx::Error::PoolTimedOut => Self::DatabaseBusy(
+                "no database connection was free in time: all SB_DATABASE_CONNECTIONS are in use, or the database does \
+                 not answer",
+            ),
+            // lock_not_available: other changes held the write lock for too long.
+            sqlx::Error::Database(database) if database.code().as_deref() == Some("55P03") => {
+                Self::DatabaseBusy("the database is busy with other changes")
+            }
+            // Postgres keeps no NUL in a text, so nothing has such an ID either.
+            sqlx::Error::Database(database) if database.code().as_deref() == Some("22021") => {
+                Self::Invalid("a text contains a NUL character".into())
+            }
+            _ => Self::Database(error),
+        }
+    }
+}
+
+impl StoreError {
+    /// What went wrong inside, for the log. It names places, never what is stored in them: the messages
+    /// of Postgres and of the drivers can quote a value or an address.
+    pub fn cause(&self) -> String {
+        match self {
+            Self::Database(error) => database_cause(error),
+            Self::Migration(_) => "the database migrations".into(),
+            Self::Corrupt { kind, reason } => format!("stored {kind}: {reason}"),
+            Self::Crypto(reason) => format!("stored secret: {reason}"),
+            _ => "not a fault of the database".into(),
+        }
+    }
+}
+
+fn database_cause(error: &sqlx::Error) -> String {
+    match error {
+        sqlx::Error::Database(error) => {
+            let mut cause = format!("Postgres error {}", error.code().as_deref().unwrap_or("without a code"));
+            for (what, name) in [("table", error.table()), ("constraint", error.constraint())] {
+                if let Some(name) = name {
+                    cause.push_str(&format!(", {what} {name}"));
+                }
+            }
+            cause
+        }
+        sqlx::Error::ColumnDecode { index, .. } => format!("column {index} cannot be read"),
+        sqlx::Error::ColumnNotFound(name) => format!("column {name} is missing"),
+        sqlx::Error::RowNotFound => "a row is missing".into(),
+        sqlx::Error::Io(error) => format!("the connection to the database: {}", error.kind()),
+        sqlx::Error::Tls(_) => "the connection to the database: TLS".into(),
+        sqlx::Error::Protocol(_) => "the connection to the database: protocol".into(),
+        sqlx::Error::PoolClosed => "the server is closing its database connections".into(),
+        _ => "the database driver".into(),
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -190,134 +263,62 @@ pub struct UsageSample {
 
 #[derive(Clone)]
 pub struct Store {
-    pool: SqlitePool,
+    pool: PgPool,
+    /// Names this copy of the server in claims which others can see.
+    copy_id: std::sync::Arc<str>,
     /// Recordings are kept in our own storage, so the provider's links are never handed out.
     stored_recordings: bool,
+    /// This copy cannot read stored secrets: its key is not the one which sealed them.
+    practice: bool,
     #[cfg(test)]
     usage_write_test_hook: Option<UsageWriteTestHook>,
+    /// Dropped with the last copy of the store, which removes the test's database.
+    #[cfg(test)]
+    _test_database: Option<std::sync::Arc<test_database::TestDatabase>>,
 }
 
 #[cfg(test)]
 #[derive(Clone)]
 struct UsageWriteTestHook {
-    after_read: std::sync::Arc<tokio::sync::Notify>,
+    before_write: std::sync::Arc<tokio::sync::Notify>,
     resume: std::sync::Arc<tokio::sync::Notify>,
 }
 
-async fn check_accounts_ownership(connection: &mut sqlx::SqliteConnection) -> StoreResult<()> {
-    let tables: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='table'").fetch_all(&mut *connection).await?;
-    let mut legacy = false;
-    for (table, query) in [
-        ("identity_projection", "SELECT EXISTS(SELECT 1 FROM identity_projection)"),
-        ("delivery_credentials", "SELECT EXISTS(SELECT 1 FROM delivery_credentials)"),
-        ("iam_webhook_receipts", "SELECT EXISTS(SELECT 1 FROM iam_webhook_receipts)"),
-        ("iam_login_attempts", "SELECT EXISTS(SELECT 1 FROM iam_login_attempts)"),
-        ("login_attempts", "SELECT EXISTS(SELECT 1 FROM login_attempts)"),
-        ("recording_obo_authorizations", "SELECT EXISTS(SELECT 1 FROM recording_obo_authorizations)"),
-        ("recording_obo_grants", "SELECT EXISTS(SELECT 1 FROM recording_obo_grants)"),
-        ("delivery_obo", "SELECT EXISTS(SELECT 1 FROM delivery_obo)"),
-        ("testing_environments", "SELECT EXISTS(SELECT 1 FROM testing_environments)"),
-        ("public_identifier_schema", "SELECT EXISTS(SELECT 1 FROM public_identifier_schema)"),
-    ] {
-        if tables.iter().any(|name| name == table) {
-            let exists: bool = sqlx::query_scalar(query).fetch_one(&mut *connection).await?;
-            legacy |= exists;
-        }
+#[cfg(test)]
+impl Store {
+    /// A store on its own fresh database, which goes away with the last clone of the store.
+    pub async fn for_test() -> Self {
+        let database = std::sync::Arc::new(test_database::TestDatabase::new().await);
+        migrate(&database.url).await.unwrap();
+        Self::on_test_database(database).await
     }
-    // Old short Accounts subjects are accepted only for the guarded UUID cutover,
-    // with verified Accounts schema provenance and no completed cutover ledger.
-    let accounts_schema = if tables.iter().any(|name| name == "_sqlx_migrations") {
-        let checksum: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version=14 AND success=1")
-                .fetch_optional(&mut *connection)
-                .await?;
-        let migrations = sqlx::migrate!("./migrations");
-        checksum.is_some_and(|checksum| {
-            migrations.iter().any(|migration| migration.version == 14 && migration.checksum.as_ref() == checksum)
-        })
-    } else {
-        false
-    };
-    let cutover = if tables.iter().any(|name| name == "account_uuid_cutover") {
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM account_uuid_cutover)")
-            .fetch_one(&mut *connection)
-            .await?
-    } else {
-        false
-    };
-    let historical_accounts = accounts_schema && !cutover;
-    for (table, query) in [
-        ("profiles", "SELECT org_id,owner_id FROM profiles"),
-        ("sessions", "SELECT org_id,started_by FROM sessions"),
-        ("discovery_log", "SELECT org_id,actor_id FROM discovery_log"),
-    ] {
-        if tables.iter().any(|name| name == table) {
-            let actors: Vec<(String, String)> = sqlx::query_as(query).fetch_all(&mut *connection).await?;
-            legacy |= actors.iter().any(|(workspace, id)| {
-                workspace != "browser"
-                    || (silicon_browser_shared::account_id(id, "stored account").is_err()
-                        && !(historical_accounts
-                            && (3..=128).contains(&id.len())
-                            && id.bytes().all(|byte| byte.is_ascii_alphanumeric())))
-            });
-        }
+
+    /// Another copy of the server, with its own connections to the same database.
+    pub async fn second_copy(&self) -> Self {
+        Self::on_test_database(self._test_database.clone().expect("only stores made for tests have copies")).await
     }
-    if legacy {
-        return Err(StoreError::Invalid("this database contains IAM-owned state. Keep it and its encryption key unchanged; configure a fresh SB_DATABASE_URL (default silicon-browser-accounts.db). Ownership needs an explicit verified IAM-to-Accounts UUID migration before these records can be adopted.".into()));
+
+    async fn on_test_database(database: std::sync::Arc<test_database::TestDatabase>) -> Self {
+        let store = Self::connect(&database.url, 5).await.unwrap();
+        Self { _test_database: Some(database), stored_recordings: false, ..store }
     }
-    Ok(())
 }
 
 impl Store {
-    /// Classify an existing database read-only before schema migrations or workers can touch it.
-    pub async fn preflight_accounts_database(database_url: &str) -> StoreResult<()> {
-        let options = SqliteConnectOptions::from_str(database_url)?;
-        if database_url.contains(":memory:") || !options.get_filename().exists() {
-            return Ok(());
-        }
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.read_only(true).create_if_missing(false))
+    /// Remember which Accounts the account IDs in this database come from, and refuse any other.
+    pub async fn keep_accounts_issuer(&self, issuer: &str) -> StoreResult<()> {
+        sqlx::query("INSERT INTO accounts_issuer(id,issuer) VALUES(1,$1) ON CONFLICT DO NOTHING")
+            .bind(issuer)
+            .execute(&self.pool)
             .await?;
-        let result = check_accounts_ownership(&mut *pool.acquire().await?).await;
-        pool.close().await;
-        result
-    }
-
-    /// Accounts UUIDs cannot be inferred from old IAM handles.
-    pub async fn ensure_accounts_database(&self) -> StoreResult<()> {
-        check_accounts_ownership(&mut *self.pool.acquire().await?).await
-    }
-
-    pub(crate) fn pool(&self) -> &SqlitePool {
-        &self.pool
-    }
-
-    pub async fn connect(database_url: &str) -> StoreResult<Self> {
-        let options = SqliteConnectOptions::from_str(database_url)?
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .busy_timeout(Duration::from_secs(10));
-        let max_connections = if database_url.contains(":memory:") { 1 } else { 8 };
-        let pool = SqlitePoolOptions::new().max_connections(max_connections).connect_with(options).await?;
-        let store = Self {
-            pool,
-            stored_recordings: false,
-            #[cfg(test)]
-            usage_write_test_hook: None,
-        };
-        store.migrate().await?;
-        Ok(store)
-    }
-
-    pub async fn in_memory() -> StoreResult<Self> {
-        Self::connect("sqlite::memory:").await
-    }
-
-    pub async fn migrate(&self) -> StoreResult<()> {
-        sqlx::migrate!("./migrations").run(&self.pool).await?;
+        let kept: String =
+            sqlx::query_scalar("SELECT issuer FROM accounts_issuer WHERE id=1").fetch_one(&self.pool).await?;
+        if kept != issuer {
+            return Err(StoreError::Invalid(format!(
+                "this database belongs to {kept}, and SILICON_ACCOUNTS_BACKEND_URL leads to {issuer}. Set it back, or \
+                 start with a new SB_DATABASE_URL: accounts of one Accounts do not exist in another."
+            )));
+        }
         Ok(())
     }
 
@@ -333,9 +334,9 @@ impl Store {
         safe_id(org_id, "org_id")?;
         safe_id(principal_id, "principal_id")?;
         safe_id(public_id, "public_id")?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let existing =
-            sqlx::query("SELECT public_id, kind FROM identity_projection WHERE org_id = ? AND principal_id = ?")
+            sqlx::query("SELECT public_id, kind FROM identity_projection WHERE org_id = $1 AND principal_id = $2")
                 .bind(org_id)
                 .bind(principal_id)
                 .fetch_optional(&mut *transaction)
@@ -352,7 +353,7 @@ impl Store {
         };
         sqlx::query(
             "INSERT INTO identity_projection (org_id, principal_id, public_id, kind, updated_at) \
-             VALUES (?, ?, ?, ?, ?) \
+             VALUES ($1, $2, $3, $4, $5) \
              ON CONFLICT(org_id, principal_id) DO UPDATE SET \
              public_id = excluded.public_id, kind = excluded.kind, updated_at = excluded.updated_at",
         )
@@ -378,14 +379,14 @@ impl Store {
             legacy_ids.push(previous);
         }
         for legacy_id in legacy_ids {
-            let rows = sqlx::query("SELECT id, owner_id, access_json FROM profiles WHERE org_id = ?")
+            let rows = sqlx::query("SELECT id, owner_id, access_json FROM profiles WHERE org_id = $1")
                 .bind(org_id)
                 .fetch_all(&mut *transaction)
                 .await?;
             for row in rows {
                 let profile_id: String = row.try_get("id")?;
                 let owner_id: String = row.try_get("owner_id")?;
-                let access: AccessList = serde_json::from_str(row.try_get("access_json")?).map_err(corrupt_json)?;
+                let access: AccessList = serde_json::from_str(row.try_get("access_json")?).map_err(corrupt_access)?;
                 let rewritten = AccessList::new(access.iter().map(|entry| {
                     if same_principal(entry, &legacy_id) { format!("@{public_id}") } else { entry.to_owned() }
                 }))
@@ -396,8 +397,8 @@ impl Store {
                     continue;
                 }
                 sqlx::query(
-                    "UPDATE profiles SET owner_id = CASE WHEN owner_id = ? THEN ? ELSE owner_id END, \
-                     access_json = ? WHERE org_id = ? AND id = ?",
+                    "UPDATE profiles SET owner_id = CASE WHEN owner_id = $1 THEN $2 ELSE owner_id END, \
+                     access_json = $3 WHERE org_id = $4 AND id = $5",
                 )
                 .bind(&legacy_id)
                 .bind(public_id)
@@ -407,17 +408,17 @@ impl Store {
                 .execute(&mut *transaction)
                 .await?;
             }
-            sqlx::query("UPDATE sessions SET started_by = ? WHERE org_id = ? AND started_by = ?")
+            sqlx::query("UPDATE sessions SET started_by = $1 WHERE org_id = $2 AND started_by = $3")
                 .bind(public_id)
                 .bind(org_id)
                 .bind(&legacy_id)
                 .execute(&mut *transaction)
                 .await?;
             sqlx::query(
-                "INSERT OR IGNORE INTO session_participants (session_id, actor_id, role, first_seen_at) \
-                 SELECT sp.session_id, ?, sp.role, sp.first_seen_at FROM session_participants sp \
+                "INSERT INTO session_participants (session_id, actor_id, role, first_seen_at) \
+                 SELECT sp.session_id, $1, sp.role, sp.first_seen_at FROM session_participants sp \
                  JOIN sessions s ON s.id = sp.session_id \
-                 WHERE s.org_id = ? AND sp.actor_id = ?",
+                 WHERE s.org_id = $2 AND sp.actor_id = $3 ON CONFLICT DO NOTHING",
             )
             .bind(public_id)
             .bind(org_id)
@@ -425,8 +426,8 @@ impl Store {
             .execute(&mut *transaction)
             .await?;
             sqlx::query(
-                "DELETE FROM session_participants WHERE actor_id = ? AND session_id IN \
-                 (SELECT id FROM sessions WHERE org_id = ?)",
+                "DELETE FROM session_participants WHERE actor_id = $1 AND session_id IN \
+                 (SELECT id FROM sessions WHERE org_id = $2)",
             )
             .bind(&legacy_id)
             .bind(org_id)
@@ -434,7 +435,7 @@ impl Store {
             .await?;
             let command_rows = sqlx::query(
                 "SELECT c.session_id, c.sequence, c.command_enc FROM commands c \
-                 JOIN sessions s ON s.id = c.session_id WHERE s.org_id = ? AND c.actor_id = ?",
+                 JOIN sessions s ON s.id = c.session_id WHERE s.org_id = $1 AND c.actor_id = $2",
             )
             .bind(org_id)
             .bind(&legacy_id)
@@ -450,7 +451,7 @@ impl Store {
                 let encrypted = secrets
                     .seal_for(&command_secret_context(org_id, &command_session_id, sequence, public_id), &command)
                     .map_err(StoreError::Crypto)?;
-                sqlx::query("UPDATE commands SET delivery_actor_id = CASE WHEN EXISTS(SELECT 1 FROM recording_artifacts a WHERE a.session_id = commands.session_id AND a.kind = 'commands') THEN COALESCE(delivery_actor_id, actor_id) ELSE delivery_actor_id END, actor_id = ?, command_enc = ? WHERE session_id = ? AND sequence = ?")
+                sqlx::query("UPDATE commands SET delivery_actor_id = CASE WHEN EXISTS(SELECT 1 FROM recording_artifacts a WHERE a.session_id = commands.session_id AND a.kind = 'commands') THEN COALESCE(delivery_actor_id, actor_id) ELSE delivery_actor_id END, actor_id = $1, command_enc = $2 WHERE session_id = $3 AND sequence = $4")
                     .bind(public_id)
                     .bind(encrypted)
                     .bind(command_session_id)
@@ -459,8 +460,8 @@ impl Store {
                     .await?;
             }
             sqlx::query(
-                "UPDATE recordings SET owner_id = ? WHERE owner_id = ? AND session_id IN \
-                 (SELECT id FROM sessions WHERE org_id = ?)",
+                "UPDATE recordings SET owner_id = $1 WHERE owner_id = $2 AND session_id IN \
+                 (SELECT id FROM sessions WHERE org_id = $3)",
             )
             .bind(public_id)
             .bind(&legacy_id)
@@ -469,7 +470,7 @@ impl Store {
             .await?;
             // Briefcase paths are provider receipts, not identity-derived local paths.
             // A public-ID projection must never invent a remote rename.
-            sqlx::query("UPDATE discovery_log SET actor_id = ? WHERE org_id = ? AND actor_id = ?")
+            sqlx::query("UPDATE discovery_log SET actor_id = $1 WHERE org_id = $2 AND actor_id = $3")
                 .bind(public_id)
                 .bind(org_id)
                 .bind(&legacy_id)
@@ -488,11 +489,12 @@ impl Store {
     ) -> StoreResult<Option<Identity>> {
         safe_id(org_id, "org_id")?;
         safe_id(principal_id, "principal_id")?;
-        let row = sqlx::query("SELECT public_id, kind FROM identity_projection WHERE org_id = ? AND principal_id = ?")
-            .bind(org_id)
-            .bind(principal_id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row =
+            sqlx::query("SELECT public_id, kind FROM identity_projection WHERE org_id = $1 AND principal_id = $2")
+                .bind(org_id)
+                .bind(principal_id)
+                .fetch_optional(&self.pool)
+                .await?;
         let Some(row) = row else { return Ok(None) };
         let stored_kind: String = row.try_get("kind")?;
         if stored_kind != identity_kind(kind) {
@@ -528,6 +530,7 @@ impl Store {
         request.validate().map_err(invalid)?;
         safe_id(org_id, "org_id")?;
         safe_id(&owner.id, "owner_id")?;
+        storable(&request.name, "profile name")?;
         if request.name.chars().count() > 100 {
             return Err(StoreError::Invalid("profile name must contain at most 100 characters".into()));
         }
@@ -538,12 +541,12 @@ impl Store {
         let id = Uuid::now_v7().to_string();
         let pending = format!("pending-{id}");
         let access = request.access.normalized_with_owner(&owner.id).map_err(invalid)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         remember_create(&mut transaction, &owner.id, "profile", key, &id, now).await?;
         sqlx::query(
             "INSERT INTO profiles \
              (id, org_id, name, provider_profile_id, fingerprint, location, access_json, owner_id, status, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'provisioning', ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'provisioning', $9)",
         )
         .bind(&id)
         .bind(org_id)
@@ -564,7 +567,7 @@ impl Store {
     /// What an earlier request with this key created, if it is still remembered.
     pub async fn created_before(&self, actor: &str, kind: &str, key: &CreateKey) -> StoreResult<Option<String>> {
         let row = sqlx::query(
-            "SELECT request_digest, resource_id FROM create_keys WHERE actor_id = ? AND kind = ? AND key_digest = ?",
+            "SELECT request_digest, resource_id FROM create_keys WHERE actor_id = $1 AND kind = $2 AND key_digest = $3",
         )
         .bind(actor)
         .bind(kind)
@@ -577,9 +580,9 @@ impl Store {
         }
         let id: String = row.try_get("resource_id")?;
         let status: String = sqlx::query_scalar(if kind == "profile" {
-            "SELECT status FROM profiles WHERE id = ?"
+            "SELECT status FROM profiles WHERE id = $1"
         } else {
-            "SELECT status FROM sessions WHERE id = ?"
+            "SELECT status FROM sessions WHERE id = $1"
         })
         .bind(&id)
         .fetch_one(&self.pool)
@@ -600,17 +603,19 @@ impl Store {
     ) -> StoreResult<Profile> {
         safe_id(provider_profile_id, "provider_profile_id")?;
         required(fingerprint, "fingerprint")?;
-        let result = sqlx::query(
-            "UPDATE profiles SET provider_profile_id = ?, fingerprint = ?, status = 'active' \
-             WHERE org_id = ? AND id = ? AND status = 'provisioning'",
-        )
-        .bind(provider_profile_id)
-        .bind(fingerprint)
-        .bind(org_id)
-        .bind(profile_id)
-        .execute(&self.pool)
-        .await
-        .map_err(map_profile_write)?;
+        let result = self
+            .write(
+                sqlx::query(
+                    "UPDATE profiles SET provider_profile_id = $1, fingerprint = $2, status = 'active' \
+             WHERE org_id = $3 AND id = $4 AND status = 'provisioning'",
+                )
+                .bind(provider_profile_id)
+                .bind(fingerprint)
+                .bind(org_id)
+                .bind(profile_id),
+            )
+            .await
+            .map_err(map_profile_write)?;
         if result.rows_affected() == 0 {
             let row = self.profile_row(org_id, profile_id).await?;
             return Err(StoreError::SessionState { session_id: profile_id.into(), status: row.status });
@@ -645,21 +650,24 @@ impl Store {
         now: DateTime<Utc>,
     ) -> StoreResult<Profile> {
         required(reason, "reason")?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE profiles SET status = 'failed', ended_at = ?, end_note = ? \
-             WHERE org_id = ? AND id = ? AND status = 'provisioning'",
+            "UPDATE profiles SET status = 'failed', ended_at = $1, end_note = $2 \
+             WHERE org_id = $3 AND id = $4 AND status = 'provisioning'",
         )
         .bind(timestamp(now))
         .bind(reason.trim())
         .bind(org_id)
         .bind(profile_id)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
+            transaction.rollback().await?;
             let row = self.profile_row(org_id, profile_id).await?;
             return Err(StoreError::SessionState { session_id: profile_id.into(), status: row.status });
         }
-        forget_create(&mut *self.pool.acquire().await?, profile_id).await?;
+        forget_create(&mut transaction, profile_id).await?;
+        transaction.commit().await?;
         self.profile_unchecked(org_id, profile_id).await
     }
 
@@ -686,21 +694,22 @@ impl Store {
         let id = Uuid::now_v7().to_string();
         let access = request.access.normalized_with_owner(&owner.id).map_err(invalid)?;
         let access_json = serde_json::to_string(&access).map_err(corrupt_json)?;
-        sqlx::query(
-            "INSERT INTO profiles \
+        self.write(
+            sqlx::query(
+                "INSERT INTO profiles \
              (id, org_id, name, provider_profile_id, fingerprint, location, access_json, owner_id, status, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9)",
+            )
+            .bind(&id)
+            .bind(org_id)
+            .bind(request.name.trim())
+            .bind(provider_profile_id)
+            .bind(fingerprint)
+            .bind(request.location.trim().to_ascii_lowercase())
+            .bind(access_json)
+            .bind(&owner.id)
+            .bind(timestamp(now)),
         )
-        .bind(&id)
-        .bind(org_id)
-        .bind(request.name.trim())
-        .bind(provider_profile_id)
-        .bind(fingerprint)
-        .bind(request.location.trim().to_ascii_lowercase())
-        .bind(access_json)
-        .bind(&owner.id)
-        .bind(timestamp(now))
-        .execute(&self.pool)
         .await
         .map_err(map_profile_write)?;
         self.profile_unchecked(org_id, &id).await
@@ -712,16 +721,16 @@ impl Store {
 
     pub async fn profiles_page(&self, org_id: &str, viewer: &Identity, page: &Page) -> StoreResult<Listed<Profile>> {
         let mut rows = sqlx::query(
-            "SELECT * FROM profiles WHERE org_id = ?1 AND status <> 'provisioning' \
-             AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id > ?3)) \
-             AND (?5 OR EXISTS (SELECT 1 FROM json_each(?4) AS viewer \
-                    WHERE instr(access_json, '\"@' || viewer.value || '\"'))) \
+            "SELECT * FROM profiles WHERE org_id = $1 AND status <> 'provisioning' \
+             AND ($2::text IS NULL OR created_at < $2 OR (created_at = $2 AND id > $3)) \
+             AND ($5 OR EXISTS (SELECT 1 FROM unnest($4::text[]) AS viewer(id) \
+                    WHERE strpos(access_json, '\"@' || viewer.id || '\"') > 0)) \
              ORDER BY created_at DESC, id",
         )
         .bind(org_id)
         .bind(page.after.as_ref().map(|position| timestamp(position.at)))
         .bind(page.after.as_ref().map(|position| position.id.clone()))
-        .bind(viewer_ids(viewer)?)
+        .bind(viewer_ids(viewer))
         // Tags are outside what the query understands, so it must not narrow anything then.
         .bind(!viewer.tags.is_empty())
         .fetch(&self.pool);
@@ -751,20 +760,32 @@ impl Store {
     }
 
     pub async fn profile(&self, org_id: &str, viewer: &Identity, profile_id: &str) -> StoreResult<Profile> {
-        let db = self.profile_row(org_id, profile_id).await?;
-        if db.status == "provisioning" || !db.access()?.allows(viewer) {
-            return Err(StoreError::NotFound { kind: "profile", id: profile_id.to_owned() });
+        let db = self.visible_profile(org_id, viewer, profile_id).await?;
+        if db.status == "provisioning" {
+            return Err(not_found("profile", profile_id));
         }
         self.map_profile(db).await
+    }
+
+    /// The one way to look up a profile for somebody. What they cannot see gets the same answer as what
+    /// does not exist, after the same single question to the database.
+    async fn visible_profile(&self, org_id: &str, viewer: &Identity, profile_id: &str) -> StoreResult<DbProfile> {
+        let db = self.profile_row(org_id, profile_id).await?;
+        // Until a profile is ready, only its owner knows of it.
+        let shared = db.status != "provisioning" && db.access()?.allows(viewer);
+        if shared || viewer.matches_principal(&db.owner_id) { Ok(db) } else { Err(not_found("profile", profile_id)) }
+    }
+
+    /// 404 for somebody who cannot see the profile, 403 for somebody who only sees it.
+    async fn owned_profile(&self, org_id: &str, actor: &Identity, profile_id: &str) -> StoreResult<()> {
+        let db = self.visible_profile(org_id, actor, profile_id).await?;
+        if actor.matches_principal(&db.owner_id) { Ok(()) } else { Err(forbidden("profile", profile_id)) }
     }
 
     /// Resolve the opaque upstream id only after applying the same visibility
     /// rules as a normal profile read.
     pub async fn provider_profile_id(&self, org_id: &str, viewer: &Identity, profile_id: &str) -> StoreResult<String> {
-        let db = self.profile_row(org_id, profile_id).await?;
-        if !db.access()?.allows(viewer) {
-            return Err(StoreError::NotFound { kind: "profile", id: profile_id.to_owned() });
-        }
+        let db = self.visible_profile(org_id, viewer, profile_id).await?;
         if db.status != "active" {
             return Err(StoreError::ProfileRetired { profile_id: profile_id.to_owned() });
         }
@@ -779,11 +800,13 @@ impl Store {
         request: &ProfileUpdate,
     ) -> StoreResult<Profile> {
         request.validate().map_err(invalid)?;
+        storable(request.name.as_deref().unwrap_or_default(), "profile name")?;
         if request.name.as_ref().is_some_and(|name| name.chars().count() > 100) {
             return Err(StoreError::Invalid("profile name must contain at most 100 characters".into()));
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query("SELECT owner_id, name, access_json, status FROM profiles WHERE org_id = ? AND id = ?")
+        self.owned_profile(org_id, actor, profile_id).await?;
+        let mut transaction = self.begin_write().await?;
+        let row = sqlx::query("SELECT owner_id, name, access_json, status FROM profiles WHERE org_id = $1 AND id = $2")
             .bind(org_id)
             .bind(profile_id)
             .fetch_optional(&mut *transaction)
@@ -803,9 +826,9 @@ impl Store {
         let name = request.name.as_deref().unwrap_or(row.try_get::<&str, _>("name")?).trim().to_owned();
         let access = match &request.access {
             Some(access) => access.normalized_with_owner(&owner_id).map_err(invalid)?,
-            None => serde_json::from_str::<AccessList>(row.try_get("access_json")?).map_err(corrupt_json)?,
+            None => serde_json::from_str::<AccessList>(row.try_get("access_json")?).map_err(corrupt_access)?,
         };
-        sqlx::query("UPDATE profiles SET name = ?, access_json = ? WHERE org_id = ? AND id = ?")
+        sqlx::query("UPDATE profiles SET name = $1, access_json = $2 WHERE org_id = $3 AND id = $4")
             .bind(name)
             .bind(serde_json::to_string(&access).map_err(corrupt_json)?)
             .bind(org_id)
@@ -825,8 +848,10 @@ impl Store {
         now: DateTime<Utc>,
     ) -> StoreResult<Profile> {
         request.validate().map_err(invalid)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query("SELECT owner_id, status FROM profiles WHERE org_id = ? AND id = ?")
+        storable(&request.note, "note")?;
+        self.owned_profile(org_id, actor, profile_id).await?;
+        let mut transaction = self.begin_write().await?;
+        let row = sqlx::query("SELECT owner_id, status FROM profiles WHERE org_id = $1 AND id = $2")
             .bind(org_id)
             .bind(profile_id)
             .fetch_optional(&mut *transaction)
@@ -838,7 +863,7 @@ impl Store {
         }
         let live = sqlx::query(
             "SELECT id, started_by, expires_at FROM sessions \
-             WHERE profile_id = ? AND status IN ('starting', 'active', 'ending') LIMIT 1",
+             WHERE profile_id = $1 AND status IN ('starting', 'active', 'ending') LIMIT 1",
         )
         .bind(profile_id)
         .fetch_optional(&mut *transaction)
@@ -852,8 +877,8 @@ impl Store {
             });
         }
         sqlx::query(
-            "UPDATE profiles SET status = 'ended', ended_at = ?, end_note = ? \
-             WHERE org_id = ? AND id = ? AND status <> 'ended'",
+            "UPDATE profiles SET status = 'ended', ended_at = $1, end_note = $2 \
+             WHERE org_id = $3 AND id = $4 AND status <> 'ended'",
         )
         .bind(timestamp(now))
         .bind(request.note.trim())
@@ -871,7 +896,7 @@ impl Store {
     }
 
     async fn profile_row(&self, org_id: &str, profile_id: &str) -> StoreResult<DbProfile> {
-        let row = sqlx::query("SELECT * FROM profiles WHERE org_id = ? AND id = ?")
+        let row = sqlx::query("SELECT * FROM profiles WHERE org_id = $1 AND id = $2")
             .bind(org_id)
             .bind(profile_id)
             .fetch_optional(&self.pool)
@@ -881,7 +906,7 @@ impl Store {
     }
 
     async fn map_profile(&self, row: DbProfile) -> StoreResult<Profile> {
-        let sessions_run: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE profile_id = ?")
+        let sessions_run: i64 = sqlx::query_scalar("SELECT count(*) FROM sessions WHERE profile_id = $1")
             .bind(&row.id)
             .fetch_one(&self.pool)
             .await?;
@@ -899,7 +924,7 @@ impl Store {
             status: match row.status.as_str() {
                 "active" | "provisioning" => ProfileStatus::Active,
                 "ended" | "failed" => ProfileStatus::Retired,
-                value => return Err(corrupt("profile", format!("unknown status {value}"))),
+                _ => return Err(corrupt("profile", "unknown value in profiles.status")),
             },
             created_at: parse_timestamp(&row.created_at, "profile.created_at")?,
             ended_at: optional_timestamp(row.ended_at.as_deref(), "profile.ended_at")?,
@@ -924,7 +949,7 @@ struct DbProfile {
 }
 
 impl DbProfile {
-    fn from_row(row: &SqliteRow) -> StoreResult<Self> {
+    fn from_row(row: &PgRow) -> StoreResult<Self> {
         Ok(Self {
             id: row.try_get("id")?,
             org_id: row.try_get("org_id")?,
@@ -942,7 +967,7 @@ impl DbProfile {
     }
 
     fn access(&self) -> StoreResult<AccessList> {
-        serde_json::from_str(&self.access_json).map_err(corrupt_json)
+        serde_json::from_str(&self.access_json).map_err(corrupt_access)
     }
 }
 
@@ -971,6 +996,8 @@ impl Store {
         request.validate().map_err(invalid)?;
         safe_id(org_id, "org_id")?;
         safe_id(&initiator.id, "initiator_id")?;
+        storable(&request.name, "session name")?;
+        storable(&request.description, "session description")?;
         if request.name.chars().count() > 120 {
             return Err(StoreError::Invalid("session name must contain at most 120 characters".into()));
         }
@@ -979,15 +1006,19 @@ impl Store {
         }
 
         let id = Uuid::now_v7().to_string();
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         remember_create(&mut transaction, &initiator.id, "session", key, &id, now).await?;
         if let Some(profile_id) = &request.profile_id {
-            let row = sqlx::query("SELECT status, access_json FROM profiles WHERE org_id = ? AND id = ?")
+            let row = sqlx::query("SELECT status, access_json FROM profiles WHERE org_id = $1 AND id = $2")
                 .bind(org_id)
                 .bind(profile_id)
                 .fetch_optional(&mut *transaction)
                 .await?
                 .ok_or_else(|| not_found("profile", profile_id))?;
+            let access: AccessList = serde_json::from_str(row.try_get("access_json")?).map_err(corrupt_access)?;
+            if !access.allows(initiator) {
+                return Err(not_found("profile", profile_id));
+            }
             let status: String = row.try_get("status")?;
             if matches!(status.as_str(), "ended" | "failed") {
                 return Err(StoreError::ProfileRetired { profile_id: profile_id.clone() });
@@ -995,17 +1026,13 @@ impl Store {
             if status != "active" {
                 return Err(StoreError::Invalid(format!("profile is not ready ({status})")));
             }
-            let access: AccessList = serde_json::from_str(row.try_get("access_json")?).map_err(corrupt_json)?;
-            if !access.allows(initiator) {
-                return Err(not_found("profile", profile_id));
-            }
         }
 
         let expires_at = now + ChronoDuration::seconds(request.ttl.seconds());
         let insert = sqlx::query(
             "INSERT INTO sessions \
              (id, org_id, profile_id, started_by, started_by_kind, name, description, status, started_at, expires_at, language) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'starting', ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'starting', $8, $9, $10)",
         )
         .bind(&id)
         .bind(org_id)
@@ -1031,7 +1058,7 @@ impl Store {
         }
 
         sqlx::query(
-            "INSERT INTO session_participants (session_id, actor_id, role, first_seen_at) VALUES (?, ?, 'initiator', ?)",
+            "INSERT INTO session_participants (session_id, actor_id, role, first_seen_at) VALUES ($1, $2, 'initiator', $3)",
         )
         .bind(&id)
         .bind(&initiator.id)
@@ -1039,7 +1066,7 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
-            "INSERT INTO recordings (session_id, owner_id, status, artifact_path) VALUES (?, ?, 'recording', ?)",
+            "INSERT INTO recordings (session_id, owner_id, status, artifact_path) VALUES ($1, $2, 'recording', $3)",
         )
         .bind(&id)
         .bind(&initiator.id)
@@ -1050,7 +1077,7 @@ impl Store {
         sqlx::query(
             "INSERT INTO usage \
              (session_id, browser_millis, proxy_bytes_in, proxy_bytes_out, proxy_bytes_unclassified, browser_cost, proxy_cost, currency, sampled_at) \
-             VALUES (?, 0, ?, ?, ?, '0', '0', 'USD', ?)",
+             VALUES ($1, 0, $2, $3, $4, '0', '0', 'USD', $5)",
         )
         .bind(&id)
         .bind(proxy_counter)
@@ -1089,35 +1116,33 @@ impl Store {
     ) -> StoreResult<Listed<(Session, Usage)>> {
         let mut rows = sqlx::query(
             "SELECT s.*, p.location AS profile_location, p.access_json, u.*, \
-               (SELECT json_group_array(actor_id) FROM \
-                 (SELECT actor_id FROM session_participants WHERE session_id = s.id \
-                  GROUP BY actor_id ORDER BY MIN(first_seen_at), actor_id)) AS participants_json \
+               ARRAY(SELECT actor_id FROM session_participants WHERE session_id = s.id \
+                     GROUP BY actor_id ORDER BY MIN(first_seen_at), actor_id) AS participant_ids \
              FROM sessions s \
              LEFT JOIN profiles p ON p.id = s.profile_id AND p.org_id = s.org_id \
              JOIN usage u ON u.session_id = s.id \
-             WHERE s.org_id = ?1 AND (?2 IS NULL OR s.started_at < ?2 OR (s.started_at = ?2 AND s.id > ?3)) \
-             AND (?5 OR s.id IN (SELECT session_id FROM session_participants \
-                    WHERE actor_id IN (SELECT value FROM json_each(?4))) \
-                 OR s.profile_id IN (SELECT shared.id FROM profiles shared, json_each(?4) AS viewer \
-                    WHERE instr(shared.access_json, '\"@' || viewer.value || '\"'))) \
+             WHERE s.org_id = $1 AND ($2::text IS NULL OR s.started_at < $2 OR (s.started_at = $2 AND s.id > $3)) \
+             AND ($5 OR s.id IN (SELECT session_id FROM session_participants \
+                    WHERE actor_id = ANY($4::text[])) \
+                 OR s.profile_id IN (SELECT shared.id FROM profiles shared, unnest($4::text[]) AS viewer(id) \
+                    WHERE strpos(shared.access_json, '\"@' || viewer.id || '\"') > 0)) \
              ORDER BY s.started_at DESC, s.id",
         )
         .bind(org_id)
         .bind(page.after.as_ref().map(|position| timestamp(position.at)))
         .bind(page.after.as_ref().map(|position| position.id.clone()))
-        .bind(viewer_ids(viewer)?)
+        .bind(viewer_ids(viewer))
         .bind(!viewer.tags.is_empty())
         .fetch(&self.pool);
         let mut items: Vec<(Session, Usage)> = Vec::new();
         while let Some(row) = rows.try_next().await? {
             let session = DbSession::from_row(&row)?;
-            let participant_ids: Vec<String> =
-                serde_json::from_str(row.try_get("participants_json")?).map_err(corrupt_json)?;
+            let participant_ids: Vec<String> = row.try_get("participant_ids")?;
             let participant = viewer.principal_ids().any(|id| participant_ids.iter().any(|actor| actor == id));
             let allowed = participant
                 || row
                     .try_get::<Option<&str>, _>("access_json")?
-                    .map(|json| serde_json::from_str::<AccessList>(json).map_err(corrupt_json))
+                    .map(|json| serde_json::from_str::<AccessList>(json).map_err(corrupt_access))
                     .transpose()?
                     .is_some_and(|access| access.allows(viewer));
             if !allowed {
@@ -1137,10 +1162,7 @@ impl Store {
     }
 
     pub async fn session(&self, org_id: &str, viewer: &Identity, session_id: &str) -> StoreResult<Session> {
-        let row = self.session_row(org_id, session_id).await?;
-        if !self.session_visible(&row, viewer).await? {
-            return Err(not_found("session", session_id));
-        }
+        let row = self.visible_session(org_id, viewer, session_id).await?;
         self.map_session(row).await
     }
 
@@ -1149,7 +1171,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT s.org_id, s.id, s.language, s.expires_at, s.provider_cdp_url_enc, p.location AS profile_location \
              FROM sessions s LEFT JOIN profiles p ON p.id = s.profile_id \
-             WHERE s.status = 'active' AND s.expires_at > ? AND s.language IS NOT NULL \
+             WHERE s.status = 'active' AND s.expires_at > $1 AND s.language IS NOT NULL \
              AND s.provider_cdp_url_enc IS NOT NULL",
         )
         .bind(timestamp(now))
@@ -1200,56 +1222,81 @@ impl Store {
                     .map_err(StoreError::Crypto)
             })
             .transpose()?;
-        let result = sqlx::query(
-            "UPDATE sessions SET status = 'active', provider_session_id = ?, provider_cdp_url_enc = ?, \
-             provider_live_url_enc = ?, provider_recording_url_enc = ? \
-             WHERE org_id = ? AND id = ? AND status = 'starting' AND expires_at > ?",
-        )
-        .bind(&provider.id)
-        .bind(cdp)
-        .bind(live)
-        .bind(recording)
-        .bind(org_id)
-        .bind(session_id)
-        .bind(timestamp(now))
-        .execute(&self.pool)
-        .await?;
+        let result = self
+            .write(
+                sqlx::query(
+                    "UPDATE sessions SET status = 'active', provider_session_id = $1, provider_cdp_url_enc = $2, \
+             provider_live_url_enc = $3, provider_recording_url_enc = $4 \
+             WHERE org_id = $5 AND id = $6 AND status = 'starting' AND expires_at > $7",
+                )
+                .bind(&provider.id)
+                .bind(cdp)
+                .bind(live)
+                .bind(recording)
+                .bind(org_id)
+                .bind(session_id)
+                .bind(timestamp(now)),
+            )
+            .await?;
         if result.rows_affected() == 0 {
+            // A start can be finished twice, by its request and by another copy which took it for cut off.
+            let already: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sessions \
+                 WHERE org_id = $1 AND id = $2 AND status = 'active' AND provider_session_id = $3)",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(&provider.id)
+            .fetch_one(&self.pool)
+            .await?;
+            if already {
+                return self.session_unchecked(org_id, session_id).await;
+            }
             let row = self.session_row(org_id, session_id).await?;
             if parse_timestamp(&row.expires_at, "session.expires_at")? <= now && row.is_live() {
                 // Persist the just-created remote runtime before returning the
                 // expiry error. The caller can now stop it, and a crash leaves
                 // enough encrypted state for the TTL reaper to reconcile it.
-                sqlx::query(
-                    "UPDATE sessions SET status = 'ending', end_note = 'ttl reached', provider_session_id = ?, \
-                     provider_cdp_url_enc = ?, provider_live_url_enc = ?, provider_recording_url_enc = ? \
-                     WHERE org_id = ? AND id = ? AND status = 'starting'",
+                self.write(
+                    sqlx::query(
+                        "UPDATE sessions SET status = 'ending', end_note = 'ttl reached', provider_session_id = $1, \
+                     provider_cdp_url_enc = $2, provider_live_url_enc = $3, provider_recording_url_enc = $4 \
+                     WHERE org_id = $5 AND id = $6 AND status = 'starting'",
+                    )
+                    .bind(&provider.id)
+                    .bind(
+                        secrets
+                            .seal_for(
+                                &session_secret_context(org_id, session_id, "provider-cdp-url"),
+                                &provider.cdp_url,
+                            )
+                            .map_err(StoreError::Crypto)?,
+                    )
+                    .bind(
+                        secrets
+                            .seal_for(
+                                &session_secret_context(org_id, session_id, "provider-live-url"),
+                                &provider.live_url,
+                            )
+                            .map_err(StoreError::Crypto)?,
+                    )
+                    .bind(
+                        provider
+                            .recording_url
+                            .as_deref()
+                            .map(|url| {
+                                secrets
+                                    .seal_for(
+                                        &session_secret_context(org_id, session_id, "provider-recording-url"),
+                                        url,
+                                    )
+                                    .map_err(StoreError::Crypto)
+                            })
+                            .transpose()?,
+                    )
+                    .bind(org_id)
+                    .bind(session_id),
                 )
-                .bind(&provider.id)
-                .bind(
-                    secrets
-                        .seal_for(&session_secret_context(org_id, session_id, "provider-cdp-url"), &provider.cdp_url)
-                        .map_err(StoreError::Crypto)?,
-                )
-                .bind(
-                    secrets
-                        .seal_for(&session_secret_context(org_id, session_id, "provider-live-url"), &provider.live_url)
-                        .map_err(StoreError::Crypto)?,
-                )
-                .bind(
-                    provider
-                        .recording_url
-                        .as_deref()
-                        .map(|url| {
-                            secrets
-                                .seal_for(&session_secret_context(org_id, session_id, "provider-recording-url"), url)
-                                .map_err(StoreError::Crypto)
-                        })
-                        .transpose()?,
-                )
-                .bind(org_id)
-                .bind(session_id)
-                .execute(&self.pool)
                 .await?;
                 return Err(StoreError::SessionState { session_id: session_id.into(), status: "ending".into() });
             }
@@ -1262,12 +1309,14 @@ impl Store {
     /// transition deliberately keeps the profile uniqueness guard held while
     /// the caller confirms the upstream browser has stopped. It is idempotent
     /// for the same provider runtime and refuses to overwrite another one.
+    /// `claim` is the caller's right to stop it, as an ID and an end, so that nobody else does meanwhile.
     pub async fn retain_session_runtime(
         &self,
         org_id: &str,
         session_id: &str,
         provider: &ProviderSession,
         reason: &str,
+        claim: (&str, DateTime<Utc>),
         secrets: &SecretBox,
     ) -> StoreResult<()> {
         safe_id(org_id, "org_id")?;
@@ -1291,27 +1340,32 @@ impl Store {
                     .map_err(StoreError::Crypto)
             })
             .transpose()?;
-        let result = sqlx::query(
-            "UPDATE sessions SET status = 'ending', end_note = COALESCE(end_note, ?), \
-             provider_session_id = COALESCE(provider_session_id, ?), \
-             provider_cdp_url_enc = COALESCE(provider_cdp_url_enc, ?), \
-             provider_live_url_enc = COALESCE(provider_live_url_enc, ?), \
-             provider_recording_url_enc = COALESCE(provider_recording_url_enc, ?) \
-             WHERE org_id = ? AND id = ? AND status IN ('starting', 'active', 'ending') \
-             AND (provider_session_id IS NULL OR provider_session_id = ?)",
-        )
-        .bind(reason.trim())
-        .bind(&provider.id)
-        .bind(cdp)
-        .bind(live)
-        .bind(recording)
-        .bind(org_id)
-        .bind(session_id)
-        .bind(&provider.id)
-        .execute(&self.pool)
-        .await?;
+        let result = self
+            .write(
+                sqlx::query(
+                    "UPDATE sessions SET status = 'ending', end_note = COALESCE(end_note, $1), \
+             provider_session_id = COALESCE(provider_session_id, $2), \
+             provider_cdp_url_enc = COALESCE(provider_cdp_url_enc, $3), \
+             provider_live_url_enc = COALESCE(provider_live_url_enc, $4), \
+             provider_recording_url_enc = COALESCE(provider_recording_url_enc, $5), \
+             stop_lease_id = COALESCE(stop_lease_id, $9), stop_lease_until = COALESCE(stop_lease_until, $10) \
+             WHERE org_id = $6 AND id = $7 AND status IN ('starting', 'active', 'ending') \
+             AND (provider_session_id IS NULL OR provider_session_id = $8)",
+                )
+                .bind(reason.trim())
+                .bind(&provider.id)
+                .bind(cdp)
+                .bind(live)
+                .bind(recording)
+                .bind(org_id)
+                .bind(session_id)
+                .bind(&provider.id)
+                .bind(claim.0)
+                .bind(timestamp(claim.1)),
+            )
+            .await?;
         if result.rows_affected() == 0 {
-            let row = sqlx::query("SELECT status, provider_session_id FROM sessions WHERE org_id = ? AND id = ?")
+            let row = sqlx::query("SELECT status, provider_session_id FROM sessions WHERE org_id = $1 AND id = $2")
                 .bind(org_id)
                 .bind(session_id)
                 .fetch_optional(&self.pool)
@@ -1334,27 +1388,74 @@ impl Store {
         reason: &str,
         now: DateTime<Utc>,
     ) -> StoreResult<Session> {
+        self.fail_session_if(org_id, session_id, &["starting", "active", "ending"], reason, now).await?;
+        self.session_unchecked(org_id, session_id).await
+    }
+
+    /// The same, but only while the session still has no browser. False when it has one or is over.
+    pub async fn fail_unfinished_start(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        self.fail_session_if(org_id, session_id, &["starting"], reason, now).await
+    }
+
+    async fn fail_session_if(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        states: &[&str],
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
         required(reason, "reason")?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE sessions SET status = 'failed', ended_at = ?, end_note = ? \
-             WHERE org_id = ? AND id = ? AND status IN ('starting', 'active', 'ending')",
+            "UPDATE sessions SET status = 'failed', ended_at = $1, end_note = $2 \
+             WHERE org_id = $3 AND id = $4 AND status = ANY($5)",
         )
         .bind(timestamp(now))
         .bind(reason.trim())
         .bind(org_id)
         .bind(session_id)
+        .bind(states)
         .execute(&mut *transaction)
         .await?;
-        if result.rows_affected() != 0 {
-            sqlx::query("UPDATE recordings SET status = 'failed' WHERE session_id = ? AND status = 'recording'")
+        let failed = result.rows_affected() != 0;
+        if failed {
+            sqlx::query("UPDATE recordings SET status = 'failed' WHERE session_id = $1 AND status = 'recording'")
                 .bind(session_id)
                 .execute(&mut *transaction)
                 .await?;
             forget_create(&mut transaction, session_id).await?;
         }
         transaction.commit().await?;
-        self.session_unchecked(org_id, session_id).await
+        Ok(failed)
+    }
+
+    /// Sessions which got no browser since `started_before`, with their workspaces, the oldest first.
+    pub async fn unfinished_starts(
+        &self,
+        started_before: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Vec<(String, Session)>> {
+        let rows = sqlx::query(
+            "SELECT s.*, p.location AS profile_location FROM sessions s LEFT JOIN profiles p ON p.id = s.profile_id \
+             WHERE s.status = 'starting' AND s.expires_at > $1 AND s.started_at <= $2 \
+             ORDER BY s.started_at LIMIT 100",
+        )
+        .bind(timestamp(now))
+        .bind(timestamp(started_before))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut starts = Vec::with_capacity(rows.len());
+        for row in rows {
+            starts.push((row.try_get("org_id")?, self.map_session(DbSession::from_row(&row)?).await?));
+        }
+        Ok(starts)
     }
 
     /// Atomically release a failed-start profile slot after the caller has
@@ -1371,12 +1472,12 @@ impl Store {
             finalization;
         safe_id(provider_session_id, "provider_session_id")?;
         required(reason, "reason")?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE sessions SET status = 'failed', ended_at = ?, end_note = ?, \
-             provider_session_id = COALESCE(provider_session_id, ?) \
-             WHERE org_id = ? AND id = ? AND status IN ('starting', 'active', 'ending') \
-             AND (provider_session_id IS NULL OR provider_session_id = ?)",
+            "UPDATE sessions SET status = 'failed', ended_at = $1, end_note = $2, \
+             provider_session_id = COALESCE(provider_session_id, $3) \
+             WHERE org_id = $4 AND id = $5 AND status IN ('starting', 'active', 'ending') \
+             AND (provider_session_id IS NULL OR provider_session_id = $6)",
         )
         .bind(timestamp(now))
         .bind(reason.trim())
@@ -1387,7 +1488,7 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
-            let row = sqlx::query("SELECT status, provider_session_id FROM sessions WHERE org_id = ? AND id = ?")
+            let row = sqlx::query("SELECT status, provider_session_id FROM sessions WHERE org_id = $1 AND id = $2")
                 .bind(org_id)
                 .bind(session_id)
                 .fetch_optional(&mut *transaction)
@@ -1407,8 +1508,8 @@ impl Store {
         }
         if has_recording_source {
             sqlx::query(
-                "UPDATE recordings SET status = 'pending', duration_ms = ?, size_bytes = COALESCE(size_bytes, 0) \
-                 WHERE session_id = ? AND status IN ('recording', 'pending')",
+                "UPDATE recordings SET status = 'pending', duration_ms = $1, size_bytes = COALESCE(size_bytes, 0) \
+                 WHERE session_id = $2 AND status IN ('recording', 'pending')",
             )
             .bind(to_i64(duration_ms, "recording.duration_ms")?)
             .bind(session_id)
@@ -1420,9 +1521,9 @@ impl Store {
             }))
             .map_err(corrupt_json)?;
             sqlx::query(
-                "INSERT OR IGNORE INTO outbox \
+                "INSERT INTO outbox \
                  (id, event_type, payload_json, attempts, next_attempt_at, created_at) \
-                 VALUES (?, 'recording.store', ?, 0, ?, ?)",
+                 VALUES ($1, 'recording.store', $2, 0, $3, $4) ON CONFLICT DO NOTHING",
             )
             .bind(format!("recording.store:{session_id}"))
             .bind(payload)
@@ -1432,8 +1533,8 @@ impl Store {
             .await?;
         } else {
             sqlx::query(
-                "UPDATE recordings SET status = 'pending', duration_ms = ?, size_bytes = COALESCE(size_bytes, 0) \
-                 WHERE session_id = ? AND status IN ('recording', 'pending')",
+                "UPDATE recordings SET status = 'pending', duration_ms = $1, size_bytes = COALESCE(size_bytes, 0) \
+                 WHERE session_id = $2 AND status IN ('recording', 'pending')",
             )
             .bind(to_i64(duration_ms, "recording.duration_ms")?)
             .bind(session_id)
@@ -1448,9 +1549,9 @@ impl Store {
                 + ChronoDuration::from_std(RECORDING_SOURCE_INITIAL_DELAY)
                     .map_err(|_| StoreError::Invalid("recording retry delay is too large".into()))?;
             sqlx::query(
-                "INSERT OR IGNORE INTO outbox \
+                "INSERT INTO outbox \
                  (id, event_type, payload_json, attempts, next_attempt_at, created_at) \
-                 VALUES (?, 'recording.resolve', ?, 0, ?, ?)",
+                 VALUES ($1, 'recording.resolve', $2, 0, $3, $4) ON CONFLICT DO NOTHING",
             )
             .bind(format!("recording.resolve:{session_id}"))
             .bind(payload)
@@ -1472,10 +1573,10 @@ impl Store {
         now: DateTime<Utc>,
     ) -> StoreResult<Session> {
         request.validate().map_err(invalid)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE sessions SET status = 'ended', ended_at = ?, end_note = ? \
-             WHERE org_id = ? AND id = ? AND status IN ('starting', 'active', 'ending')",
+            "UPDATE sessions SET status = 'ended', ended_at = $1, end_note = $2 \
+             WHERE org_id = $3 AND id = $4 AND status IN ('starting', 'active', 'ending')",
         )
         .bind(timestamp(now))
         .bind(request.note.trim())
@@ -1484,7 +1585,7 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         if result.rows_affected() != 0 {
-            sqlx::query("UPDATE recordings SET status = 'pending' WHERE session_id = ? AND status = 'recording'")
+            sqlx::query("UPDATE recordings SET status = 'pending' WHERE session_id = $1 AND status = 'recording'")
                 .bind(session_id)
                 .execute(&mut *transaction)
                 .await?;
@@ -1502,8 +1603,8 @@ impl Store {
         now: DateTime<Utc>,
     ) -> StoreResult<bool> {
         safe_id(actor_id, "actor_id")?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = sqlx::query("SELECT status, expires_at FROM sessions WHERE org_id = ? AND id = ?")
+        let mut transaction = self.begin_write().await?;
+        let row = sqlx::query("SELECT status, expires_at FROM sessions WHERE org_id = $1 AND id = $2")
             .bind(org_id)
             .bind(session_id)
             .fetch_optional(&mut *transaction)
@@ -1518,7 +1619,8 @@ impl Store {
             });
         }
         let result = sqlx::query(
-            "INSERT OR IGNORE INTO session_participants (session_id, actor_id, role, first_seen_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO session_participants (session_id, actor_id, role, first_seen_at) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT DO NOTHING",
         )
         .bind(session_id)
         .bind(actor_id)
@@ -1545,7 +1647,7 @@ impl Store {
             });
         }
         let encrypted: Option<String> =
-            sqlx::query_scalar("SELECT provider_live_url_enc FROM sessions WHERE org_id = ? AND id = ?")
+            sqlx::query_scalar("SELECT provider_live_url_enc FROM sessions WHERE org_id = $1 AND id = $2")
                 .bind(org_id)
                 .bind(session_id)
                 .fetch_optional(&self.pool)
@@ -1571,7 +1673,7 @@ impl Store {
         self.session(org_id, viewer, session_id).await?;
         let row = sqlx::query(
             "SELECT status, provider_session_id, provider_cdp_url_enc, provider_live_url_enc, \
-             provider_recording_url_enc FROM sessions WHERE org_id = ? AND id = ?",
+             provider_recording_url_enc FROM sessions WHERE org_id = $1 AND id = $2",
         )
         .bind(org_id)
         .bind(session_id)
@@ -1620,20 +1722,23 @@ impl Store {
         secrets: &SecretBox,
     ) -> StoreResult<ProviderRuntime> {
         request.validate().map_err(invalid)?;
+        storable(&request.note, "note")?;
         self.session(org_id, actor, session_id).await?;
-        let result = sqlx::query(
-            "UPDATE sessions SET status = 'ending', end_note = ? \
-             WHERE org_id = ? AND id = ? AND status = 'active'",
-        )
-        .bind(request.note.trim())
-        .bind(org_id)
-        .bind(session_id)
-        .execute(&self.pool)
-        .await?;
+        let result = self
+            .write(
+                sqlx::query(
+                    "UPDATE sessions SET status = 'ending', end_note = $1 \
+             WHERE org_id = $2 AND id = $3 AND status = 'active'",
+                )
+                .bind(request.note.trim())
+                .bind(org_id)
+                .bind(session_id),
+            )
+            .await?;
 
         let row = sqlx::query(
             "SELECT status, provider_session_id, provider_cdp_url_enc, provider_live_url_enc, \
-             provider_recording_url_enc FROM sessions WHERE org_id = ? AND id = ?",
+             provider_recording_url_enc FROM sessions WHERE org_id = $1 AND id = $2",
         )
         .bind(org_id)
         .bind(session_id)
@@ -1658,10 +1763,10 @@ impl Store {
         session_id: &str,
         now: DateTime<Utc>,
     ) -> StoreResult<Session> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE sessions SET status = 'ended', ended_at = ? \
-             WHERE org_id = ? AND id = ? AND status = 'ending'",
+            "UPDATE sessions SET status = 'ended', ended_at = $1 \
+             WHERE org_id = $2 AND id = $3 AND status = 'ending'",
         )
         .bind(timestamp(now))
         .bind(org_id)
@@ -1669,11 +1774,12 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
-            let status: Option<String> = sqlx::query_scalar("SELECT status FROM sessions WHERE org_id = ? AND id = ?")
-                .bind(org_id)
-                .bind(session_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM sessions WHERE org_id = $1 AND id = $2")
+                    .bind(org_id)
+                    .bind(session_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
             match status.as_deref() {
                 Some("ended") => {}
                 Some(status) => {
@@ -1682,7 +1788,7 @@ impl Store {
                 None => return Err(not_found("session", session_id)),
             }
         }
-        sqlx::query("UPDATE recordings SET status = 'pending' WHERE session_id = ? AND status = 'recording'")
+        sqlx::query("UPDATE recordings SET status = 'pending' WHERE session_id = $1 AND status = 'recording'")
             .bind(session_id)
             .execute(&mut *transaction)
             .await?;
@@ -1690,7 +1796,8 @@ impl Store {
         self.session_unchecked(org_id, session_id).await
     }
 
-    /// Atomically claim all provider-backed sessions whose TTL elapsed.
+    /// Atomically claim all provider-backed sessions whose TTL elapsed, and those which somebody began to end
+    /// and nobody is stopping any more: their copy went away, or the provider refused.
     /// Provider-less reservations are safe to expire immediately; live remote
     /// browsers remain `ending` until `finalize_expired_session` is called.
     pub async fn claim_expired_sessions(
@@ -1706,10 +1813,10 @@ impl Store {
         if lease_until <= now {
             return Err(StoreError::Invalid("expired-session lease must end in the future".into()));
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let starting: Vec<String> = sqlx::query_scalar(
-            "UPDATE sessions SET status = 'expired', ended_at = ?, end_note = 'ttl reached' \
-             WHERE status = 'starting' AND expires_at <= ? RETURNING id",
+            "UPDATE sessions SET status = 'expired', ended_at = $1, end_note = 'ttl reached' \
+             WHERE status = 'starting' AND expires_at <= $2 RETURNING id",
         )
         .bind(timestamp(now))
         .bind(timestamp(now))
@@ -1719,31 +1826,32 @@ impl Store {
             // A starting row has no validated provider runtime/source. It may
             // represent a pre-provider crash or an ambiguous create, so do not
             // advertise an uploadable recording that Briefcase can never fetch.
-            sqlx::query("UPDATE recordings SET status = 'failed' WHERE session_id = ? AND status = 'recording'")
+            sqlx::query("UPDATE recordings SET status = 'failed' WHERE session_id = $1 AND status = 'recording'")
                 .bind(id)
                 .execute(&mut *transaction)
                 .await?;
         }
         sqlx::query(
             "UPDATE sessions SET status = 'ending', end_note = COALESCE(end_note, 'ttl reached') \
-             WHERE status = 'active' AND expires_at <= ?",
+             WHERE status = 'active' AND expires_at <= $1",
         )
         .bind(timestamp(now))
         .execute(&mut *transaction)
         .await?;
-        let lease_id = Uuid::now_v7().to_string();
+        let lease_id = self.new_lease_id();
         let rows = sqlx::query(
-            "UPDATE sessions SET stop_lease_id = ?, stop_lease_until = ? WHERE id IN ( \
-               SELECT id FROM sessions WHERE status = 'ending' AND expires_at <= ? \
-               AND provider_session_id IS NOT NULL AND (stop_lease_until IS NULL OR stop_lease_until <= ?) \
-               ORDER BY expires_at, id LIMIT ? \
-             ) RETURNING org_id, id, profile_id, started_at, status, provider_session_id, \
+            "UPDATE sessions SET stop_lease_id = $1, stop_lease_until = $2 WHERE id = ANY(ARRAY( \
+               SELECT id FROM sessions WHERE status = 'ending' AND provider_session_id IS NOT NULL \
+               AND (stop_lease_until IS NULL \
+                    OR stop_lease_until <= CASE WHEN expires_at <= $3 THEN $3 ELSE $4 END) \
+               ORDER BY expires_at, id LIMIT $5 FOR UPDATE SKIP LOCKED \
+             )) RETURNING org_id, id, profile_id, started_at, status, provider_session_id, \
              provider_cdp_url_enc, provider_live_url_enc, provider_recording_url_enc",
         )
         .bind(&lease_id)
         .bind(timestamp(lease_until))
         .bind(timestamp(now))
-        .bind(timestamp(now))
+        .bind(timestamp(now - SILENT_STOP))
         .bind(i64::from(limit))
         .fetch_all(&mut *transaction)
         .await?;
@@ -1765,6 +1873,7 @@ impl Store {
             .collect()
     }
 
+    /// The end of a claimed stop. A session which somebody had begun to end is `ended` and keeps their note.
     pub async fn finalize_expired_session(
         &self,
         org_id: &str,
@@ -1772,33 +1881,35 @@ impl Store {
         lease_id: &str,
         now: DateTime<Utc>,
     ) -> StoreResult<()> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE sessions SET status = 'expired', ended_at = ?, end_note = 'ttl reached' \
-             WHERE org_id = ? AND id = ? AND status = 'ending' AND expires_at <= ? AND stop_lease_id = ?",
+            "UPDATE sessions SET ended_at = $1, end_note = COALESCE(end_note, 'ttl reached'), \
+             status = CASE WHEN COALESCE(end_note, 'ttl reached') = 'ttl reached' THEN 'expired' ELSE 'ended' END \
+             WHERE org_id = $2 AND id = $3 AND status = 'ending' AND stop_lease_id = $4",
         )
         .bind(timestamp(now))
         .bind(org_id)
         .bind(session_id)
-        .bind(timestamp(now))
         .bind(lease_id)
         .execute(&mut *transaction)
         .await?;
         if result.rows_affected() == 0 {
-            let status: Option<String> = sqlx::query_scalar("SELECT status FROM sessions WHERE org_id = ? AND id = ?")
-                .bind(org_id)
-                .bind(session_id)
-                .fetch_optional(&mut *transaction)
-                .await?;
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM sessions WHERE org_id = $1 AND id = $2")
+                    .bind(org_id)
+                    .bind(session_id)
+                    .fetch_optional(&mut *transaction)
+                    .await?;
             match status.as_deref() {
-                Some("expired") => {}
+                // Somebody else has finished the same stop.
+                Some("expired" | "ended") => {}
                 Some(status) => {
                     return Err(StoreError::SessionState { session_id: session_id.into(), status: status.into() });
                 }
                 None => return Err(not_found("session", session_id)),
             }
         }
-        sqlx::query("UPDATE recordings SET status = 'pending' WHERE session_id = ? AND status = 'recording'")
+        sqlx::query("UPDATE recordings SET status = 'pending' WHERE session_id = $1 AND status = 'recording'")
             .bind(session_id)
             .execute(&mut *transaction)
             .await?;
@@ -1819,8 +1930,8 @@ impl Store {
     ) -> StoreResult<bool> {
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sessions \
-             WHERE org_id = ? AND id = ? AND status = 'ending' \
-             AND stop_lease_id = ? AND stop_lease_until > ?)",
+             WHERE org_id = $1 AND id = $2 AND status = 'ending' \
+             AND stop_lease_id = $3 AND stop_lease_until > $4)",
         )
         .bind(org_id)
         .bind(session_id)
@@ -1832,14 +1943,15 @@ impl Store {
     }
 
     pub async fn release_expired_claim(&self, org_id: &str, session_id: &str, lease_id: &str) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE sessions SET stop_lease_id = NULL, stop_lease_until = NULL \
-             WHERE org_id = ? AND id = ? AND stop_lease_id = ?",
+        self.write(
+            sqlx::query(
+                "UPDATE sessions SET stop_lease_id = NULL, stop_lease_until = NULL \
+             WHERE org_id = $1 AND id = $2 AND stop_lease_id = $3",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(lease_id),
         )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(lease_id)
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -1847,7 +1959,7 @@ impl Store {
     async fn profile_busy(&self, org_id: &str, profile_id: &str) -> StoreResult<Option<StoreError>> {
         let row = sqlx::query(
             "SELECT id, started_by, expires_at FROM sessions \
-             WHERE org_id = ? AND profile_id = ? AND status IN ('starting', 'active', 'ending') LIMIT 1",
+             WHERE org_id = $1 AND profile_id = $2 AND status IN ('starting', 'active', 'ending') LIMIT 1",
         )
         .bind(org_id)
         .bind(profile_id)
@@ -1872,7 +1984,7 @@ impl Store {
     async fn session_row(&self, org_id: &str, session_id: &str) -> StoreResult<DbSession> {
         let row = sqlx::query(
             "SELECT s.*, p.location AS profile_location FROM sessions s \
-             LEFT JOIN profiles p ON p.id = s.profile_id WHERE s.org_id = ? AND s.id = ?",
+             LEFT JOIN profiles p ON p.id = s.profile_id WHERE s.org_id = $1 AND s.id = $2",
         )
         .bind(org_id)
         .bind(session_id)
@@ -1882,41 +1994,30 @@ impl Store {
         DbSession::from_row(&row)
     }
 
-    async fn session_visible(&self, row: &DbSession, viewer: &Identity) -> StoreResult<bool> {
-        for principal_id in viewer.principal_ids() {
-            let participant: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM session_participants WHERE session_id = ? AND actor_id = ?)",
-            )
-            .bind(&row.id)
-            .bind(principal_id)
-            .fetch_one(&self.pool)
-            .await?;
-            if participant {
-                return Ok(true);
-            }
-        }
-        let Some(profile_id) = &row.profile_id else {
-            return Ok(false);
-        };
-        let access_json: Option<String> = sqlx::query_scalar("SELECT access_json FROM profiles WHERE id = ?")
-            .bind(profile_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        access_json
-            .map(|json| {
-                serde_json::from_str::<AccessList>(&json).map_err(corrupt_json).map(|access| access.allows(viewer))
-            })
-            .transpose()
-            .map(|allowed| allowed.unwrap_or(false))
+    /// The one way to look up a session for somebody. What they cannot see gets the same answer as what
+    /// does not exist, after the same single question to the database.
+    async fn visible_session(&self, org_id: &str, viewer: &Identity, session_id: &str) -> StoreResult<DbSession> {
+        let row = sqlx::query(
+            "SELECT s.*, p.location AS profile_location, p.access_json, \
+             EXISTS(SELECT 1 FROM session_participants WHERE session_id = s.id AND actor_id = ANY($3)) AS participates \
+             FROM sessions s LEFT JOIN profiles p ON p.id = s.profile_id WHERE s.org_id = $1 AND s.id = $2",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(viewer_ids(viewer))
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| not_found("session", session_id))?;
+        let visible = row.try_get("participates")?
+            || match row.try_get::<Option<&str>, _>("access_json")? {
+                Some(json) => serde_json::from_str::<AccessList>(json).map_err(corrupt_access)?.allows(viewer),
+                None => false,
+            };
+        if visible { DbSession::from_row(&row) } else { Err(not_found("session", session_id)) }
     }
 
     async fn map_session(&self, row: DbSession) -> StoreResult<Session> {
-        let participant_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT actor_id FROM session_participants WHERE session_id = ? ORDER BY first_seen_at, actor_id",
-        )
-        .bind(&row.id)
-        .fetch_all(&self.pool)
-        .await?;
+        let participant_ids: Vec<String> = sqlx::query_scalar(PARTICIPANTS).bind(&row.id).fetch_all(&self.pool).await?;
         let usage = self.usage_unchecked(&row.id).await?;
         map_session_model(row, participant_ids, &usage)
     }
@@ -1927,7 +2028,7 @@ fn map_session_model(row: DbSession, participant_ids: Vec<String>, usage: &Usage
         "starting" | "active" | "ending" => SessionStatus::Active,
         "ended" | "failed" => SessionStatus::Ended,
         "expired" => SessionStatus::Expired,
-        value => return Err(corrupt("session", format!("unknown status {value}"))),
+        _ => return Err(corrupt("session", "unknown value in sessions.status")),
     };
     Ok(Session {
         id: row.id,
@@ -1949,12 +2050,7 @@ fn map_session_model(row: DbSession, participant_ids: Vec<String>, usage: &Usage
     })
 }
 
-fn runtime_from_row(
-    row: &SqliteRow,
-    org_id: &str,
-    session_id: &str,
-    secrets: &SecretBox,
-) -> StoreResult<ProviderRuntime> {
+fn runtime_from_row(row: &PgRow, org_id: &str, session_id: &str, secrets: &SecretBox) -> StoreResult<ProviderRuntime> {
     let decrypt_required =
         |label: &'static str, context_field: &'static str, encrypted: Option<String>| -> StoreResult<String> {
             let encrypted = encrypted.ok_or_else(|| corrupt("session", format!("active session has no {label}")))?;
@@ -2015,7 +2111,7 @@ struct DbSession {
 }
 
 impl DbSession {
-    fn from_row(row: &SqliteRow) -> StoreResult<Self> {
+    fn from_row(row: &PgRow) -> StoreResult<Self> {
         Ok(Self {
             id: row.try_get("id")?,
             profile_id: row.try_get("profile_id")?,
@@ -2037,7 +2133,7 @@ impl DbSession {
     }
 }
 
-fn map_usage(row: &SqliteRow, principal_ids: Vec<String>) -> StoreResult<Usage> {
+fn map_usage(row: &PgRow, principal_ids: Vec<String>) -> StoreResult<Usage> {
     let browser_millis: i64 = row.try_get("browser_millis")?;
     let proxy_bytes_in: Option<i64> = row.try_get("proxy_bytes_in")?;
     let proxy_bytes_out: Option<i64> = row.try_get("proxy_bytes_out")?;
@@ -2134,7 +2230,7 @@ fn ttl_from_dates(started: &str, expires: &str) -> StoreResult<SessionTtl> {
     SessionTtl::ALL
         .into_iter()
         .find(|ttl| ttl.seconds() == seconds)
-        .ok_or_else(|| corrupt("session", format!("unsupported persisted TTL of {seconds} seconds")))
+        .ok_or_else(|| corrupt("session", "unsupported time between sessions.started_at and expires_at"))
 }
 
 fn identity_kind(kind: IdentityKind) -> &'static str {
@@ -2190,8 +2286,8 @@ fn session_position(session: &Session) -> Position {
     Position { at: session.started_at, id: session.id.clone() }
 }
 
-fn viewer_ids(viewer: &Identity) -> StoreResult<String> {
-    serde_json::to_string(&viewer.principal_ids().collect::<Vec<_>>()).map_err(corrupt_json)
+fn viewer_ids(viewer: &Identity) -> Vec<String> {
+    viewer.principal_ids().map(str::to_owned).collect()
 }
 
 /// A create request and the key which makes repeating it safe.
@@ -2215,7 +2311,7 @@ impl CreateKey {
 }
 
 async fn remember_create(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut PgConnection,
     actor: &str,
     kind: &str,
     key: Option<&CreateKey>,
@@ -2223,13 +2319,13 @@ async fn remember_create(
     now: DateTime<Utc>,
 ) -> StoreResult<()> {
     let Some(key) = key else { return Ok(()) };
-    sqlx::query("DELETE FROM create_keys WHERE created_at < ?")
+    sqlx::query("DELETE FROM create_keys WHERE created_at < $1")
         .bind(timestamp(now - CREATE_KEY_LIFETIME))
         .execute(&mut *connection)
         .await?;
     let insert = sqlx::query(
         "INSERT INTO create_keys (actor_id, kind, key_digest, request_digest, resource_id, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?)",
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(actor)
     .bind(kind)
@@ -2247,8 +2343,8 @@ async fn remember_create(
 }
 
 /// Definite failures are forgotten, so that the same key can try again.
-async fn forget_create(connection: &mut sqlx::SqliteConnection, resource_id: &str) -> StoreResult<()> {
-    sqlx::query("DELETE FROM create_keys WHERE resource_id = ?").bind(resource_id).execute(connection).await?;
+async fn forget_create(connection: &mut PgConnection, resource_id: &str) -> StoreResult<()> {
+    sqlx::query("DELETE FROM create_keys WHERE resource_id = $1").bind(resource_id).execute(connection).await?;
     Ok(())
 }
 
@@ -2268,6 +2364,11 @@ fn optional_timestamp(value: Option<&str>, field: &'static str) -> StoreResult<O
 
 fn required(value: &str, field: &'static str) -> StoreResult<()> {
     if value.trim().is_empty() { Err(StoreError::Invalid(format!("{field} is required"))) } else { Ok(()) }
+}
+
+/// Postgres cannot keep this one character in a text.
+fn storable(value: &str, field: &'static str) -> StoreResult<()> {
+    if value.contains('\0') { Err(StoreError::Invalid(format!("{field} contains a NUL character"))) } else { Ok(()) }
 }
 
 fn safe_id(value: &str, field: &'static str) -> StoreResult<()> {
@@ -2314,8 +2415,13 @@ fn corrupt(kind: &'static str, reason: impl Into<String>) -> StoreError {
     StoreError::Corrupt { kind, reason: reason.into() }
 }
 
-fn corrupt_json(error: serde_json::Error) -> StoreError {
-    corrupt("json", error.to_string())
+fn corrupt_json(_: serde_json::Error) -> StoreError {
+    corrupt("JSON", "a value cannot be written as JSON")
+}
+
+/// Without the parser's own message, which can quote the value.
+fn corrupt_access(error: serde_json::Error) -> StoreError {
+    corrupt("access list", format!("profiles.access_json has a {:?} error", error.classify()))
 }
 
 fn not_found(kind: &'static str, id: &str) -> StoreError {
@@ -2403,7 +2509,7 @@ mod tests {
     /// could otherwise escape through the public API.
     #[tokio::test]
     async fn identity_projection_canonicalizes_existing_resources_atomically() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let principal_id = "018f75dc-8d7e-7c32-91df-fd7e2ea93731";
         let fallback = silicon(principal_id);
         let profile = create_profile(&store, &fallback, &[principal_id], "projection").await;
@@ -2420,7 +2526,7 @@ mod tests {
         let cipher = secrets()
             .seal_for(&command_secret_context("org-1", &profile_session.id, 1, principal_id), "snapshot -i")
             .unwrap();
-        sqlx::query("INSERT INTO commands(session_id,sequence,actor_id,command_enc,started_at,ended_at,exit_code) VALUES(?,1,?,?,?, ?,0)")
+        sqlx::query("INSERT INTO commands(session_id,sequence,actor_id,command_enc,started_at,ended_at,exit_code) VALUES($1,1,$2,$3,$4, $5,0)")
             .bind(&profile_session.id).bind(principal_id).bind(cipher)
             .bind(timestamp(at(2,10))).bind(timestamp(at(2,10))).execute(&store.pool).await.unwrap();
 
@@ -2458,7 +2564,7 @@ mod tests {
         let recording = store.recording("org-1", &projected, &session.id, &secrets()).await.unwrap();
         assert_eq!(recording.owner_id, "silicon-1");
         assert!(recording.briefcase_path.is_empty());
-        let command: String = sqlx::query_scalar("SELECT command_enc FROM commands WHERE session_id = ?")
+        let command: String = sqlx::query_scalar("SELECT command_enc FROM commands WHERE session_id = $1")
             .bind(&profile_session.id)
             .fetch_one(&store.pool)
             .await
@@ -2487,7 +2593,7 @@ mod tests {
         assert_eq!(store.profile("org-1", &rotated, &profile.id).await.unwrap().owner_id, "silicon-2");
         assert_eq!(store.session("org-1", &rotated, &session.id).await.unwrap().initiator_id, "silicon-2");
         assert_eq!(
-            sqlx::query_scalar::<_, String>("SELECT actor_id FROM commands WHERE session_id = ?")
+            sqlx::query_scalar::<_, String>("SELECT actor_id FROM commands WHERE session_id = $1")
                 .bind(&profile_session.id)
                 .fetch_one(&store.pool)
                 .await
@@ -2500,7 +2606,7 @@ mod tests {
     /// local id has been reserved, and failed reservations never become usable.
     #[tokio::test]
     async fn profile_provisioning_is_two_phase_and_recoverable() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let reserved = store.reserve_profile("org-1", &owner, &profile_create(&[]), at(1, 10)).await.unwrap();
         assert_eq!(
@@ -2534,7 +2640,7 @@ mod tests {
     /// Test group: profile ACLs are the owner/principal/tag union and lists do not leak.
     #[tokio::test]
     async fn profile_access_is_normalized_and_scoped() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("si:owner-1");
         let profile = create_profile(&store, &owner, &["growth", "@c:carbon-1", "growth"], "acl").await;
         assert_eq!(profile.access.as_slice(), ["@si:owner-1", "growth", "@c:carbon-1"]);
@@ -2551,7 +2657,7 @@ mod tests {
     /// Test group: only mutable profile fields change and access replacement retains the owner.
     #[tokio::test]
     async fn profile_updates_preserve_immutable_identity() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &["growth"], "immutable").await;
         let update = ProfileUpdate { name: Some("Renamed".into()), access: Some(AccessList::new(["sales"]).unwrap()) };
@@ -2566,7 +2672,7 @@ mod tests {
     /// Test group: retirement is durable, keeps history, and blocks future sessions.
     #[tokio::test]
     async fn retired_profiles_remain_visible_but_unusable() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "retire").await;
         let retired = store
@@ -2585,7 +2691,7 @@ mod tests {
     /// Test group: concurrent reservations have one winner and return the active owner/TTL to the loser.
     #[tokio::test]
     async fn profile_session_reservation_is_atomic() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "race").await;
         let request_a = session_create(&profile.id);
@@ -2604,7 +2710,7 @@ mod tests {
     /// profile only after provider-stop finalization.
     #[tokio::test]
     async fn ttl_expiry_releases_profile() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "ttl").await;
         let request = SessionCreate::with_profile(&profile.id, "short", "expires", SessionTtl::Minutes15);
@@ -2639,7 +2745,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_stop_claim_must_still_own_the_ending_session_and_live_lease() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let request = SessionCreate::incognito("short", "claim validation", SessionTtl::Minutes15);
         let reserved = store.reserve_session("org-1", &owner, &request, at(2, 10)).await.unwrap();
@@ -2669,7 +2775,7 @@ mod tests {
 
     #[tokio::test]
     async fn unactivated_start_expiry_does_not_enqueue_a_missing_recording_source() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "unactivated-expiry").await;
         let request = session_create(&profile.id);
@@ -2688,7 +2794,7 @@ mod tests {
             RecordingStatus::Failed
         );
         let queued: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM outbox WHERE event_type = 'recording.store' AND payload_json LIKE ?",
+            "SELECT COUNT(*) FROM outbox WHERE event_type = 'recording.store' AND payload_json LIKE $1",
         )
         .bind(format!("%{}%", reserved.id))
         .fetch_one(&store.pool)
@@ -2700,7 +2806,7 @@ mod tests {
     /// Test group: incognito sessions have no profile/location/proxy counters and do not serialize one another.
     #[tokio::test]
     async fn incognito_sessions_are_profileless_and_parallel() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let request = SessionCreate::incognito("private", "captcha", SessionTtl::Minutes15);
         let first = store.reserve_session("org-1", &owner, &request, at(2, 10)).await.unwrap();
@@ -2716,7 +2822,7 @@ mod tests {
     /// Test group: provider activation decrypts only at the live-link boundary and failure releases the lock.
     #[tokio::test]
     async fn activation_and_failure_are_compare_and_swap_transitions() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "activate").await;
         let session = active_session(&store, &owner, &profile.id, "activate").await;
@@ -2741,7 +2847,7 @@ mod tests {
     /// `ending`, and only a confirmed finalization releases it.
     #[tokio::test]
     async fn provider_stop_is_two_phase_and_retryable() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "ending").await;
         let session = active_session(&store, &owner, &profile.id, "ending").await;
@@ -2765,16 +2871,29 @@ mod tests {
 
     #[tokio::test]
     async fn failed_activation_runtime_retains_profile_until_confirmed_stop_finalization() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "activation-recovery").await;
         let request = session_create(&profile.id);
         let reserved = store.reserve_session("org-1", &owner, &request, at(2, 10)).await.unwrap();
         let runtime = provider("activation-recovery");
         store
-            .retain_session_runtime("org-1", &reserved.id, &runtime, "local activation failed", &secrets())
+            .retain_session_runtime(
+                "org-1",
+                &reserved.id,
+                &runtime,
+                "local activation failed",
+                ("claim", at(2, 10) + ChronoDuration::minutes(5)),
+                &secrets(),
+            )
             .await
             .unwrap();
+        let meanwhile = at(2, 10) + ChronoDuration::minutes(4);
+        let taken = store
+            .claim_expired_sessions(meanwhile, meanwhile + ChronoDuration::minutes(2), 100, &secrets())
+            .await
+            .unwrap();
+        assert!(taken.is_empty(), "the start which failed is stopping it");
         assert!(matches!(
             store.reserve_session("org-1", &owner, &request, at(2, 11)).await,
             Err(StoreError::ProfileBusy { .. })
@@ -2819,7 +2938,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_activation_stop_without_url_queues_recording_resolution() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "activation-delayed-recording").await;
         let request = session_create(&profile.id);
@@ -2861,7 +2980,7 @@ mod tests {
     /// Test group: direct connection renewal requires the current profile ACL.
     #[tokio::test]
     async fn connection_renewal_rechecks_current_profile_access() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("si:owner-1");
         let runner = silicon("si:runner-1");
         let profile = create_profile(&store, &owner, &["@si:runner-1"], "command-auth").await;
@@ -2880,7 +2999,7 @@ mod tests {
             store.connection_runtime("org-1", &runner, &session.id, &secrets(), at(2, 10)).await,
             Err(StoreError::NotFound { kind: "session", .. })
         ));
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE session_id = ?")
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE session_id = $1")
             .bind(&session.id)
             .fetch_one(&store.pool)
             .await
@@ -2893,7 +3012,7 @@ mod tests {
     /// shared when the viewer does not own the recording.
     #[tokio::test]
     async fn recording_discovery_filters_metadata_actors_and_acl_shares() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("si:owner-1");
         let acl_viewer = silicon("si:acl-viewer");
         let runner = identity("c:carbon-1", IdentityKind::Carbon, &[]);
@@ -2948,7 +3067,7 @@ mod tests {
     /// Test group: recording finalization remains pending and trash metadata retains exactly 45 days.
     #[tokio::test]
     async fn recordings_are_pending_then_recoverably_trashed() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "recording").await;
         let session = active_session(&store, &owner, &profile.id, "recording").await;
@@ -2967,14 +3086,14 @@ mod tests {
         assert!(trashed.purge_at.is_none());
         store.trash_recording("org-1", &owner, &session.id, at(3, 11), &secrets()).await.unwrap();
         let trash_events: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM outbox WHERE id = ? AND event_type = 'recording.trash' AND done_at IS NULL",
+            "SELECT COUNT(*) FROM outbox WHERE id = $1 AND event_type = 'recording.trash' AND done_at IS NULL",
         )
         .bind(format!("recording.trash:{}", session.id))
         .fetch_one(&store.pool)
         .await
         .unwrap();
         assert_eq!(trash_events, 0);
-        let store_done_at: Option<String> = sqlx::query_scalar("SELECT done_at FROM outbox WHERE id = ?")
+        let store_done_at: Option<String> = sqlx::query_scalar("SELECT done_at FROM outbox WHERE id = $1")
             .bind(format!("recording.store:{}", session.id))
             .fetch_one(&store.pool)
             .await
@@ -2987,7 +3106,7 @@ mod tests {
     /// once the encrypted URL is present.
     #[tokio::test]
     async fn delayed_recording_source_is_durably_resolved() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "no-recording").await;
         let request = session_create(&profile.id);
@@ -3002,7 +3121,7 @@ mod tests {
         let queued = store.queue_recording_source_resolution("org-1", &reserved.id, 1_000, at(2, 11)).await.unwrap();
         store.finalize_end_session("org-1", &reserved.id, at(2, 11)).await.unwrap();
         assert_eq!(queued.status, RecordingStatus::Pending);
-        let store_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE id = ?")
+        let store_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE id = $1")
             .bind(format!("recording.store:{}", reserved.id))
             .fetch_one(&store.pool)
             .await
@@ -3045,19 +3164,19 @@ mod tests {
             store.complete_recording_source_resolution(&current, materialized, &secrets(), retry_at).await.unwrap()
         );
 
-        let encrypted: String = sqlx::query_scalar("SELECT provider_recording_url_enc FROM sessions WHERE id = ?")
+        let encrypted: String = sqlx::query_scalar("SELECT provider_recording_url_enc FROM sessions WHERE id = $1")
             .bind(&reserved.id)
             .fetch_one(&store.pool)
             .await
             .unwrap();
         assert!(!encrypted.contains("signature=secret"));
-        let resolution_done: Option<String> = sqlx::query_scalar("SELECT done_at FROM outbox WHERE id = ?")
+        let resolution_done: Option<String> = sqlx::query_scalar("SELECT done_at FROM outbox WHERE id = $1")
             .bind(format!("recording.resolve:{}", reserved.id))
             .fetch_one(&store.pool)
             .await
             .unwrap();
         assert!(resolution_done.is_some());
-        let storage_pending: Option<String> = sqlx::query_scalar("SELECT done_at FROM outbox WHERE id = ?")
+        let storage_pending: Option<String> = sqlx::query_scalar("SELECT done_at FROM outbox WHERE id = $1")
             .bind(format!("recording.store:{}", reserved.id))
             .fetch_one(&store.pool)
             .await
@@ -3072,7 +3191,7 @@ mod tests {
     /// Test group: usage is monotonic, distinguishes browser/proxy units, filters, and aggregates exact costs.
     #[tokio::test]
     async fn usage_reads_filters_and_aggregates() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("si:owner-1");
         let profile = create_profile(&store, &owner, &[], "usage").await;
         let session = active_session(&store, &owner, &profile.id, "usage").await;
@@ -3125,13 +3244,7 @@ mod tests {
     /// duration/traffic counters must never move backwards.
     #[tokio::test]
     async fn terminal_usage_accepts_refunds_and_ignores_stale_active_snapshots() {
-        let directory = tempfile::tempdir().unwrap();
-        let database_url = format!("sqlite://{}", directory.path().join("usage-race.db").display());
-        let store = Store::connect(&database_url).await.unwrap();
-        // WAL lets a second process commit the lifecycle/final-usage write
-        // while the deliberately paused active sampler retains its old read
-        // snapshot.
-        sqlx::query("PRAGMA journal_mode = WAL").execute(&store.pool).await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let profile = create_profile(&store, &owner, &[], "usage-refund").await;
         let session = active_session(&store, &owner, &profile.id, "usage-refund").await;
@@ -3156,14 +3269,13 @@ mod tests {
             ..active.clone()
         };
 
-        // Pause a sampler from an independent connection pool immediately
-        // after it observes `active`. This models another backend process
-        // whose provider GET began before the stop but finishes afterward.
-        let after_read = std::sync::Arc::new(tokio::sync::Notify::new());
+        // Pause a sampler in another copy of the server which has its answer from the provider, but has not
+        // written it yet. Its provider GET began before the stop and finishes afterward.
+        let before_write = std::sync::Arc::new(tokio::sync::Notify::new());
         let resume = std::sync::Arc::new(tokio::sync::Notify::new());
-        let mut stale_store = Store::connect(&database_url).await.unwrap();
+        let mut stale_store = store.second_copy().await;
         stale_store.usage_write_test_hook =
-            Some(UsageWriteTestHook { after_read: after_read.clone(), resume: resume.clone() });
+            Some(UsageWriteTestHook { before_write: before_write.clone(), resume: resume.clone() });
         let stale_active = UsageSample {
             browser_millis: 180_000,
             proxy_bytes_unclassified: Some(800_000),
@@ -3175,7 +3287,7 @@ mod tests {
         let stale_session_id = session.id.clone();
         let stale_task =
             tokio::spawn(async move { stale_store.record_usage("org-1", &stale_session_id, &stale_active).await });
-        tokio::time::timeout(Duration::from_secs(1), after_read.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), before_write.notified()).await.unwrap();
 
         store
             .begin_end_session("org-1", &owner, &session.id, &SessionEnd { note: "done".into() }, &secrets())
@@ -3188,14 +3300,8 @@ mod tests {
         assert_eq!(refunded.cost.proxy_unclassified.micros, 100_000);
 
         resume.notify_one();
-        match tokio::time::timeout(Duration::from_secs(1), stale_task).await.unwrap().unwrap() {
-            Ok(retained) => assert_eq!(retained, refunded),
-            // SQLite may reject upgrading the deliberately stale WAL snapshot.
-            // That is also safe: the active refresh path is best-effort and no
-            // final values were overwritten.
-            Err(StoreError::Database(_)) => {}
-            Err(error) => panic!("unexpected stale sampler failure: {error}"),
-        }
+        let retained = tokio::time::timeout(Duration::from_secs(5), stale_task).await.unwrap().unwrap().unwrap();
+        assert_eq!(retained, refunded);
         assert_eq!(store.usage("org-1", &owner, &session.id).await.unwrap(), refunded);
 
         store.finalize_end_session("org-1", &session.id, at(2, 13)).await.unwrap();
@@ -3206,7 +3312,7 @@ mod tests {
     /// unexpectedly meters an incognito session created with proxy disabled.
     #[tokio::test]
     async fn incognito_usage_preserves_unexpected_provider_proxy_measurements() {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let owner = silicon("owner-1");
         let request = SessionCreate::incognito("private", "research", SessionTtl::Minutes15);
         let reserved = store.reserve_session("org-1", &owner, &request, at(2, 10)).await.unwrap();
@@ -3243,12 +3349,12 @@ impl Store {
         duration_ms: u64,
         now: DateTime<Utc>,
     ) -> StoreResult<Recording> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE recordings SET status = 'pending', duration_ms = ?, size_bytes = COALESCE(size_bytes, 0) \
-             WHERE session_id = ? AND status IN ('recording', 'pending') \
+            "UPDATE recordings SET status = 'pending', duration_ms = $1, size_bytes = COALESCE(size_bytes, 0) \
+             WHERE session_id = $2 AND status IN ('recording', 'pending') \
              AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = recordings.session_id \
-             AND sessions.org_id = ? AND sessions.status IN ('ending', 'ended', 'expired', 'failed') \
+             AND sessions.org_id = $3 AND sessions.status IN ('ending', 'ended', 'expired', 'failed') \
              AND sessions.provider_session_id IS NOT NULL AND sessions.provider_recording_url_enc IS NULL)",
         )
         .bind(to_i64(duration_ms, "recording.duration_ms")?)
@@ -3268,9 +3374,9 @@ impl Store {
             + ChronoDuration::from_std(RECORDING_SOURCE_INITIAL_DELAY)
                 .map_err(|_| StoreError::Invalid("recording retry delay is too large".into()))?;
         sqlx::query(
-            "INSERT OR IGNORE INTO outbox \
+            "INSERT INTO outbox \
              (id, event_type, payload_json, attempts, next_attempt_at, created_at) \
-             VALUES (?, 'recording.resolve', ?, 0, ?, ?)",
+             VALUES ($1, 'recording.resolve', $2, 0, $3, $4) ON CONFLICT DO NOTHING",
         )
         .bind(format!("recording.resolve:{session_id}"))
         .bind(payload)
@@ -3297,17 +3403,17 @@ impl Store {
         if lease_until <= now {
             return Err(StoreError::Invalid("recording resolution lease must end in the future".into()));
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let rows = sqlx::query(
-            "UPDATE outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id IN ( \
+            "UPDATE outbox SET attempts = attempts + 1, next_attempt_at = $1 WHERE id = ANY(ARRAY( \
                SELECT o.id FROM outbox o \
                JOIN sessions s ON o.id = 'recording.resolve:' || s.id \
                JOIN recordings r ON r.session_id = s.id \
-               WHERE o.event_type = 'recording.resolve' AND o.done_at IS NULL AND o.next_attempt_at <= ? \
+               WHERE o.event_type = 'recording.resolve' AND o.done_at IS NULL AND o.next_attempt_at <= $2 \
                AND s.provider_session_id IS NOT NULL AND s.provider_recording_url_enc IS NULL \
                AND s.status IN ('ended', 'expired', 'failed') AND r.status IN ('recording', 'pending', 'failed') \
-               ORDER BY o.next_attempt_at, o.created_at, o.id LIMIT ? \
-             ) RETURNING id, attempts",
+               ORDER BY o.next_attempt_at, o.created_at, o.id LIMIT $3 FOR UPDATE OF o SKIP LOCKED \
+             )) RETURNING id, attempts",
         )
         .bind(timestamp(lease_until))
         .bind(timestamp(now))
@@ -3322,7 +3428,7 @@ impl Store {
                 .map_err(|_| corrupt("outbox", "recording resolution attempt is outside the supported range"))?;
             let details = sqlx::query(
                 "SELECT s.org_id, s.id AS session_id, s.provider_session_id \
-                 FROM sessions s WHERE ? = 'recording.resolve:' || s.id",
+                 FROM sessions s WHERE $1 = 'recording.resolve:' || s.id",
             )
             .bind(&event_id)
             .fetch_optional(&mut *transaction)
@@ -3350,15 +3456,17 @@ impl Store {
         claim: &RecordingSourceClaim,
         next_attempt_at: DateTime<Utc>,
     ) -> StoreResult<bool> {
-        let result = sqlx::query(
-            "UPDATE outbox SET next_attempt_at = ? WHERE id = ? AND event_type = 'recording.resolve' \
-             AND attempts = ? AND done_at IS NULL",
-        )
-        .bind(timestamp(next_attempt_at))
-        .bind(&claim.event_id)
-        .bind(i64::from(claim.attempt))
-        .execute(&self.pool)
-        .await?;
+        let result = self
+            .write(
+                sqlx::query(
+                    "UPDATE outbox SET next_attempt_at = $1 WHERE id = $2 AND event_type = 'recording.resolve' \
+             AND attempts = $3 AND done_at IS NULL",
+                )
+                .bind(timestamp(next_attempt_at))
+                .bind(&claim.event_id)
+                .bind(i64::from(claim.attempt)),
+            )
+            .await?;
         Ok(result.rows_affected() != 0)
     }
 
@@ -3378,10 +3486,10 @@ impl Store {
                 recording_url,
             )
             .map_err(StoreError::Crypto)?;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let owned = sqlx::query(
-            "UPDATE outbox SET done_at = ? WHERE id = ? AND event_type = 'recording.resolve' \
-             AND attempts = ? AND done_at IS NULL",
+            "UPDATE outbox SET done_at = $1 WHERE id = $2 AND event_type = 'recording.resolve' \
+             AND attempts = $3 AND done_at IS NULL",
         )
         .bind(timestamp(now))
         .bind(&claim.event_id)
@@ -3395,7 +3503,7 @@ impl Store {
 
         let status: String = sqlx::query_scalar(
             "SELECT r.status FROM recordings r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.org_id = ? AND s.id = ? AND s.provider_session_id = ? \
+             WHERE s.org_id = $1 AND s.id = $2 AND s.provider_session_id = $3 \
              AND s.status IN ('ended', 'expired', 'failed')",
         )
         .bind(&claim.org_id)
@@ -3409,11 +3517,11 @@ impl Store {
             return Ok(false);
         }
         if !matches!(status.as_str(), "recording" | "pending" | "failed") {
-            return Err(corrupt("recording", format!("cannot resolve recording in {status} state")));
+            return Err(corrupt("recording", "a recording in this recordings.status cannot be resolved"));
         }
         sqlx::query(
-            "UPDATE sessions SET provider_recording_url_enc = ? \
-             WHERE org_id = ? AND id = ? AND provider_session_id = ? AND provider_recording_url_enc IS NULL",
+            "UPDATE sessions SET provider_recording_url_enc = $1 \
+             WHERE org_id = $2 AND id = $3 AND provider_session_id = $4 AND provider_recording_url_enc IS NULL",
         )
         .bind(encrypted)
         .bind(&claim.org_id)
@@ -3422,7 +3530,7 @@ impl Store {
         .execute(&mut *transaction)
         .await?;
         sqlx::query(
-            "UPDATE recordings SET status = 'pending' WHERE session_id = ? AND status IN ('recording', 'pending')",
+            "UPDATE recordings SET status = 'pending' WHERE session_id = $1 AND status IN ('recording', 'pending')",
         )
         .bind(&claim.session_id)
         .execute(&mut *transaction)
@@ -3433,9 +3541,9 @@ impl Store {
         }))
         .map_err(corrupt_json)?;
         sqlx::query(
-            "INSERT OR IGNORE INTO outbox \
+            "INSERT INTO outbox \
              (id, event_type, payload_json, attempts, next_attempt_at, created_at) \
-             VALUES (?, 'recording.store', ?, 0, ?, ?)",
+             VALUES ($1, 'recording.store', $2, 0, $3, $4) ON CONFLICT DO NOTHING",
         )
         .bind(format!("recording.store:{}", claim.session_id))
         .bind(payload)
@@ -3454,10 +3562,10 @@ impl Store {
         claim: &RecordingSourceClaim,
         now: DateTime<Utc>,
     ) -> StoreResult<bool> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let owned = sqlx::query(
-            "UPDATE outbox SET done_at = ? WHERE id = ? AND event_type = 'recording.resolve' \
-             AND attempts = ? AND done_at IS NULL",
+            "UPDATE outbox SET done_at = $1 WHERE id = $2 AND event_type = 'recording.resolve' \
+             AND attempts = $3 AND done_at IS NULL",
         )
         .bind(timestamp(now))
         .bind(&claim.event_id)
@@ -3470,9 +3578,9 @@ impl Store {
         }
         sqlx::query(
             "UPDATE recordings SET status = 'failed', size_bytes = COALESCE(size_bytes, 0) \
-             WHERE session_id = ? AND status IN ('recording', 'pending') \
+             WHERE session_id = $1 AND status IN ('recording', 'pending') \
              AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = recordings.session_id \
-             AND sessions.org_id = ? AND sessions.provider_session_id = ? \
+             AND sessions.org_id = $2 AND sessions.provider_session_id = $3 \
              AND sessions.status IN ('ended', 'expired', 'failed'))",
         )
         .bind(&claim.session_id)
@@ -3491,12 +3599,12 @@ impl Store {
         duration_ms: u64,
         size_bytes: u64,
     ) -> StoreResult<Recording> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE recordings SET status = 'pending', duration_ms = ?, size_bytes = ? \
-             WHERE session_id = ? AND status IN ('recording', 'pending') \
+            "UPDATE recordings SET status = 'pending', duration_ms = $1, size_bytes = $2 \
+             WHERE session_id = $3 AND status IN ('recording', 'pending') \
              AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = recordings.session_id \
-             AND sessions.org_id = ? AND sessions.status IN ('ending', 'ended', 'expired', 'failed') \
+             AND sessions.org_id = $4 AND sessions.status IN ('ending', 'ended', 'expired', 'failed') \
              AND sessions.provider_recording_url_enc IS NOT NULL)",
         )
         .bind(to_i64(duration_ms, "recording.duration_ms")?)
@@ -3514,9 +3622,9 @@ impl Store {
         }))
         .map_err(corrupt_json)?;
         sqlx::query(
-            "INSERT OR IGNORE INTO outbox \
+            "INSERT INTO outbox \
              (id, event_type, payload_json, attempts, next_attempt_at, created_at) \
-             VALUES (?, 'recording.store', ?, 0, ?, ?)",
+             VALUES ($1, 'recording.store', $2, 0, $3, $4) ON CONFLICT DO NOTHING",
         )
         .bind(format!("recording.store:{session_id}"))
         .bind(payload)
@@ -3536,12 +3644,12 @@ impl Store {
         session_id: &str,
         duration_ms: u64,
     ) -> StoreResult<Recording> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE recordings SET status = 'failed', duration_ms = ?, size_bytes = COALESCE(size_bytes, 0) \
-             WHERE session_id = ? AND status IN ('recording', 'pending') \
+            "UPDATE recordings SET status = 'failed', duration_ms = $1, size_bytes = COALESCE(size_bytes, 0) \
+             WHERE session_id = $2 AND status IN ('recording', 'pending') \
              AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = recordings.session_id \
-             AND sessions.org_id = ? AND sessions.status IN ('ending', 'ended', 'expired', 'failed'))",
+             AND sessions.org_id = $3 AND sessions.status IN ('ending', 'ended', 'expired', 'failed'))",
         )
         .bind(to_i64(duration_ms, "recording.duration_ms")?)
         .bind(session_id)
@@ -3551,12 +3659,12 @@ impl Store {
         if result.rows_affected() == 0 {
             return Err(not_found("recording", session_id));
         }
-        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, ?) WHERE id = ?")
+        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, $1) WHERE id = $2")
             .bind(timestamp(Utc::now()))
             .bind(format!("recording.store:{session_id}"))
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, ?) WHERE id = ?")
+        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, $1) WHERE id = $2")
             .bind(timestamp(Utc::now()))
             .bind(format!("recording.resolve:{session_id}"))
             .execute(&mut *transaction)
@@ -3579,11 +3687,13 @@ impl Store {
         let encrypted = secrets
             .seal_for(&session_secret_context(org_id, session_id, "provider-recording-url"), recording_url)
             .map_err(StoreError::Crypto)?;
-        let result = sqlx::query("UPDATE sessions SET provider_recording_url_enc = ? WHERE org_id = ? AND id = ?")
-            .bind(encrypted)
-            .bind(org_id)
-            .bind(session_id)
-            .execute(&self.pool)
+        let result = self
+            .write(
+                sqlx::query("UPDATE sessions SET provider_recording_url_enc = $1 WHERE org_id = $2 AND id = $3")
+                    .bind(encrypted)
+                    .bind(org_id)
+                    .bind(session_id),
+            )
             .await?;
         if result.rows_affected() == 0 {
             return Err(not_found("session", session_id));
@@ -3651,11 +3761,15 @@ impl Store {
         now: DateTime<Utc>,
         secrets: &SecretBox,
     ) -> StoreResult<Recording> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.visible_session(org_id, actor, session_id).await.map_err(|error| match error {
+            StoreError::NotFound { id, .. } => StoreError::NotFound { kind: "recording", id },
+            other => other,
+        })?;
+        let mut transaction = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT r.owner_id, r.status AS recording_status, s.status AS session_status \
              FROM recordings r JOIN sessions s ON s.id = r.session_id \
-             WHERE s.org_id = ? AND r.session_id = ?",
+             WHERE s.org_id = $1 AND r.session_id = $2",
         )
         .bind(org_id)
         .bind(session_id)
@@ -3675,9 +3789,9 @@ impl Store {
             return Err(StoreError::SessionState { session_id: session_id.into(), status: recording_status });
         }
         sqlx::query(
-            "UPDATE recordings SET status = 'trashed', trashed_at = COALESCE(trashed_at, ?), \
+            "UPDATE recordings SET status = 'trashed', trashed_at = COALESCE(trashed_at, $1), \
              purge_after = CASE WHEN stored_at IS NULL THEN NULL ELSE purge_after END \
-             WHERE session_id = ? AND status <> 'trashed'",
+             WHERE session_id = $2 AND status <> 'trashed'",
         )
         .bind(timestamp(now))
         .bind(session_id)
@@ -3685,21 +3799,23 @@ impl Store {
         .await?;
         // This only hides it. The archive charges for its whole term either way, and
         // deletes the video at the end of it.
-        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, ?) WHERE id = ?")
+        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, $1) WHERE id = $2")
             .bind(timestamp(now))
             .bind(format!("recording.store:{session_id}"))
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, ?) WHERE id = ?")
+        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, $1) WHERE id = $2")
             .bind(timestamp(now))
             .bind(format!("recording.resolve:{session_id}"))
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, ?) WHERE id = ? AND event_type = 'recording.trash'")
-            .bind(timestamp(now))
-            .bind(format!("recording.trash:{session_id}"))
-            .execute(&mut *transaction)
-            .await?;
+        sqlx::query(
+            "UPDATE outbox SET done_at = COALESCE(done_at, $1) WHERE id = $2 AND event_type = 'recording.trash'",
+        )
+        .bind(timestamp(now))
+        .bind(format!("recording.trash:{session_id}"))
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         self.recording_unchecked(org_id, session_id, Some(secrets)).await
     }
@@ -3712,22 +3828,18 @@ impl Store {
     ) -> StoreResult<Recording> {
         let row = sqlx::query(
             "SELECT r.*, s.profile_id, s.name, s.description, s.started_at, s.provider_recording_url_enc FROM recordings r \
-             JOIN sessions s ON s.id = r.session_id WHERE s.org_id = ? AND r.session_id = ?",
+             JOIN sessions s ON s.id = r.session_id WHERE s.org_id = $1 AND r.session_id = $2",
         )
         .bind(org_id)
         .bind(session_id)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| not_found("recording", session_id))?;
-        let participant_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT actor_id FROM session_participants WHERE session_id = ? ORDER BY first_seen_at, actor_id",
-        )
-        .bind(session_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let participant_ids: Vec<String> =
+            sqlx::query_scalar(PARTICIPANTS).bind(session_id).fetch_all(&self.pool).await?;
         let profile_id: Option<String> = row.try_get("profile_id")?;
         let status: String = row.try_get("status")?;
-        let link = if status == "trashed" {
+        let link = if status == "trashed" || self.practice {
             None
         } else {
             row.try_get::<Option<String>, _>("briefcase_url_enc")?
@@ -3739,7 +3851,11 @@ impl Store {
                 })
                 .transpose()?
         };
-        let native_link = if !self.stored_recordings && org_id == "browser" && status != "trashed" && secrets.is_some()
+        let native_link = if !self.stored_recordings
+            && !self.practice
+            && org_id == "browser"
+            && status != "trashed"
+            && secrets.is_some()
         {
             row.try_get::<Option<String>, _>("provider_recording_url_enc")?
                 .map(|encrypted| {
@@ -3777,7 +3893,7 @@ impl Store {
         let delivery_error: Option<String> = if status == "trashed" {
             None
         } else {
-            sqlx::query_scalar("SELECT last_error FROM recording_artifacts WHERE session_id = ? AND kind = 'video' AND last_error IS NOT NULL ORDER BY CASE state WHEN 'failed' THEN 0 ELSE 1 END, kind LIMIT 1")
+            sqlx::query_scalar("SELECT last_error FROM recording_artifacts WHERE session_id = $1 AND kind = 'video' AND last_error IS NOT NULL ORDER BY CASE state WHEN 'failed' THEN 0 ELSE 1 END, kind LIMIT 1")
                 .bind(session_id).fetch_optional(&self.pool).await?.flatten()
         };
         Ok(Recording {
@@ -3808,7 +3924,7 @@ impl Store {
                 "available" => RecordingStatus::Available,
                 "trashed" => RecordingStatus::Trashed,
                 "failed" => RecordingStatus::Failed,
-                value => return Err(corrupt("recording", format!("unknown status {value}"))),
+                _ => return Err(corrupt("recording", "unknown value in recordings.status")),
             },
             created_at: parse_timestamp(row.try_get("started_at")?, "recording.created_at")?,
             trashed_at: optional_timestamp(row.try_get::<Option<&str>, _>("trashed_at")?, "recording.trashed_at")?,
@@ -3855,11 +3971,18 @@ impl Store {
         parse_cost_micros(&sample.proxy_cost)?;
         validate_currency(&sample.currency)?;
 
-        let mut transaction = self.pool.begin().await?;
+        #[cfg(test)]
+        if !terminal && let Some(hook) = &self.usage_write_test_hook {
+            hook.before_write.notify_one();
+            hook.resume.notified().await;
+        }
+        // The provider answered before this point, and the session may have ended since then. Nothing can
+        // change it any more once this transaction has the write lock.
+        let mut transaction = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT s.profile_id, s.status, u.browser_millis, u.proxy_bytes_in, u.proxy_bytes_out, u.proxy_bytes_unclassified, \
              u.browser_cost, u.proxy_cost, u.currency \
-             FROM sessions s JOIN usage u ON u.session_id = s.id WHERE s.org_id = ? AND s.id = ?",
+             FROM sessions s JOIN usage u ON u.session_id = s.id WHERE s.org_id = $1 AND s.id = $2",
         )
         .bind(org_id)
         .bind(session_id)
@@ -3867,11 +3990,6 @@ impl Store {
         .await?
         .ok_or_else(|| not_found("usage", session_id))?;
         let session_status: String = row.try_get("status")?;
-        #[cfg(test)]
-        if !terminal && let Some(hook) = &self.usage_write_test_hook {
-            hook.after_read.notify_one();
-            hook.resume.notified().await;
-        }
         if terminal {
             if matches!(session_status.as_str(), "ended" | "expired" | "failed") {
                 transaction.rollback().await?;
@@ -3919,12 +4037,12 @@ impl Store {
             monotonic_terminal_counter(proxy_bytes_unclassified, current_unclassified, terminal);
         let (allowed_status_a, allowed_status_b) = if terminal { ("starting", "ending") } else { ("active", "active") };
         let result = sqlx::query(
-            "UPDATE usage SET browser_millis = ?, proxy_bytes_in = COALESCE(?, proxy_bytes_in), \
-             proxy_bytes_out = COALESCE(?, proxy_bytes_out), \
-             proxy_bytes_unclassified = COALESCE(?, proxy_bytes_unclassified), \
-             browser_cost = ?, proxy_cost = ?, currency = ?, sampled_at = ? \
-             WHERE session_id = ? AND EXISTS ( \
-               SELECT 1 FROM sessions s WHERE s.id = usage.session_id AND s.org_id = ? AND s.status IN (?, ?) \
+            "UPDATE usage SET browser_millis = $1, proxy_bytes_in = COALESCE($2, proxy_bytes_in), \
+             proxy_bytes_out = COALESCE($3, proxy_bytes_out), \
+             proxy_bytes_unclassified = COALESCE($4, proxy_bytes_unclassified), \
+             browser_cost = $5, proxy_cost = $6, currency = $7, sampled_at = $8 \
+             WHERE session_id = $9 AND EXISTS ( \
+               SELECT 1 FROM sessions s WHERE s.id = usage.session_id AND s.org_id = $10 AND s.status IN ($11, $12) \
              )",
         )
         .bind(browser_millis)
@@ -3943,11 +4061,12 @@ impl Store {
         .await?;
         if result.rows_affected() == 0 {
             transaction.rollback().await?;
-            let status: Option<String> = sqlx::query_scalar("SELECT status FROM sessions WHERE org_id = ? AND id = ?")
-                .bind(org_id)
-                .bind(session_id)
-                .fetch_optional(&self.pool)
-                .await?;
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM sessions WHERE org_id = $1 AND id = $2")
+                    .bind(org_id)
+                    .bind(session_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
             return match status.as_deref() {
                 Some(status) if !terminal || matches!(status, "ended" | "expired" | "failed") => {
                     self.usage_unchecked(session_id).await
@@ -3998,18 +4117,13 @@ impl Store {
 
     async fn usage_unchecked(&self, session_id: &str) -> StoreResult<Usage> {
         let row = sqlx::query(
-            "SELECT u.*, s.started_at FROM usage u JOIN sessions s ON s.id = u.session_id WHERE u.session_id = ?",
+            "SELECT u.*, s.started_at FROM usage u JOIN sessions s ON s.id = u.session_id WHERE u.session_id = $1",
         )
         .bind(session_id)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| not_found("usage", session_id))?;
-        let principal_ids = sqlx::query_scalar(
-            "SELECT DISTINCT actor_id FROM session_participants WHERE session_id = ? ORDER BY first_seen_at, actor_id",
-        )
-        .bind(session_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let principal_ids = sqlx::query_scalar(PARTICIPANTS).bind(session_id).fetch_all(&self.pool).await?;
         map_usage(&row, principal_ids)
     }
 }

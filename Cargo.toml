@@ -5,6 +5,7 @@ members = [
     "crates/client",
     "crates/cli",
     "crates/backend",
+    "crates/move-data",
 ]
 exclude = ["target/controller-source/cli"]
 

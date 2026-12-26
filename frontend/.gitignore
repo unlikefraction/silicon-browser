@@ -1,5 +1,10 @@
 .next/
 out/
+# Written by publish-docs.mjs
+public/docs/
+public/llms.txt
+public/robots.txt
+public/sitemap.xml
 .vercel/
 node_modules/
 *.tsbuildinfo

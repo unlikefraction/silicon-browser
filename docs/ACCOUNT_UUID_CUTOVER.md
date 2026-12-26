@@ -1,5 +1,8 @@
 # Existing Accounts UUID cutover
 
+The command `--migrate-account-uuids` is part of the server up to Browser 3.2.0, which
+kept its records in SQLite. Later servers use Postgres and have no such command.
+
 The production cutover below was completed on October 10, 2026. Browser 3.0.0
 retains historical database rows for recovery, but removes command reporting,
 command-log APIs and exports. New CLI versions discard queued legacy reports.
@@ -14,7 +17,7 @@ apply a local test map or infer identity from a public handle.
 
 Build the native backend from the reviewed commit with `backend-release.yml`.
 It produces an optimized ARM64 GNU/Linux binary with a glibc 2.34 baseline,
-`SHA256SUMS`, and `SOURCE_REVISION`. Build the frontend (`frontend/out`) from the same commit;
+`SHA256SUMS`, and `SOURCE_REVISION`. Build the frontend from the same commit;
 both Rust and frontend validators must accept canonical hyphenated UUIDs.
 The additive 0015 schema can be installed before cutover: the retirement fence
 only activates once the offline migration commits.

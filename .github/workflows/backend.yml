@@ -1,0 +1,134 @@
+# All backend checks: the Rust tests, then the image with every API call, restarts, `migrate` and `move-data`.
+# On main the shared deploy workflow follows. It deploys nothing until the variable SILICON_DEPLOYS is on.
+name: Backend
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main, next/pods]
+
+permissions: {}
+
+# A newer push replaces a running check, but never a running deploy. A push and a pull request of the same branch
+# must not share a group: the pull request of next/pods tests nothing itself, and would stop the push that does.
+concurrency:
+  group: backend-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  changes:
+    name: What changed
+    if: ${{ github.head_ref != 'next/pods' || github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      backend: ${{ steps.look.outputs.backend }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+      - id: look
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          backend=true
+          if [ "$GITHUB_REF" != refs/heads/next/pods ] && changed=$(git diff --name-only "$BEFORE...HEAD") &&
+            ! grep -qvE '\.md$|^docs/.*\.html$|^frontend/|^crates/(cli|client)/|^scripts/' <<<"$changed"; then
+            backend=false
+          fi
+          echo "backend=$backend" | tee -a "$GITHUB_OUTPUT"
+
+  rust:
+    name: Rust tests
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.101.0
+        with:
+          toolchain: 1.101.0
+          components: clippy,rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Tests
+        env:
+          SB_TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+        run: cargo test --workspace --all-targets --locked --no-fail-fast 2>&1 | tee tests.txt
+      - name: Lints
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings 2>&1 | tee lints.txt
+      - name: Documentation
+        if: success() || failure()
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo doc --workspace --no-deps --locked --keep-going 2>&1 | tee docs.txt
+      - name: What failed
+        if: failure()
+        run: |
+          { cat tests.txt lints.txt docs.txt 2>/dev/null || true; } | sed 's/\x1b\[[0-9;]*m//g' |
+            { grep -E -A7 '^error|panicked at|^test .* FAILED' || true; } | python3 deploy/pods/annotate.py error
+
+  images:
+    name: Backend image and tests
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' && github.ref != 'refs/heads/main' }}
+    permissions:
+      contents: read
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/check.yml@main
+
+  deploy:
+    name: Deploy
+    needs: [changes, rust]
+    if: ${{ needs.changes.outputs.backend == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    concurrency:
+      group: backend-deploy
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      statuses: read
+    uses: teamofsilicons/silicon-infrastructure/.github/workflows/deploy.yml@main
+    secrets:
+      aws_account: ${{ secrets.SILICON_AWS_ACCOUNT }}
+
+  # The one result to require for a pull request. It must not say "passed" for next/pods, where the push is tested.
+  passed:
+    name: Backend checks
+    needs: [changes, rust, images]
+    if: ${{ always() && github.event_name == 'pull_request' && needs.changes.result != 'skipped' }}
+    permissions: {}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1

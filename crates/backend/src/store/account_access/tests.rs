@@ -42,7 +42,7 @@ async fn denied(store: &Store, org: &str, profile: &Profile, viewer: &Identity) 
 
 #[tokio::test]
 async fn pending_grants_require_verified_binding_not_labels_display_names_or_aliases() {
-    let store = Store::in_memory().await.unwrap();
+    let store = Store::for_test().await;
     store.remember_account("browser", OWNER, "c:owner", IdentityKind::Carbon, now()).await.unwrap();
     let shared = profile(&store, "browser", "pending", &["@c:future"]).await;
     assert_eq!(
@@ -72,7 +72,16 @@ async fn pending_grants_require_verified_binding_not_labels_display_names_or_ali
     assert_eq!(granted.owner_id, shared.owner_id);
     assert_eq!(granted.fingerprint, shared.fingerprint);
     assert!(!store.has_pending_access("browser", "c:future").await.unwrap());
-    let before: i64 = sqlx::query_scalar("SELECT total_changes()").fetch_one(store.pool()).await.unwrap();
+    // Postgres writes a new version of a row for each change, even one which changes nothing.
+    let versions = || {
+        sqlx::query_scalar::<_, Vec<String>>(
+            "SELECT ARRAY(SELECT 'p' || ctid::text || xmin::text FROM profiles ORDER BY id) \
+             || ARRAY(SELECT 'l' || ctid::text || xmin::text FROM accounts_handle_labels ORDER BY ctid)",
+        )
+        .fetch_one(store.pool())
+    };
+    let before = versions().await.unwrap();
+    assert!(before.len() >= 2);
     store
         .remember_account("browser", TARGET, "c:future", IdentityKind::Carbon, now() + ChronoDuration::hours(1))
         .await
@@ -81,14 +90,13 @@ async fn pending_grants_require_verified_binding_not_labels_display_names_or_ali
         store.resolve_pending_access("browser", TARGET, "c:future", IdentityKind::Carbon, now()).await.unwrap(),
         0
     );
-    let after: i64 = sqlx::query_scalar("SELECT total_changes()").fetch_one(store.pool()).await.unwrap();
-    assert_eq!(before, after, "stable labels and resolved grants must not rewrite rows");
+    assert_eq!(before, versions().await.unwrap(), "stable labels and resolved grants must not rewrite rows");
     store.ensure_accounts_database().await.unwrap();
 }
 
 #[tokio::test]
 async fn handle_rename_and_reuse_never_transfer_a_bound_uuid_grant() {
-    let store = Store::in_memory().await.unwrap();
+    let store = Store::for_test().await;
     let shared = profile(&store, "browser", "reuse", &["@si:future"]).await;
     store.resolve_pending_access("browser", TARGET, "si:future", IdentityKind::Silicon, now()).await.unwrap();
     store.remember_account("browser", TARGET, "si:renamed", IdentityKind::Silicon, now()).await.unwrap();
@@ -121,7 +129,7 @@ async fn handle_rename_and_reuse_never_transfer_a_bound_uuid_grant() {
 
 #[tokio::test]
 async fn binding_is_kind_and_partition_scoped_and_removed_shares_stay_removed() {
-    let store = Store::in_memory().await.unwrap();
+    let store = Store::for_test().await;
     let local = profile(&store, "browser", "local", &["@c:future", "@si:future"]).await;
     let isolated = profile(&store, "other-partition", "isolated", &["@c:future"]).await;
     assert_eq!(
@@ -155,13 +163,11 @@ async fn binding_is_kind_and_partition_scoped_and_removed_shares_stay_removed() 
 
 #[tokio::test]
 async fn pending_and_active_metadata_persist_across_restart_without_legacy_projection() {
-    let directory = tempfile::tempdir().unwrap();
-    let url = format!("sqlite://{}?mode=rwc", directory.path().join("accounts.db").display());
-    let store = Store::connect(&url).await.unwrap();
+    let store = Store::for_test().await;
     let shared = profile(&store, "browser", "persistent", &["@si:future", &format!("@{OTHER}")]).await;
     assert_eq!(shared.access_grants[2], AccessGrant { selector: format!("@{OTHER}"), id: None, pending: false });
     store.remember_account("browser", OTHER, "c:existing", IdentityKind::Carbon, now()).await.unwrap();
-    let writer = store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let writer = store.begin_write().await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(1),
         store.remember_account("browser", OTHER, "c:existing", IdentityKind::Carbon, now() + ChronoDuration::hours(1)),
@@ -170,15 +176,17 @@ async fn pending_and_active_metadata_persist_across_restart_without_legacy_proje
     .expect("unchanged labels must not wait for a database write lock")
     .unwrap();
     writer.rollback().await.unwrap();
+    let restarted = store.second_copy().await;
     store.pool.close().await;
-    Store::preflight_accounts_database(&url).await.unwrap();
-    let store = Store::connect(&url).await.unwrap();
+    let store = restarted;
+    store.ensure_accounts_database().await.unwrap();
     let restored = store.profile("browser", &owner(), &shared.id).await.unwrap();
     assert_eq!(restored.access_grants[2].id.as_deref(), Some("c:existing"));
     assert!(restored.access_grants[1].pending);
     store.resolve_pending_access("browser", TARGET, "si:future", IdentityKind::Silicon, now()).await.unwrap();
+    let restarted = store.second_copy().await;
     store.pool.close().await;
-    let store = Store::connect(&url).await.unwrap();
+    let store = restarted;
     assert!(store.profile("browser", &actor(TARGET, "si:future", IdentityKind::Silicon), &shared.id).await.is_ok());
     assert!(!store.has_pending_access("browser", "si:future").await.unwrap());
     assert_eq!(
@@ -190,11 +198,11 @@ async fn pending_and_active_metadata_persist_across_restart_without_legacy_proje
 
 #[tokio::test]
 async fn failed_claim_rolls_back_labels_and_binding_deduplicates_without_changing_owner() {
-    let store = Store::in_memory().await.unwrap();
+    let store = Store::for_test().await;
     let broken = profile(&store, "browser", "broken", &["@c:future"]).await;
     store.remember_account("browser", TARGET, "c:previous", IdentityKind::Carbon, now()).await.unwrap();
     store.remember_account("browser", OTHER, "c:future", IdentityKind::Carbon, now()).await.unwrap();
-    sqlx::query("UPDATE profiles SET access_json='[\"@c:future\",42]' WHERE id=?")
+    sqlx::query("UPDATE profiles SET access_json='[\"@c:future\",42]' WHERE id=$1")
         .bind(&broken.id)
         .execute(store.pool())
         .await
@@ -207,7 +215,7 @@ async fn failed_claim_rolls_back_labels_and_binding_deduplicates_without_changin
             .unwrap();
     assert!(labels.contains(&(TARGET.into(), "c:previous".into())));
     assert!(labels.contains(&(OTHER.into(), "c:future".into())));
-    sqlx::query("DELETE FROM profiles WHERE id=?").bind(&broken.id).execute(store.pool()).await.unwrap();
+    sqlx::query("DELETE FROM profiles WHERE id=$1").bind(&broken.id).execute(store.pool()).await.unwrap();
     let shared = profile(&store, "browser", "dedup", &[&format!("@{TARGET}"), "@c:future"]).await;
     store.resolve_pending_access("browser", TARGET, "c:future", IdentityKind::Carbon, now()).await.unwrap();
     let shared = store.profile("browser", &owner(), &shared.id).await.unwrap();
@@ -217,7 +225,7 @@ async fn failed_claim_rolls_back_labels_and_binding_deduplicates_without_changin
 
 #[tokio::test]
 async fn synthetic_handle_owners_are_not_pending_and_are_never_rekeyed() {
-    let store = Store::in_memory().await.unwrap();
+    let store = Store::for_test().await;
     let legacy = actor("si:legacy", "si:legacy", IdentityKind::Silicon);
     let shared = store
         .create_profile(

@@ -151,6 +151,37 @@ pub trait BrowserProvider: Send + Sync {
     async fn find_browser_by_session_id(&self, session_id: &str) -> ProviderResult<Option<ProviderBrowserSession>>;
 }
 
+/// What a practice copy has instead of browsers. It cannot reach anything.
+pub struct PracticeBrowser;
+
+#[async_trait]
+impl BrowserProvider for PracticeBrowser {
+    async fn account_limits(&self) -> ProviderResult<ProviderAccountLimits> {
+        Err(ProviderError::Practice)
+    }
+    async fn create_profile(&self, _: CreateBrowserProfile) -> ProviderResult<ProviderProfile> {
+        Err(ProviderError::Practice)
+    }
+    async fn update_profile(&self, _: &str, _: UpdateBrowserProfile) -> ProviderResult<ProviderProfile> {
+        Err(ProviderError::Practice)
+    }
+    async fn start_browser(&self, _: StartBrowser) -> ProviderResult<ProviderBrowserSession> {
+        Err(ProviderError::Practice)
+    }
+    async fn get_browser(&self, _: &str) -> ProviderResult<ProviderBrowserSession> {
+        Err(ProviderError::Practice)
+    }
+    async fn stop_browser(&self, _: &str) -> ProviderResult<ProviderBrowserSession> {
+        Err(ProviderError::Practice)
+    }
+    async fn find_profile_by_user_id(&self, _: &str) -> ProviderResult<Option<ProviderProfile>> {
+        Err(ProviderError::Practice)
+    }
+    async fn find_browser_by_session_id(&self, _: &str) -> ProviderResult<Option<ProviderBrowserSession>> {
+        Err(ProviderError::Practice)
+    }
+}
+
 /// Browser Use's direct-browser v3 API. Its API key never leaves this adapter.
 #[derive(Clone)]
 pub struct BrowserUseV3 {
@@ -165,9 +196,12 @@ impl std::fmt::Debug for BrowserUseV3 {
     }
 }
 
+/// Where Browser Use answers, unless `BROWSER_USE_API_URL` says otherwise.
+pub const BROWSER_USE_API_URL: &str = "https://api.browser-use.com";
+
 impl BrowserUseV3 {
     pub fn new(api_key: impl AsRef<str>) -> ProviderResult<Self> {
-        Self::with_base_url(api_key, "https://api.browser-use.com")
+        Self::with_base_url(api_key, BROWSER_USE_API_URL)
     }
 
     /// Alternate endpoint for a compatible deployment or a local contract test.

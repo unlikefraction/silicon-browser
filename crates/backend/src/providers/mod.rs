@@ -12,8 +12,8 @@ mod search;
 pub(crate) mod test_http;
 
 pub use browser::{
-    BrowserProvider, BrowserUseV3, CreateBrowserProfile, ProviderAccountLimits, ProviderBrowserSession,
-    ProviderProfile, StartBrowser, UpdateBrowserProfile,
+    BROWSER_USE_API_URL, BrowserProvider, BrowserUseV3, CreateBrowserProfile, PracticeBrowser, ProviderAccountLimits,
+    ProviderBrowserSession, ProviderProfile, StartBrowser, UpdateBrowserProfile,
 };
 pub use error::{ProviderError, ProviderResult};
 pub use pool::{
@@ -24,7 +24,8 @@ pub use proxy::{
     BROWSER_USE_PROXY_LOCATIONS, BROWSER_USE_PROXY_SCHEMA_SNAPSHOT, ProviderProxyLocation, is_proxy_location,
     proxy_locations,
 };
+pub(crate) use search::FetchResultBudget;
 pub use search::{
     FetchFormat, FetchItem, FetchRequest, FetchResponse, FetchStatus, SearchProvider, SearchRequest, SearchResponse,
-    SearchResult, SearchType, TinyFish,
+    SearchResult, SearchType, TINYFISH_FETCH_URL, TINYFISH_SEARCH_URL, TinyFish,
 };

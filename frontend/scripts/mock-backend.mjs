@@ -85,7 +85,7 @@ export function createBackend(origin, { data = {}, failLimits = false } = {}) {
       if (typeof value !== 'string') throw new HttpError(400, 'Invalid access selector.');
       const id = value.trim().replace(/^@/, '');
       if (/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id)) return `@${id}`;
-      if (!/^(?:c|si):[a-z0-9_-]{3,30}$/.test(id)) throw new HttpError(400, 'Invalid Carbon or Silicon ID.');
+      if (!/^(?:c|si):[a-z0-9_-]{3,30}(?:\.[a-z0-9_-]{3,30})?$/.test(id)) throw new HttpError(400, 'Invalid Carbon or Silicon ID.');
       return `@${db.accounts.find(account => account.id === id)?.uuid ?? id}`;
     })])];
   };

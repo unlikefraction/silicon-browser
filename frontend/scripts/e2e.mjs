@@ -1,19 +1,20 @@
-// End-to-end checks of the exported site in headless Google Chrome, under the production headers (out/ served by dev.mjs).
+// End-to-end checks of the built site in headless Google Chrome, served by `next start` with the production headers.
 // The backend is never reached: every API call to the local backend origin is answered by an in-memory mock.
 //
-//   SB_PUBLIC_BACKEND_URL=http://127.0.0.1:8091 npx --yes pnpm@10.33.0 build
+//   npx --yes pnpm@10.33.0 build        # the ordinary build: this suite gives it another backend when it starts it
 //   E2E_SCREENSHOTS=/tmp/browser-screens npx --yes pnpm@10.33.0 e2e      # screenshots are optional
 //
 // Chrome comes from CHROME_PATH, otherwise the installed Google Chrome channel. `E2E_ONLY=<text>|<text>` runs matching scenarios.
 // Scenarios run four at a time, each in its own browser context with its own mock (scripts/mock-backend.mjs).
 // Every scenario fails on a Content-Security-Policy violation, an uncaught page error, or an unexpected console error.
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, readdir } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { chromium } from 'playwright-core';
 import { ADA, ADA_AUTH, ATLAS, ATLAS_AUTH, ATTEMPT, BACKEND, createBackend, EMPTY, EXTRA_ACCESS, LIVE_GRANT, S1, S2, OLD, S3, S4, saved, SLT, STATE } from './mock-backend.mjs';
+import { policy } from '../src/lib/policy.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STORAGE_KEY = `silicon-browser:session:v4:${BACKEND}`;
@@ -21,20 +22,19 @@ const THEME_KEY = 'silicon-browser:theme';
 const REDIRECT_KEY = 'silicon-browser:accounts-attempt';
 const SHOTS = process.env.E2E_SCREENSHOTS ? path.resolve(process.env.E2E_SCREENSHOTS) : null;
 const ONLY = process.env.E2E_ONLY ?? '';
-const vercel = JSON.parse(await readFile(path.join(root, 'vercel.json'), 'utf8'));
-const CSP = vercel.headers.find(block => block.source === '/(.*)').headers.find(header => header.key === 'Content-Security-Policy').value;
+/** Public pages may call nothing. The dashboard and the sign-in page may call the backend this suite chose. */
+const PUBLIC = policy("'none'"), DASHBOARD = policy(BACKEND);
 
 // ---------- harness ----------
-const chunks = path.join(root, 'out/_next/static/chunks');
-const bundle = (await Promise.all((await readdir(chunks, { recursive: true }).catch(() => [])).filter(file => file.endsWith('.js')).map(file => readFile(path.join(chunks, file), 'utf8')))).join('\n');
-if (!bundle) throw new Error('Build the frontend first (out/ is missing).');
-if (!bundle.includes(BACKEND)) throw new Error(`out/ was not built for ${BACKEND}. Rebuild with SB_PUBLIC_BACKEND_URL=${BACKEND}.`);
+if (!await stat(path.join(root, '.next/BUILD_ID')).catch(() => null)) throw new Error('Build the frontend first (.next is missing).');
 if (SHOTS) await mkdir(SHOTS, { recursive: true });
 
-const preview = spawn(process.execPath, ['dev.mjs'], { cwd: root, env: { ...process.env, SB_FRONTEND_PORT: '0' }, stdio: ['ignore', 'pipe', 'inherit'] });
+const preview = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', '0'], { cwd: root, env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1', SILICON_BROWSER_BACKEND_URL: BACKEND }, stdio: ['ignore', 'pipe', 'inherit'] });
 const origin = await new Promise((resolve, reject) => {
-  const timeout = setTimeout(() => reject(new Error('Preview did not start')), 5000);
-  preview.stdout.once('data', chunk => { clearTimeout(timeout); const match = String(chunk).match(/http:\/\/127\.0\.0\.1:\d+/); match ? resolve(match[0]) : reject(new Error('Missing preview URL')); });
+  let said = '';
+  const timeout = setTimeout(() => reject(new Error(`Preview did not start: ${said}`)), 30000);
+  preview.stdout.on('data', chunk => { said += chunk; const match = said.match(/http:\/\/127\.0\.0\.1:[1-9]\d+/); if (match && /Ready/.test(said)) { clearTimeout(timeout); resolve(match[0]); } });
+  preview.once('exit', code => { clearTimeout(timeout); reject(new Error(`Preview stopped (${code}): ${said}`)); });
 });
 const browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' });
 const results = [], screenshots = [];
@@ -164,7 +164,7 @@ scenario('public pages: headers, no framework script, no requests, and every lin
     const response = await page.goto(origin + route, { waitUntil: 'load' });
     page.off('request', listen);
     assert.equal(response.status(), 200, route);
-    assert.equal(response.headers()['content-security-policy'], CSP);
+    assert.equal(response.headers()['content-security-policy'], PUBLIC);
     assert.equal(response.headers()['cache-control'], 'no-cache');
     assert.equal(response.headers()['x-content-type-options'], 'nosniff');
     assert.equal(response.headers()['referrer-policy'], 'no-referrer');
@@ -388,7 +388,7 @@ scenario('profiles: pending IDs, activation, handle rename, and immutable access
   const grants = page.getByRole('list', { name: 'Current access' }), tags = page.getByLabel('Add people or Silicons');
   await grants.getByText('c:ada', { exact: true }).waitFor();
   assert.equal(await grants.getByRole('button', { name: 'Remove c:ada', exact: true }).count(), 0, 'owner access cannot be removed');
-  for (const invalid of ['si:Atlas', 'c:ab', 'si:with.dot', ATLAS.id]) {
+  for (const invalid of ['si:Atlas', 'c:ab', 'c:ada.ab', 'si:with.two.dots', ATLAS.id]) {
     await tags.fill(invalid); await tags.press('Enter');
     await page.getByRole('button', { name: 'Save changes' }).click();
     await page.getByRole('alert').getByText('Enter a Carbon ID (c:handle) or Silicon ID (si:handle).').waitFor();
@@ -573,9 +573,31 @@ scenario('phone: the menu reaches every page without sideways scrolling', { acco
   await heading(page, 'Vendor research').waitFor(); await noHorizontalScroll(page, 'session');
 });
 
+scenario('addresses: each page has its headers, no page holds a sign-in code, and nothing is passed on to the API', {}, async ({ context }) => {
+  const get = (address, options) => context.request.get(origin + address, { maxRedirects: 0, ...options });
+  for (const address of ['/sessions', `/sessions/${S1}`, `/sessions/${S1}/live`, '/sessions/any%20id/live', '/profiles', '/profiles/new', '/recordings', '/usage', '/settings', '/auth/callback', `/auth/callback?state=${STATE}&code=sac_query-secret`]) {
+    const response = await get(address), headers = response.headers();
+    assert.equal(response.status(), 200, address); assert.equal(headers['content-security-policy'], DASHBOARD, address); assert.equal(headers['cache-control'], 'no-store', address);
+    assert.equal(headers.link, `<${BACKEND}>; rel=preconnect; crossorigin`); assert.equal(headers['x-content-type-options'], 'nosniff'); assert.equal(headers['referrer-policy'], 'no-referrer');
+    const page = await response.text();
+    assert(page.includes(`"browser_backend_url":"${BACKEND}"`), address); assert(!page.includes('sac_query-secret') && !page.includes(STATE), 'a sign-in code is never written into the page');
+  }
+  for (const [address, to] of [['/docs/', '/docs'], ['/app', '/sessions'], ['/callback', '/sessions']]) { const response = await get(address); assert([307, 308].includes(response.status()), address); assert.equal(new URL(response.headers().location, origin).pathname, to); }
+  for (const [address, type] of [['/docs/openapi.json', 'application/json'], ['/docs/CLI.md', 'text/markdown'], ['/licenses/silicon-ui.txt', 'text/plain'], ['/llms.txt', 'text/plain'], ['/boot.js', 'javascript'], ['/robots.txt', 'text/plain'], ['/sitemap.xml', 'xml']]) {
+    const response = await get(address); assert.equal(response.status(), 200, address); assert(response.headers()['content-type'].includes(type), address); assert.equal(response.headers()['cache-control'], 'no-cache', address);
+  }
+  const home = await (await get('/')).text();
+  for (const address of [home.match(/\/_next\/static\/[^"]+\.css/)[0], home.match(/\/fonts\/[^"]+\.woff2/)[0], '/art/horizon-day-v1.webp']) {
+    const response = await get(address); assert.equal(response.status(), 200, address); assert.equal(response.headers()['cache-control'], 'public, max-age=31536000, immutable', address);
+  }
+  for (const address of ['/api/v1/me', '/auth/obo/callback', '/usage/more', '/app.html', '/docs/api.html', '/.env', '/docs/%2e%2e/.env', '/package.json', '/src/lib/serve.ts']) {
+    const response = await get(address); assert.equal(response.status(), 404, address); assert.equal(response.headers()['content-security-policy'], PUBLIC, address);
+  }
+});
+
 scenario('unknown addresses get the 404 page with the production headers', { allowConsole: [/status of 404/] }, async ({ page }) => {
   const response = await page.goto(`${origin}/nothing-here`, { waitUntil: 'load' });
-  assert.equal(response.status(), 404); assert.equal(response.headers()['content-security-policy'], CSP);
+  assert.equal(response.status(), 404); assert.equal(response.headers()['content-security-policy'], PUBLIC);
   await heading(page, 'Nothing at this address.').waitFor();
 });
 

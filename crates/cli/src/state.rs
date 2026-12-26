@@ -9,7 +9,31 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const STATE_FILE: &str = "state.json";
+const SETTINGS_FILE: &str = "settings.json";
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
+
+/// What `browser config` saves for every later command. Sign-ins are kept apart, by backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_backend_url: Option<String>,
+}
+
+impl Settings {
+    pub fn load(root: &Path) -> io::Result<Self> {
+        let Some(bytes) = read_private(root, SETTINGS_FILE)? else { return Ok(Self::default()) };
+        serde_json::from_slice(&bytes).map_err(|error| {
+            let path = root.join(SETTINGS_FILE);
+            io::Error::new(io::ErrorKind::InvalidData, format!("{} cannot be read: {error}", path.display()))
+        })
+    }
+
+    pub fn save(&self, root: &Path) -> io::Result<()> {
+        secure_home(root, true)?;
+        write_private(root, SETTINGS_FILE, &serde_json::to_vec_pretty(self).map_err(io::Error::other)?)
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
@@ -33,24 +57,7 @@ pub struct State {
 
 impl State {
     pub fn load(home: &Path) -> io::Result<Self> {
-        match secure_home(home, false) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::new_default()),
-            Err(error) => return Err(error),
-        }
-        let mut file = match open_existing_state(&home.join(STATE_FILE)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::new_default()),
-            Err(error) => return Err(error),
-        };
-        if file.metadata()?.len() > MAX_STATE_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "CLI state exceeds 1 MiB"));
-        }
-        let mut bytes = Vec::new();
-        Read::by_ref(&mut file).take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "CLI state exceeds 1 MiB"));
-        }
+        let Some(bytes) = read_private(home, STATE_FILE)? else { return Ok(Self::new_default()) };
         let mut state: Self =
             serde_json::from_slice(&bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         // Credentials from the previous identity service cannot be used with Accounts.
@@ -91,21 +98,7 @@ impl State {
     }
 
     fn write_atomic(&self, home: &Path) -> io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let (temporary, mut file) = create_temporary_state(home)?;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            let target = home.join(STATE_FILE);
-            reject_symlink_or_special_target(&target)?;
-            fs::rename(&temporary, target)?;
-            sync_directory(home)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result
+        write_private(home, STATE_FILE, &serde_json::to_vec_pretty(self).map_err(io::Error::other)?)
     }
 
     pub fn token(&self) -> Option<String> {
@@ -160,6 +153,42 @@ impl std::fmt::Debug for State {
             .field("services", &self.services)
             .finish()
     }
+}
+
+/// The bytes of an owner-only file, or `None` when there is none.
+fn read_private(home: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    let mut file = match secure_home(home, false).and_then(|_| open_existing_state(&home.join(name))) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() > MAX_STATE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "CLI state exceeds 1 MiB"));
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file).take(MAX_STATE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "CLI state exceeds 1 MiB"));
+    }
+    Ok(Some(bytes))
+}
+
+/// Replace an owner-only file as a whole, so another process never reads half of it.
+fn write_private(home: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let (temporary, mut file) = create_temporary_state(home)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        let target = home.join(name);
+        reject_symlink_or_special_target(&target)?;
+        fs::rename(&temporary, target)?;
+        sync_directory(home)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 pub fn default_home() -> PathBuf {
@@ -217,7 +246,7 @@ pub fn refresh_lock(home: &Path) -> io::Result<File> {
 }
 
 fn default_backend() -> String {
-    "https://backend.browser.teamofsilicons.com".into()
+    silicon_browser::DEFAULT_BACKEND_URL.into()
 }
 
 pub(crate) fn secure_home(path: &Path, create: bool) -> io::Result<File> {
@@ -420,6 +449,29 @@ mod tests {
     use super::*;
 
     /// Test group: issuer partitioning never sends a different server's saved credentials.
+    #[test]
+    fn settings_are_private_and_damage_is_an_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("sb");
+        assert_eq!(Settings::load(&root).unwrap(), Settings::default());
+        assert!(!root.exists(), "reading creates nothing");
+        let saved = Settings { browser_backend_url: Some("https://backend.example".into()) };
+        saved.save(&root).unwrap();
+        assert_eq!(Settings::load(&root).unwrap(), saved);
+        let text = fs::read_to_string(root.join(SETTINGS_FILE)).unwrap();
+        assert!(text.contains(r#""browser-backend-url": "https://backend.example""#), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(root.join(SETTINGS_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        for damaged in ["not json", r#"{"browser-backend-ulr":"https://typo.example"}"#] {
+            fs::write(root.join(SETTINGS_FILE), damaged).unwrap();
+            let error = Settings::load(&root).unwrap_err().to_string();
+            assert!(error.contains("settings.json"), "{error}");
+        }
+    }
+
     #[test]
     fn backend_partitions_normalize_and_migrate_only_the_matching_issuer() {
         let directory = tempfile::tempdir().unwrap();

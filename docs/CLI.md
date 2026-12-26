@@ -31,7 +31,7 @@ inside `browser run` belong to the browser action.
 
 Credentials are private and partitioned by normalized backend URL under
 `${SILICON_HOME:-$HOME}/.silicon-browser`. `SB_HOME` selects an isolated state
-root; `SB_BACKEND_URL` selects the API. The saved login survives subsequent
+root. The saved login survives subsequent
 commands and restarts. `browser logout` removes that backend's saved login and
 selected session on this machine; it does not end remote browser sessions.
 An explicit `SB_AUTHTOKEN` remains a separate invocation override after logout.
@@ -39,6 +39,28 @@ An explicit `SB_AUTHTOKEN` remains a separate invocation override after logout.
 JWT for one invocation, or supply an SLT to `browser setup`. Environment access
 tokens never replace a saved login. Tokens from the retired identity service
 are ignored and require a fresh Accounts sign-in.
+
+### Use another backend
+
+Browser calls `https://backend.browser.teamofsilicons.com`. A company which runs its
+own Browser changes that in any of these ways. The first one that is set wins:
+
+1. the flag `--browser-backend-url URL`, for one command;
+2. the environment variable `SILICON_BROWSER_BACKEND_URL`;
+3. a saved setting, for every later command:
+
+```sh
+browser config set browser-backend-url https://backend.browser.example
+browser config                             # the address in use, and what chose it
+browser config unset browser-backend-url
+```
+
+The address must use HTTPS, or HTTP on your own machine. Each backend has its own
+sign-in: after a change, sign in again. A login is never sent to another backend, and
+it is still there when you change back. The CLI does not call Accounts itself, so there
+is no Accounts address to set here: the backend knows its Accounts.
+
+Versions up to 3.2.0 only have the environment variable, and call it `SB_BACKEND_URL`.
 
 Refresh is serialized locally. Browser consumes a saved refresh token before
 sending it, then saves the rotated pair atomically. An interrupted or rejected
@@ -65,7 +87,8 @@ browser session end SESSION_ID --note done
 
 Share with lowercase Carbon IDs (`c:alice`) or Silicon IDs (`si:assistant`).
 The `@` prefix and list brackets are optional. Handles contain 3–30 lowercase
-letters, digits, `_` or `-`. Existing canonical Accounts UUIDs remain accepted
+letters, digits, `_` or `-`. The account that somebody has in an organization
+is `c:alice.acme`. Existing canonical Accounts UUIDs remain accepted
 for compatibility; retired short IDs and membership tags grant no access.
 
 Browser resolves an existing Accounts ID to its permanent UUID even when that

@@ -70,9 +70,13 @@ impl std::fmt::Debug for TinyFish {
     }
 }
 
+/// Where TinyFish answers, unless settings of the same names say otherwise.
+pub const TINYFISH_SEARCH_URL: &str = "https://api.search.tinyfish.ai";
+pub const TINYFISH_FETCH_URL: &str = "https://api.fetch.tinyfish.ai";
+
 impl TinyFish {
     pub fn new(api_key: impl AsRef<str>) -> ProviderResult<Self> {
-        Self::with_endpoints(api_key, "https://api.search.tinyfish.ai", "https://api.fetch.tinyfish.ai")
+        Self::with_endpoints(api_key, TINYFISH_SEARCH_URL, TINYFISH_FETCH_URL)
     }
 
     /// Alternate endpoints for compatible deployments and local contract tests.
@@ -210,7 +214,7 @@ impl SearchProvider for TinyFish {
 /// does not allocate a second, potentially much larger JSON copy. Crossing the budget aborts the
 /// complete request; content is never truncated into a deceptively successful partial document.
 #[derive(Default)]
-pub(super) struct FetchResultBudget {
+pub(crate) struct FetchResultBudget {
     serialized_item_bytes: usize,
     item_count: usize,
 }
@@ -218,28 +222,34 @@ pub(super) struct FetchResultBudget {
 impl FetchResultBudget {
     pub(super) fn extend(&mut self, destination: &mut Vec<FetchItem>, incoming: Vec<FetchItem>) -> ProviderResult<()> {
         for item in incoming {
-            let separator_bytes = usize::from(self.item_count > 0);
-            let remaining = MAX_FETCH_ITEMS_JSON_BYTES
-                .checked_sub(self.serialized_item_bytes)
-                .and_then(|remaining| remaining.checked_sub(separator_bytes))
-                .ok_or_else(fetch_result_too_large)?;
-            let mut counter = LimitedJsonCounter::new(remaining);
-            let encoded = serde_json::to_writer(&mut counter, &item);
-            if counter.exceeded {
-                return Err(fetch_result_too_large());
-            }
-            encoded.map_err(|_| ProviderError::InvalidResponse {
-                provider: PROVIDER,
-                message: "fetch result could not be encoded safely".into(),
-            })?;
-            self.serialized_item_bytes = self
-                .serialized_item_bytes
-                .checked_add(separator_bytes)
-                .and_then(|size| size.checked_add(counter.written))
-                .ok_or_else(fetch_result_too_large)?;
-            self.item_count += 1;
+            self.add(&item)?;
             destination.push(item);
         }
+        Ok(())
+    }
+
+    /// Count one more item, or leave the count as it is when the item does not fit.
+    pub(crate) fn add(&mut self, item: &FetchItem) -> ProviderResult<()> {
+        let separator_bytes = usize::from(self.item_count > 0);
+        let remaining = MAX_FETCH_ITEMS_JSON_BYTES
+            .checked_sub(self.serialized_item_bytes)
+            .and_then(|remaining| remaining.checked_sub(separator_bytes))
+            .ok_or_else(fetch_result_too_large)?;
+        let mut counter = LimitedJsonCounter::new(remaining);
+        let encoded = serde_json::to_writer(&mut counter, item);
+        if counter.exceeded {
+            return Err(fetch_result_too_large());
+        }
+        encoded.map_err(|_| ProviderError::InvalidResponse {
+            provider: PROVIDER,
+            message: "fetch result could not be encoded safely".into(),
+        })?;
+        self.serialized_item_bytes = self
+            .serialized_item_bytes
+            .checked_add(separator_bytes)
+            .and_then(|size| size.checked_add(counter.written))
+            .ok_or_else(fetch_result_too_large)?;
+        self.item_count += 1;
         Ok(())
     }
 

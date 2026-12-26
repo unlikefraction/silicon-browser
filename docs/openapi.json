@@ -1657,7 +1657,7 @@
     },
     "/api/v1/fetch": {
       "post": {
-        "description": "Opens each page and returns its text, in the order you asked. Pages are read in groups of ten, so a long list can take minutes: set your own timeout to match.",
+        "description": "Opens each page and returns its text, in the order you asked. Pages are read in groups of ten, so a long list can take minutes: set your own timeout to match. An answer which takes longer than 15 seconds begins with status 200 and then a space from time to time, which JSON ignores. From then on a failure is the `error` of the pages it concerns, so check `status` on each page.",
         "operationId": "fetch",
         "requestBody": {
           "content": {
@@ -1666,7 +1666,8 @@
                 "format": "markdown",
                 "links": true,
                 "urls": [
-                  "https://example.com"
+                  "https://example.com",
+                  "https://example.org"
                 ]
               },
               "schema": {
@@ -1691,6 +1692,16 @@
                         ],
                         "status": "ok",
                         "url": "https://example.com"
+                      },
+                      {
+                        "cached": false,
+                        "error": {
+                          "code": "not_loaded",
+                          "message": "the server is restarting, so this page was not loaded; try again",
+                          "retry_after_ms": 1000
+                        },
+                        "status": "error",
+                        "url": "https://example.org"
                       }
                     ],
                     "queued_ms": 0
@@ -1828,7 +1839,7 @@
                 }
               }
             },
-            "description": "- `search_unavailable`: Search and fetch are switched off on this server.\n- `provider_queue_full`: Too many requests are waiting. Try again after `Retry-After`.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `search_unavailable`: Search and fetch are switched off on this server.\n- `provider_queue_full`: Too many requests are waiting. Try again after `Retry-After`.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Read web pages",
@@ -1916,7 +1927,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Who am I?",
@@ -2078,7 +2089,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "List profiles",
@@ -2288,7 +2299,7 @@
                 }
               }
             },
-            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Create a profile",
@@ -2428,7 +2439,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Read a profile",
@@ -2634,7 +2645,7 @@
                 }
               }
             },
-            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Rename or share a profile",
@@ -2824,7 +2835,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Retire a profile",
@@ -2917,7 +2928,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "List locations",
@@ -3079,7 +3090,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "List recordings",
@@ -3210,7 +3221,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Read a recording",
@@ -3357,7 +3368,7 @@
                 }
               }
             },
-            "description": "- `archive_unavailable`: The archive did not take the request. Try again in a few minutes.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `archive_unavailable`: The archive did not take the request. Try again in a few minutes.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Request an archived recording",
@@ -3505,7 +3516,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Trash a recording",
@@ -3682,7 +3693,7 @@
                 }
               }
             },
-            "description": "- `search_unavailable`: Search and fetch are switched off on this server.\n- `provider_queue_full`: Too many requests are waiting. Try again after `Retry-After`.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `search_unavailable`: Search and fetch are switched off on this server.\n- `provider_queue_full`: Too many requests are waiting. Try again after `Retry-After`.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Search the web",
@@ -3777,7 +3788,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "What is available?",
@@ -3969,7 +3980,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "List sessions",
@@ -4215,7 +4226,7 @@
                 }
               }
             },
-            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Start a browser",
@@ -4376,7 +4387,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Read a session",
@@ -4510,7 +4521,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Connect to the browser",
@@ -4737,7 +4748,7 @@
                 }
               }
             },
-            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `session_stopping`: Another request is stopping it already, and the browser provider has not answered yet. Try again after `Retry-After`.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "End a session",
@@ -4870,7 +4881,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Make a link to watch",
@@ -5033,7 +5044,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Show the browser in your page",
@@ -5208,7 +5219,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "List usage",
@@ -5313,7 +5324,7 @@
                 }
               }
             },
-            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `provider_unavailable`: The browser provider could not be reached.\n- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Read the shared limits",
@@ -5457,7 +5468,7 @@
                 }
               }
             },
-            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`."
+            "description": "- `accounts_unavailable`: Silicon Accounts could not be reached. Try again after `Retry-After`.\n- `busy`: The records could not be reached in time. Try again after `Retry-After`."
           }
         },
         "summary": "Read the usage of one session",

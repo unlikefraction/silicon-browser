@@ -12,7 +12,7 @@ fn validate_account(uuid: &str, public_id: &str, kind: IdentityKind) -> StoreRes
 }
 
 async fn remember_label(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut PgConnection,
     org_id: &str,
     uuid: &str,
     public_id: &str,
@@ -20,7 +20,7 @@ async fn remember_label(
     now: DateTime<Utc>,
 ) -> StoreResult<()> {
     let existing: Option<String> =
-        sqlx::query_scalar("SELECT kind FROM accounts_handle_labels WHERE org_id = ? AND account_uuid = ?")
+        sqlx::query_scalar("SELECT kind FROM accounts_handle_labels WHERE org_id = $1 AND account_uuid = $2")
             .bind(org_id)
             .bind(uuid)
             .fetch_optional(&mut *connection)
@@ -28,9 +28,9 @@ async fn remember_label(
     if existing.is_some_and(|existing| existing != identity_kind(kind)) {
         return Err(StoreError::Invalid("account kind changed for a known UUID".into()));
     }
-    sqlx::query("UPDATE accounts_handle_labels SET public_id = NULL, updated_at = ? WHERE org_id = ? AND public_id = ? AND account_uuid <> ?")
+    sqlx::query("UPDATE accounts_handle_labels SET public_id = NULL, updated_at = $1 WHERE org_id = $2 AND public_id = $3 AND account_uuid <> $4")
         .bind(timestamp(now)).bind(org_id).bind(public_id).bind(uuid).execute(&mut *connection).await?;
-    sqlx::query("INSERT INTO accounts_handle_labels (org_id, account_uuid, public_id, kind, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(org_id, account_uuid) DO UPDATE SET public_id = excluded.public_id, updated_at = excluded.updated_at WHERE accounts_handle_labels.public_id IS NOT excluded.public_id")
+    sqlx::query("INSERT INTO accounts_handle_labels (org_id, account_uuid, public_id, kind, updated_at) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(org_id, account_uuid) DO UPDATE SET public_id = excluded.public_id, updated_at = excluded.updated_at WHERE accounts_handle_labels.public_id IS DISTINCT FROM excluded.public_id")
         .bind(org_id).bind(uuid).bind(public_id).bind(identity_kind(kind)).bind(timestamp(now)).execute(&mut *connection).await?;
     Ok(())
 }
@@ -39,8 +39,17 @@ impl Store {
     pub async fn has_pending_access(&self, org_id: &str, public_id: &str) -> StoreResult<bool> {
         safe_id(org_id, "org_id")?;
         actor_id(public_id, "public_id").map_err(invalid)?;
-        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiles WHERE org_id = ? AND owner_id <> ? AND EXISTS(SELECT 1 FROM json_each(profiles.access_json) WHERE value = ?))")
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM profiles WHERE org_id = $1 AND owner_id <> $2 AND EXISTS(SELECT 1 FROM json_array_elements_text(profiles.access_json::json) AS entry(value) WHERE entry.value = $3))")
             .bind(org_id).bind(public_id).bind(format!("@{public_id}")).fetch_one(&self.pool).await?)
+    }
+
+    /// Account IDs from before the change to UUIDs must fail, also when a cached answer or an access list
+    /// still names one. The ledger of that change is never used to translate an old ID.
+    pub async fn account_subject_retired(&self, subject: &str) -> StoreResult<bool> {
+        let cutover: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_uuid_cutover WHERE singleton=1)")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(cutover && !silicon_browser_shared::canonical_account_uuid(subject))
     }
 
     /// Remember a verified display label without changing any owner or ACL.
@@ -54,12 +63,13 @@ impl Store {
     ) -> StoreResult<()> {
         safe_id(org_id, "org_id")?;
         validate_account(uuid, public_id, kind)?;
-        let current: Option<(Option<String>, String)> =
-            sqlx::query_as("SELECT public_id, kind FROM accounts_handle_labels WHERE org_id = ? AND account_uuid = ?")
-                .bind(org_id)
-                .bind(uuid)
-                .fetch_optional(&self.pool)
-                .await?;
+        let current: Option<(Option<String>, String)> = sqlx::query_as(
+            "SELECT public_id, kind FROM accounts_handle_labels WHERE org_id = $1 AND account_uuid = $2",
+        )
+        .bind(org_id)
+        .bind(uuid)
+        .fetch_optional(&self.pool)
+        .await?;
         if let Some((label, stored_kind)) = current {
             if stored_kind != identity_kind(kind) {
                 return Err(StoreError::Invalid("account kind changed for a known UUID".into()));
@@ -68,7 +78,7 @@ impl Store {
                 return Ok(());
             }
         }
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         remember_label(&mut transaction, org_id, uuid, public_id, kind, now).await?;
         transaction.commit().await?;
         Ok(())
@@ -87,23 +97,23 @@ impl Store {
         validate_account(uuid, public_id, kind)?;
         let pending = format!("@{public_id}");
         let active = format!("@{uuid}");
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         remember_label(&mut transaction, org_id, uuid, public_id, kind, now).await?;
         if pending == active {
             transaction.commit().await?;
             return Ok(0);
         }
-        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, access_json FROM profiles WHERE org_id = ? AND owner_id <> ? AND EXISTS(SELECT 1 FROM json_each(profiles.access_json) WHERE value = ?)")
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, access_json FROM profiles WHERE org_id = $1 AND owner_id <> $2 AND EXISTS(SELECT 1 FROM json_array_elements_text(profiles.access_json::json) AS entry(value) WHERE entry.value = $3)")
             .bind(org_id).bind(public_id).bind(&pending).fetch_all(&mut *transaction).await?;
         for (profile_id, json) in &rows {
-            let access: Vec<String> = serde_json::from_str(json).map_err(corrupt_json)?;
+            let access: Vec<String> = serde_json::from_str(json).map_err(corrupt_access)?;
             let mut seen = HashSet::new();
             let replaced: Vec<String> = access
                 .into_iter()
                 .map(|entry| if entry == pending { active.clone() } else { entry })
                 .filter(|entry| seen.insert(entry.clone()))
                 .collect();
-            sqlx::query("UPDATE profiles SET access_json = ? WHERE org_id = ? AND id = ?")
+            sqlx::query("UPDATE profiles SET access_json = $1 WHERE org_id = $2 AND id = $3")
                 .bind(serde_json::to_string(&replaced).map_err(corrupt_json)?)
                 .bind(org_id)
                 .bind(profile_id)
@@ -120,8 +130,9 @@ impl Store {
         access: &AccessList,
         owner_id: &str,
     ) -> StoreResult<Vec<AccessGrant>> {
-        let labels: HashMap<String, String> = sqlx::query_as::<_, (String, String)>("SELECT account_uuid, public_id FROM accounts_handle_labels WHERE org_id = ? AND public_id IS NOT NULL AND account_uuid IN (SELECT substr(value, 2) FROM json_each(?))")
-            .bind(org_id).bind(serde_json::to_string(access).map_err(corrupt_json)?).fetch_all(&self.pool).await?.into_iter().collect();
+        let principals: Vec<&str> = access.iter().filter_map(|entry| entry.strip_prefix('@')).collect();
+        let labels: HashMap<String, String> = sqlx::query_as::<_, (String, String)>("SELECT account_uuid, public_id FROM accounts_handle_labels WHERE org_id = $1 AND public_id IS NOT NULL AND account_uuid = ANY($2)")
+            .bind(org_id).bind(principals).fetch_all(&self.pool).await?.into_iter().collect();
         Ok(access
             .iter()
             .map(|selector| {

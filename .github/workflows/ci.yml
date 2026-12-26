@@ -2,7 +2,11 @@ name: ci
 
 on:
   push:
+    # Its pull request runs the same checks.
+    branches-ignore: [next/pods]
+  # A draft is not checked until it is marked as ready.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -13,12 +17,13 @@ env:
 
 jobs:
   installer:
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Installer syntax and offline contracts
         run: |
           sh -n scripts/install.sh
@@ -29,11 +34,12 @@ jobs:
           python3 scripts/test_account_uuid_backup.py
 
   frontend:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     env:
       NEXT_TELEMETRY_DISABLED: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -47,11 +53,6 @@ jobs:
         run: pnpm --dir frontend build
       - name: Frontend contracts
         run: pnpm --dir frontend test
-      - name: Frontend end-to-end build
-        # The suite mocks the API at the local backend origin, so it needs a build pinned to it.
-        env:
-          SB_PUBLIC_BACKEND_URL: http://127.0.0.1:8091
-        run: pnpm --dir frontend build
       - name: Frontend end-to-end
         # Headless Google Chrome, preinstalled on GitHub's Ubuntu runners.
         env:
@@ -59,13 +60,27 @@ jobs:
         run: pnpm --dir frontend e2e
 
   rust:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s --health-retries 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 1.101.0
         with:
+          toolchain: 1.101.0
           components: clippy,rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Database
+        run: echo "SB_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres" >> "$GITHUB_ENV"
       - name: Formatting
         run: cargo fmt -p silicon-browser-backend -p silicon-browser-shared -p silicon-browser -p silicon-browser-cli --check
       - name: Tests

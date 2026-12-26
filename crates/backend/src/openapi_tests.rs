@@ -3,10 +3,11 @@ use std::path::Path;
 
 use super::*;
 
-/// Routes which are not for other programs: a health check, the website's own sign-in,
+/// Routes which are not for other programs: two health checks, the website's own sign-in,
 /// two removed routes which answer 410, and this document.
-const UNLISTED: [&str; 6] = [
+const UNLISTED: [&str; 7] = [
     "get /healthz",
+    "get /readyz",
     "post /api/v1/auth/attempts",
     "post /api/v1/auth/attempts/{attempt_id}/exchange",
     "get /api/v1/sessions/{session_id}/logs",
@@ -109,8 +110,13 @@ fn the_guide_names_only_what_exists() {
         let line = |path: &str| guide.contains(&format!("| `{} {path}` |", method.to_uppercase()));
         assert!(line(&path) || line(&session) || path == "/api/v1/accounts", "{route} is not in the guide");
     }
-    let server =
-        concat!(include_str!("server.rs"), include_str!("server/recording_storage.rs"), include_str!("store.rs"));
+    let server = concat!(
+        include_str!("server.rs"),
+        include_str!("server/long_fetch.rs"),
+        include_str!("server/recording_storage.rs"),
+        include_str!("server/stopping.rs"),
+        include_str!("store.rs")
+    );
     let errors = guide.split_once("| Status | Codes |").unwrap().1.split_once("\n\n").unwrap().0;
     for row in errors.lines().skip(2) {
         let codes = row.split('|').nth(2).unwrap();

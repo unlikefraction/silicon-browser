@@ -108,8 +108,8 @@ def stage(target, binary, controller, directory):
             raise ValueError(f"controller integrity check failed: {asset}")
         (directory / names[1]).write_bytes(data)
     with tempfile.TemporaryDirectory(prefix="browser-package-check-") as home:
-        env = {key: value for key, value in os.environ.items() if not key.startswith("SB_")}
-        env.update(SB_HOME=home, SB_BACKEND_URL="http://127.0.0.1:1")
+        env = {key: value for key, value in os.environ.items() if not key.startswith(("SB_", "SILICON_BROWSER_"))}
+        env.update(SB_HOME=home, SILICON_BROWSER_BACKEND_URL="http://127.0.0.1:1")
         for name, expected in zip(names, (version(), CONTROLLER_VERSION)):
             path = directory / name
             if native_target(regular_bytes(path)) != target:

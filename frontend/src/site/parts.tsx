@@ -5,7 +5,7 @@ import Head from 'next/head';
 import { ArrowRight, ArrowUpRight, CircleCheck, Copy, Menu, type LucideIcon } from 'lucide-react';
 import { ButtonLink } from '@teamofsilicons/silicon-ui/button-link';
 import { BrandMark, GitHubMark } from '@/brand/BrandMark';
-import { APP, GITHUB, NAV, SITE, type NavHref } from './links';
+import { ACCOUNTS, APP, COMPANY, DEVELOPERS, GITHUB, NAV, SITE, type NavHref } from './links';
 import styles from './site.module.css';
 
 export const external = { target: '_blank', rel: 'noopener noreferrer' } as const;
@@ -65,7 +65,7 @@ export function Footer({ note }: { note?: string }) {
   const columns: [string, [string, string][]][] = [
     ['Product', [['Home', '/#home'], ['Power users', '/poweruser'], ['Enterprise', '/enterprise'], ['Open Browser', APP]]],
     ['Build', [['Developers', '/developers'], ['API guide', '/docs/api'], ['API reference', '/docs/reference'], ['CLI', '/docs/cli'], ['GitHub', GITHUB]]],
-    ['Ecosystem', [['Silicon Accounts', 'https://accounts.teamofsilicons.com'], ['Silicon Developer', 'https://developers.teamofsilicons.com'], ['Team of Silicons', 'https://teamofsilicons.com']]],
+    ['Ecosystem', [['Silicon Accounts', ACCOUNTS], ['Silicon Developer', DEVELOPERS], ['Team of Silicons', COMPANY]]],
   ];
   return <footer className={styles.footer}>
     <div className={styles.container}>

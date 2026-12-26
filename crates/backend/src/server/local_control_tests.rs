@@ -208,7 +208,7 @@ async fn retired_command_routes_do_not_collect_execute_or_return_history() {
 async fn historical_command_archives_are_not_exposed_with_recordings() {
     let fixture = fixture().await;
     let session = start(&fixture, false, false).await;
-    sqlx::query("INSERT INTO recording_artifacts(session_id,kind,state,next_attempt_at,artifact_path,receipt_url_enc,last_error) VALUES(?,'commands','complete',?,'private/commands.jsonl','unused-old-ciphertext','old-command-error')")
+    sqlx::query("INSERT INTO recording_artifacts(session_id,kind,state,next_attempt_at,artifact_path,receipt_url_enc,last_error) VALUES($1,'commands','complete',$2,'private/commands.jsonl','unused-old-ciphertext','old-command-error')")
         .bind(&session.id).bind(Utc::now().to_rfc3339()).execute(fixture.store.pool()).await.unwrap();
     let (status, _, body) = request(&fixture.app, "GET",
         &format!("/api/v1/recordings/{}", session.id), Some(("oat_owner", "browser")), None).await;
@@ -217,22 +217,14 @@ async fn historical_command_archives_are_not_exposed_with_recordings() {
     assert!(recording.get("command_log_link").is_none());
     assert!(recording.get("command_log_path").is_none());
     assert!(recording.get("delivery_error").is_none());
-    let state: String = sqlx::query_scalar("SELECT state FROM recording_artifacts WHERE session_id = ? AND kind = 'commands'")
+    let state: String = sqlx::query_scalar("SELECT state FROM recording_artifacts WHERE session_id = $1 AND kind = 'commands'")
         .bind(&session.id).fetch_one(fixture.store.pool()).await.unwrap();
     assert_eq!(state, "complete", "historical records remain untouched");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn five_hundred_concurrent_clients_read_connections_without_browser_work() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut fixture = fixture().await;
-    let store =
-        Store::connect(&format!("sqlite://{}", directory.path().join("metadata-load.db").display())).await.unwrap();
-    fixture.store = store.clone();
-    fixture.state.store = store;
-    fixture.app = router(fixture.state.clone());
-    let mode: String = sqlx::query_scalar("PRAGMA journal_mode").fetch_one(fixture.store.pool()).await.unwrap();
-    assert_eq!(mode, "wal");
+    let fixture = fixture().await;
     let session = start(&fixture, false, true).await;
     let barrier = Arc::new(tokio::sync::Barrier::new(500));
     let mut workers = tokio::task::JoinSet::new();
@@ -268,7 +260,7 @@ async fn five_hundred_concurrent_clients_read_connections_without_browser_work()
     assert_eq!(fixture.browser.state.lock().unwrap().get_calls, 0);
     assert_eq!(fixture.browser.state.lock().unwrap().browsers.len(), 1);
     eprintln!(
-        "500 clients / 500 authenticated connection requests: p50={:?} p95={:?} max={:?}; fake Accounts/provider, local SQLite WAL",
+        "500 clients / 500 authenticated connection requests: p50={:?} p95={:?} max={:?}; fake Accounts/provider, local Postgres with 5 connections",
         timings[249], timings[474], timings[499]
     );
 }

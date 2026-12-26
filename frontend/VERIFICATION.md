@@ -20,9 +20,9 @@ The API remains mocked for these frontend checks; Accounts resolution and activa
 
 ## Next.js and Silicon UI — 13 October 2026
 
-The website is now a Next.js static export (Pages Router, `output: 'export'`) that uses Silicon UI components installed verbatim from the registry. Run the checks with the pinned package manager, `npx --yes pnpm@10.33.0`, from the repository root.
+The website is a Next.js site (Pages Router) that uses Silicon UI components installed verbatim from the registry. Run the checks with the pinned package manager, `npx --yes pnpm@10.33.0`, from the repository root.
 
-`npx --yes pnpm@10.33.0 --dir frontend test` passes 49 tests covering:
+`npx --yes pnpm@10.33.0 --dir frontend test` runs tests covering:
 
 - Accounts authorization URL validation and PKCE binding.
 - Exact popup origin, source, state, attempt, and authorization-code matching.
@@ -32,19 +32,19 @@ The website is now a Next.js static export (Pages Router, `output: 'export'`) th
 - Migration to the organization-free account contract while keeping the private cache readable by already-open tabs.
 - One refresh per account and no replay after ambiguous failures.
 - No cookies or redirect following in API calls; mutation replay only on a pre-handler auth rejection.
-- The build contract: backend origin allow-list, a static export with no server routes, headers, or source maps, the `vercel.json` routes and strict policy, `boot.js` stripping one-use secrets before the app starts, and the static preview's deep links, immutable Next assets, docs, licence, and 404s.
+- The build contract: addresses which are settings and refuse unsafe values, no source maps, the routes and the strict policy in `next.config.mjs`, and `boot.js` stripping one-use secrets before the app starts.
 - Recording status and provider replay availability without retired delivery actions.
 
 `npx --yes pnpm@10.33.0 --dir frontend build` runs, in order:
 
 1. `tsc --noEmit` (strict TypeScript).
-2. `next build --webpack`, which writes the static export to `frontend/out`.
-3. `publish-docs.mjs`, which copies the repository Markdown guides to `out/docs/`.
-4. `scripts/check-export.mjs`, which fails on a missing required file, an executable inline script (only `__NEXT_DATA__` as `application/json` may be inline), an inline event handler, a `javascript:` URL, or a source map, and requires `/boot.js` to be the first script in `index.html`, synchronous and classic.
+2. `publish-docs.mjs`, which copies the repository Markdown guides to `public/docs/`.
+3. `next build --webpack`.
+4. `scripts/check-build.mjs`, which fails on a missing required file, a backend address built into the dashboard, an executable inline script (only `__NEXT_DATA__` as `application/json` may be inline), an inline event handler, a `javascript:` URL, or a source map, and requires `/boot.js` to be the first script in `index.html`, synchronous and classic.
 
 Installation uses the frozen pnpm 10.33.0 lockfile, matching CI. Telemetry is off (`NEXT_TELEMETRY_DISABLED=1`).
 
-`npx --yes pnpm@10.33.0 --dir frontend e2e` runs the end-to-end suite in headless Google Chrome (playwright-core) against a build made with `SB_PUBLIC_BACKEND_URL=http://127.0.0.1:8091`. `dev.mjs` serves `out/` with the production headers, and an in-memory API mock answers every request, so no backend is needed. Any Content-Security-Policy violation, uncaught page error, or unexpected console error fails a scenario. The suite covers:
+`npx --yes pnpm@10.33.0 --dir frontend e2e` runs the end-to-end suite in headless Google Chrome (playwright-core) against the ordinary build. `next start` serves it with the production headers and the mock's address, which proves that no address is built in, and an in-memory API mock answers every request, so no backend is needed. Any Content-Security-Policy violation, uncaught page error, or unexpected console error fails a scenario. The suite covers:
 
 - Both sign-in paths (Silicon token and the Carbon popup, including cancel), account switching, theme, and sign-out.
 - Every workspace screen and the exact request bodies it sends.
@@ -52,7 +52,7 @@ Installation uses the frozen pnpm 10.33.0 lockfile, matching CI. Telemetry is of
 - The exact live iframe attributes, the mobile drawer, and the 404 page.
 - A walk of every screen at 1440, 1024, 768, and 390 px in light and dark themes that fails on sideways page scrolling. `E2E_SCREENSHOTS=<dir>` saves the screens.
 
-Set `CHROME_PATH` when Google Chrome is not in its default location. Rebuild without the override before deployment.
+Set `CHROME_PATH` when Google Chrome is not in its default location.
 
 `node frontend/scripts/sync-silicon-ui.mjs --check` downloads every item in `src/components/silicon-ui/registry-lock.json`, verifies its sha256, and fails if any installed registry file differs byte for byte. It needs network access to `ui.teamofsilicons.com`.
 

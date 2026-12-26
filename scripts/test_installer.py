@@ -71,7 +71,7 @@ cp "$TEST_BOOTSTRAP" "$destination"
     def assert_installed_without_auth(self, result):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / 'commands').read_text(),
-                         '--server\nhttps://apps.teamofsilicons.com\ninstall\nbrowser\n')
+                         'install\nbrowser\n')
         self.assertNotIn('login\n', (self.root / 'commands').read_text())
         self.assertFalse((self.home / '.local/bin/browser').exists())
         self.assertEqual(list(self.temporary.glob('browser-install.*')), [])
@@ -80,9 +80,13 @@ cp "$TEST_BOOTSTRAP" "$destination"
         self.assert_installed_without_auth(self.run_installer())
         self.assertEqual((self.root / 'url').read_text(),
                          'https://apps.teamofsilicons.com/install.sh\n')
-        self.assertEqual((self.root / 'bootstrap-args').read_text(),
-                         '--server\nhttps://apps.teamofsilicons.com\n')
+        self.assertEqual((self.root / 'bootstrap-args').read_text().strip(), '')
         self.assertNotIn('github.com/unlikefraction', SOURCE)
+
+    def test_another_company_installs_from_its_own_apps(self):
+        self.env['SILICON_APPS_URL'] = 'https://apps.example/'
+        self.assert_installed_without_auth(self.run_installer())
+        self.assertEqual((self.root / 'url').read_text(), 'https://apps.example/install.sh\n')
 
     def test_existing_apps_skips_download_and_keeps_no_setup_compatibility(self):
         self.stub('silicon-apps', APPS.split('set -eu\n', 1)[1])

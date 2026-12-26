@@ -19,7 +19,7 @@ pub use transport::{HttpTransport, Method, Request, Response, Transport};
 
 use silicon_browser_shared::ApiErrorEnvelope;
 
-pub const DEFAULT_BACKEND_URL: &str = "https://backend.browser.teamofsilicons.com";
+pub const DEFAULT_BACKEND_URL: &str = shared::endpoints::BROWSER_BACKEND_URL;
 
 fn decode_error(status: u16, body: &[u8]) -> Error {
     serde_json::from_slice::<ApiErrorEnvelope>(body).map(Error::from).unwrap_or_else(|_| {

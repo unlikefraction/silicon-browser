@@ -4,7 +4,8 @@
   "Parameters": {
     "InstanceRoleName": {
       "Type": "String",
-      "Description": "Role of the API's machine, which gets the few permissions below"
+      "Default": "",
+      "Description": "Role of the API's machine, which gets the few permissions below. Empty when the API runs as a pod: its role is made elsewhere"
     },
     "PackageBucket": {
       "Type": "String",
@@ -13,6 +14,20 @@
     "PackageKey": {
       "Type": "String",
       "Description": "Key of that package; deploy/release-recordings.py names it after its content"
+    }
+  },
+  "Conditions": {
+    "ApiHasMachine": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "InstanceRoleName"
+            },
+            ""
+          ]
+        }
+      ]
     }
   },
   "Resources": {
@@ -238,6 +253,7 @@
     },
     "ApiAccess": {
       "Type": "AWS::IAM::RolePolicy",
+      "Condition": "ApiHasMachine",
       "Properties": {
         "RoleName": {
           "Ref": "InstanceRoleName"

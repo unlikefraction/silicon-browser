@@ -12,8 +12,12 @@
 //! A keeper reads no page content: it learns that targets exist, and the address
 //! of a Google page being opened. If its connection drops, pages carry on in the
 //! location's language until it returns.
+//!
+//! Only one copy of the server keeps a session's language. It says so in the database with a claim
+//! which it renews every few seconds, so another copy takes over when this one is gone.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -33,6 +37,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use url::Url;
 
+use crate::store::Store;
 use crate::url_policy::has_forbidden_host;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -41,6 +46,15 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(50);
 const FIRST_RETRY: Duration = Duration::from_millis(250);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 const DISCOVERY_LIMIT: usize = 64 * 1024;
+/// How long a session stays with a copy which says nothing any more.
+const LEASE: Duration = Duration::from_secs(12);
+/// Three tries fit into one claim.
+pub(crate) const RENEW_EVERY: Duration = Duration::from_secs(4);
+/// Without a renewed claim, a copy lets go before another one may take over.
+const LET_GO_AFTER: Duration = Duration::from_secs(9);
+const ANSWER_LIMIT: Duration = Duration::from_secs(3);
+/// How often to ask whether the pages of a session kept elsewhere are ready.
+const LOOK_EVERY: Duration = Duration::from_millis(150);
 
 type Socket = WebSocketStream<reqwest::Upgraded>;
 
@@ -61,12 +75,16 @@ pub fn needs_keeper(language: &PageLanguage, location: Option<&str>) -> bool {
     }
 }
 
-/// One keeper per live session, shared by every request handler.
+/// One keeper per live session, shared by every request handler and, through the store, by every copy.
 #[derive(Clone)]
 pub struct LanguageKeepers {
     http: reqwest::Client,
     keepers: Arc<Mutex<HashMap<String, Keeper>>>,
     allow_loopback: bool,
+    /// Without it, this is the only copy.
+    store: Option<Store>,
+    renewed: Arc<Mutex<Instant>>,
+    leaving: Arc<AtomicBool>,
 }
 
 struct Keeper {
@@ -89,46 +107,182 @@ impl LanguageKeepers {
             .connect_timeout(Duration::from_secs(10))
             .build()
             .map_err(|_| "could not create the page language client")?;
-        Ok(Self { http, keepers: Arc::default(), allow_loopback: false })
+        Ok(Self {
+            http,
+            keepers: Arc::default(),
+            allow_loopback: false,
+            store: None,
+            renewed: Arc::new(Mutex::new(Instant::now())),
+            leaving: Arc::default(),
+        })
+    }
+
+    /// Share the work with every copy of the server which uses the same database.
+    pub fn with_store(mut self, store: Store) -> Self {
+        self.store = Some(store);
+        self
     }
 
     #[cfg(test)]
-    fn for_loopback() -> Self {
+    pub(crate) fn for_loopback() -> Self {
         Self { allow_loopback: true, ..Self::new().unwrap() }
     }
 
-    /// Start keeping a session's language. Does nothing when a keeper is already running.
-    pub fn keep(&self, target: LanguageTarget) {
+    /// Start keeping a session's language, unless a keeper is already running here or in another copy.
+    pub async fn keep(&self, target: LanguageTarget) {
         let Some(languages) = target.language.preferences() else { return };
+        if self.keeps(&target.session_id) {
+            return;
+        }
+        if let Some(store) = &self.store {
+            let session_id = &target.session_id;
+            let claimed = if self.leaving.load(Ordering::SeqCst) {
+                store.offer_language(session_id).await.map(|()| false)
+            } else {
+                store.claim_language(session_id, LEASE).await
+            };
+            match claimed {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!(%session_id, %error, "could not claim a page language; the next look tries again");
+                    return;
+                }
+            }
+            if self.leaving.load(Ordering::SeqCst) {
+                self.leave().await;
+                return;
+            }
+        }
+        self.start(target, languages);
+    }
+
+    fn keeps(&self, session_id: &str) -> bool {
+        self.lock().get(session_id).is_some_and(|keeper| !keeper.task.is_finished())
+    }
+
+    fn start(&self, target: LanguageTarget, languages: Vec<String>) {
         let mut keepers = self.lock();
         if keepers.get(&target.session_id).is_some_and(|keeper| !keeper.task.is_finished()) {
             return;
         }
         let (ready, observed) = watch::channel(false);
-        let task =
-            tokio::spawn(keep_language(self.http.clone(), target.clone(), languages, ready, self.allow_loopback));
+        let keeping = keep_language(self.http.clone(), target.clone(), languages, ready, self.allow_loopback);
+        let telling = tell_others(self.store.clone(), target.session_id.clone(), observed.clone());
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = keeping => {}
+                () = telling => {}
+            }
+        });
         keepers.insert(target.session_id, Keeper { ready: observed, task: task.abort_handle() });
     }
 
     /// Wait until open pages have the language, so the first page a caller opens is already right.
     /// A browser is always more useful than a perfect language, so this gives up after `limit`.
     pub async fn ready(&self, session_id: &str, limit: Duration) {
-        let Some(mut ready) = self.lock().get(session_id).map(|keeper| keeper.ready.clone()) else { return };
-        if timeout(limit, ready.wait_for(|ready| *ready)).await.is_err() {
+        let here = self.lock().get(session_id).map(|keeper| keeper.ready.clone());
+        let confirmed = match (here, &self.store) {
+            (Some(mut ready), _) => timeout(limit, ready.wait_for(|ready| *ready)).await.is_ok(),
+            (None, Some(store)) => timeout(limit, ready_elsewhere(store, session_id)).await.is_ok(),
+            (None, None) => return,
+        };
+        if !confirmed {
             tracing::warn!(%session_id, "page language was not confirmed in time; continuing without it");
         }
     }
 
-    pub fn stop(&self, session_id: &str) {
+    /// The session is over, for every copy.
+    pub async fn stop(&self, session_id: &str) {
+        self.drop_keeper(session_id);
+        self.forget(&[session_id.to_owned()]).await;
+    }
+
+    /// Another copy has seen the end of this session.
+    pub fn drop_keeper(&self, session_id: &str) {
         self.lock().remove(session_id);
     }
 
-    /// Match running keepers to live sessions. This also restores them after a restart.
-    pub fn reconcile(&self, targets: Vec<LanguageTarget>) {
+    async fn forget(&self, sessions: &[String]) {
+        if let Some(store) = &self.store
+            && !sessions.is_empty()
+            && let Err(error) = store.forget_languages(sessions).await
+        {
+            tracing::warn!(%error, "could not tell the other copies that sessions are over");
+        }
+    }
+
+    /// Match running keepers to live sessions, and take over sessions which no copy keeps any more.
+    pub async fn reconcile(&self, targets: Vec<LanguageTarget>) {
         let live: HashSet<&str> = targets.iter().map(|target| target.session_id.as_str()).collect();
-        self.lock().retain(|session_id, _| live.contains(session_id.as_str()));
-        for target in targets {
-            self.keep(target);
+        let over: Vec<String> = {
+            let mut keepers = self.lock();
+            let over: Vec<String> = keepers.keys().filter(|id| !live.contains(id.as_str())).cloned().collect();
+            keepers.retain(|session_id, _| live.contains(session_id.as_str()));
+            over
+        };
+        self.forget(&over).await;
+        if self.leaving.load(Ordering::SeqCst) {
+            return;
+        }
+        let waiting: Vec<_> = targets.into_iter().filter(|target| !self.keeps(&target.session_id)).collect();
+        let elsewhere = match &self.store {
+            Some(store) if !waiting.is_empty() => match store.languages_kept_elsewhere().await {
+                Ok(elsewhere) => elsewhere,
+                Err(error) => {
+                    tracing::warn!(%error, "could not see which page languages other copies keep");
+                    return;
+                }
+            },
+            _ => HashSet::new(),
+        };
+        for target in waiting {
+            if !elsewhere.contains(&target.session_id) {
+                self.keep(target).await;
+            }
+        }
+    }
+
+    /// Keep the claims alive. Call it every `RENEW_EVERY`.
+    pub async fn renew(&self) {
+        let Some(store) = &self.store else { return };
+        // Only sessions kept before the question are judged by its answer: a claim made meanwhile is not in it.
+        let mut kept = Vec::new();
+        let mut ready = Vec::new();
+        for (session_id, keeper) in self.lock().iter() {
+            kept.push(session_id.clone());
+            if *keeper.ready.borrow() {
+                ready.push(session_id.clone());
+            }
+        }
+        if kept.is_empty() {
+            *self.renewed.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+            return;
+        }
+        let asked = Instant::now();
+        match timeout(ANSWER_LIMIT, store.renew_languages(&ready, LEASE)).await {
+            Ok(Ok(held)) => {
+                *self.renewed.lock().unwrap_or_else(PoisonError::into_inner) = asked;
+                self.lock().retain(|session_id, _| held.contains(session_id) || !kept.contains(session_id));
+            }
+            _ => {
+                let renewed = *self.renewed.lock().unwrap_or_else(PoisonError::into_inner);
+                if renewed.elapsed() + RENEW_EVERY > LET_GO_AFTER {
+                    tracing::warn!("page languages could not be claimed again; another copy may keep them now");
+                    self.lock().clear();
+                }
+            }
+        }
+    }
+
+    /// This copy is going away: let go of everything, and tell the others at once.
+    pub async fn leave(&self) {
+        self.leaving.store(true, Ordering::SeqCst);
+        self.lock().clear();
+        if let Some(store) = &self.store
+            && let Err(error) = store.release_languages().await
+        {
+            tracing::warn!(%error, "could not hand over page languages; other copies notice within seconds");
         }
     }
 
@@ -137,8 +291,35 @@ impl LanguageKeepers {
     }
 
     #[cfg(test)]
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.lock().values().filter(|keeper| !keeper.task.is_finished()).count()
+    }
+}
+
+/// Let callers of every copy see when the pages of a session are ready.
+async fn tell_others(store: Option<Store>, session_id: String, mut ready: watch::Receiver<bool>) {
+    let Some(store) = store else { return std::future::pending().await };
+    while ready.changed().await.is_ok() {
+        let is_ready = *ready.borrow_and_update();
+        // The next renewal says it again.
+        if let Err(error) = store.mark_language(&session_id, is_ready).await {
+            tracing::warn!(%session_id, %error, "could not note the state of a page language");
+        }
+    }
+    std::future::pending().await
+}
+
+/// Returns when the pages are ready, or when no copy has to keep a language for them.
+async fn ready_elsewhere(store: &Store, session_id: &str) {
+    loop {
+        match store.language_ready(session_id).await {
+            Ok(Some(false)) => tokio::time::sleep(LOOK_EVERY).await,
+            Ok(Some(true) | None) => return,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "could not see whether a page language is ready");
+                return;
+            }
+        }
     }
 }
 

@@ -17,6 +17,9 @@ pub enum ProviderError {
     #[error("{provider} does not support {feature}")]
     Unsupported { provider: &'static str, feature: &'static str },
 
+    #[error("this is a practice copy, which calls no provider")]
+    Practice,
+
     #[error("{provider} transport failed: {message}")]
     Transport { provider: &'static str, message: String },
 

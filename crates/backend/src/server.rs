@@ -3,8 +3,8 @@
 //! Every scoped operation validates an Accounts bearer. Provider credentials stay private; an authorized client
 //! receives its sensitive CDP capability and controls the remote browser directly.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(test)]
@@ -22,13 +22,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use silicon_browser_shared::endpoints::BROWSER_BACKEND_URL;
 use silicon_browser_shared::{
     AccountsInfo, ApiError, ApiErrorEnvelope, AuthExchangeRequest, AuthRefreshRequest, AuthSession, Envelope,
     FetchRequest, FetchResponse, FieldError, Identity, LiveRedeemRequest, ProfileCreate, ProfileEnd, ProfileUpdate,
     ProxyLocation, RecordingFilter, SearchRequest, SearchResponse, Session, SessionConnection, SessionCreate,
     SessionEnd, SessionFilter, SessionStatus, UsageFilter, UsagePredicate, Validate,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
@@ -38,12 +40,13 @@ use crate::auth::{
     ExchangeRequest, ExchangedAuth, IdentityError, IdentityProvider, PrincipalIdentity, RefreshRequest,
     UpstreamFailure, WORKSPACE,
 };
+use crate::copies;
 use crate::crypto::SecretBox;
 use crate::decimal::decimal_to_millionths;
-use crate::language::{LanguageKeepers, LanguageTarget, needs_keeper};
+use crate::language::{LanguageKeepers, LanguageTarget, RENEW_EVERY, needs_keeper};
 use crate::providers::{
-    BrowserProvider, CreateBrowserProfile, FairSearchPool, ProviderBrowserSession, ProviderError, ProviderProfile,
-    StartBrowser, UpdateBrowserProfile, proxy_locations as provider_proxy_locations,
+    BrowserProvider, CreateBrowserProfile, FairSearchPool, PracticeBrowser, ProviderBrowserSession, ProviderError,
+    ProviderProfile, StartBrowser, UpdateBrowserProfile, proxy_locations as provider_proxy_locations,
 };
 use crate::recordings::RecordingStore;
 use crate::store::{
@@ -52,13 +55,17 @@ use crate::store::{
 };
 use crate::url_policy::{has_forbidden_host, is_https_or_loopback_http};
 
+mod cut_off_starts;
 mod login;
+mod long_fetch;
 mod recording_storage;
+mod stopping;
 mod usage_limits;
 
 const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
 const PROFILE_RECONCILIATION_ITEM_TIMEOUT: Duration = Duration::from_secs(10);
 const PROFILE_RECONCILIATION_CONCURRENCY: usize = 8;
+const PROFILE_CLAIM_SPARE: Duration = Duration::from_secs(10);
 // stop_browser_confirmed can spend one 70-second Browser Use timeout on PATCH
 // and another on its GET reconciliation. The attempt budget leaves 40 seconds
 // for durable finalization, and the lease adds another 30
@@ -80,6 +87,8 @@ const RECORDING_RECONCILIATION_MAX_BACKOFF: Duration = Duration::from_secs(300);
 // takes a few provider round trips and has finished before anyone asks.
 const LANGUAGE_READY_LIMIT: Duration = Duration::from_secs(3);
 
+const READY_LIMIT: Duration = Duration::from_secs(2);
+
 #[derive(Clone)]
 pub struct AppState {
     store: Store,
@@ -88,11 +97,20 @@ pub struct AppState {
     browser: Arc<dyn BrowserProvider>,
     search: Option<Arc<FairSearchPool>>,
     public_origin: Arc<str>,
+    /// This backend, as programs reach it.
+    backend_url: Arc<str>,
     proxy_locations: Arc<Vec<ProxyLocation>>,
-    session_locks: SessionLocks,
     usage_limits: usage_limits::UsageLimitsCache,
+    /// How long a fetch stays silent.
+    fetch_patience: Duration,
     language: Option<LanguageKeepers>,
+    /// Rings when a session's page language may need a new keeper.
+    language_wanted: Arc<Notify>,
     recordings: Option<Arc<RecordingStore>>,
+    /// A trial run on a copy of the records. See `for_practice`.
+    practice: bool,
+    /// Set once this copy is told to stop: the moment when every request has to answer with what it has.
+    stopping: Arc<watch::Sender<Option<Instant>>>,
 }
 
 impl AppState {
@@ -104,7 +122,7 @@ impl AppState {
         browser: Arc<dyn BrowserProvider>,
         search: Option<Arc<FairSearchPool>>,
     ) -> Result<Self, String> {
-        let parsed = Url::parse(public_origin.as_ref()).map_err(|_| "SB_ORIGIN must be an HTTP(S) URL")?;
+        let parsed = Url::parse(public_origin.as_ref()).map_err(|_| "SILICON_BROWSER_URL must be an HTTP(S) URL")?;
         if !matches!(parsed.scheme(), "http" | "https")
             || parsed.host_str().is_none()
             || !parsed.username().is_empty()
@@ -114,7 +132,7 @@ impl AppState {
             || parsed.path() != "/"
             || !is_https_or_loopback_http(&parsed)
         {
-            return Err("SB_ORIGIN must be an HTTP(S) URL".into());
+            return Err("SILICON_BROWSER_URL must be an HTTP(S) URL".into());
         }
         Ok(Self {
             store,
@@ -123,12 +141,78 @@ impl AppState {
             browser,
             search,
             public_origin: Arc::from(parsed.as_str().trim_end_matches('/')),
+            backend_url: Arc::from(BROWSER_BACKEND_URL),
             proxy_locations: Arc::new(default_proxy_locations()),
-            session_locks: SessionLocks::default(),
             usage_limits: usage_limits::UsageLimitsCache::default(),
+            fetch_patience: long_fetch::PATIENCE,
             language: None,
+            language_wanted: Arc::default(),
             recordings: None,
+            practice: false,
+            stopping: Arc::new(watch::Sender::new(None)),
         })
+    }
+
+    pub fn with_backend_url(mut self, url: &str) -> Self {
+        self.backend_url = Arc::from(url);
+        self
+    }
+
+    /// Serve a copy of the records and leave everything real alone: no provider is called, no browser is
+    /// connected to, no timer runs, and no stored secret is read.
+    pub fn for_practice(mut self) -> Self {
+        self.practice = true;
+        self.store = self.store.for_practice();
+        self.browser = Arc::new(PracticeBrowser);
+        self.search = None;
+        self.language = None;
+        self.recordings = None;
+        self
+    }
+
+    /// Ask before anything which needs a provider, a browser or the video storage.
+    fn needs_the_real_thing(&self) -> Result<(), ApiFailure> {
+        if self.practice { Err(ApiFailure::practice_copy()) } else { Ok(()) }
+    }
+
+    /// This copy is going away: `/readyz` says so from now on, no timer starts new work, and other
+    /// copies take over what needs no request, such as page languages. A long request which can answer with
+    /// a part of its work does so at `answer_by`.
+    pub async fn stop(&self, answer_by: Instant) {
+        self.stopping.send_replace(Some(answer_by));
+        if let Some(keepers) = &self.language {
+            keepers.leave().await;
+        }
+    }
+
+    /// Let other copies take over at once what this one had claimed. Call it when nothing runs any more.
+    pub async fn give_back(&self) {
+        let (stops, work, languages) =
+            tokio::join!(self.store.release_stops(), self.store.release_work(), self.store.release_languages());
+        for result in [stops, work, languages] {
+            if let Err(error) = result {
+                tracing::warn!(%error, "could not give back a claim; it ends by itself");
+            }
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.borrow().is_some()
+    }
+
+    /// Returns when this copy is told to stop.
+    async fn stopped(&self) {
+        // The sender lives as long as this state, so waiting cannot fail.
+        let _ = self.stopping.subscribe().wait_for(Option::is_some).await;
+    }
+
+    /// Returns when this copy is told to stop and has no time left to wait for anybody.
+    async fn out_of_time(&self) {
+        self.stopped().await;
+        let answer_by = *self.stopping.borrow();
+        if let Some(answer_by) = answer_by {
+            tokio::time::sleep_until(answer_by).await;
+        }
     }
 
     /// Keep each browser's pages in its session's language instead of its exit location's.
@@ -137,16 +221,18 @@ impl AppState {
         self
     }
 
-    fn keep_language(&self, session: &Session, cdp_url: &str) {
+    async fn keep_language(&self, session: &Session, cdp_url: &str) {
         if let (Some(keepers), Some(language)) = (&self.language, &session.language)
             && needs_keeper(language, session.location.as_ref().map(|location| location.code.as_str()))
         {
-            keepers.keep(LanguageTarget {
-                session_id: session.id.clone(),
-                cdp_url: cdp_url.into(),
-                language: language.clone(),
-                expires_at: session.expires_at,
-            });
+            keepers
+                .keep(LanguageTarget {
+                    session_id: session.id.clone(),
+                    cdp_url: cdp_url.into(),
+                    language: language.clone(),
+                    expires_at: session.expires_at,
+                })
+                .await;
         }
     }
 
@@ -156,15 +242,34 @@ impl AppState {
         }
     }
 
-    fn stop_language(&self, session_id: &str) {
+    async fn stop_language(&self, session_id: &str) {
         if let Some(keepers) = &self.language {
-            keepers.stop(session_id);
+            keepers.stop(session_id).await;
+        }
+    }
+
+    async fn renew_languages(&self) {
+        if let Some(keepers) = &self.language {
+            keepers.renew().await;
+        }
+    }
+
+    /// A message from another copy of the server.
+    pub fn hear(&self, message: &copies::Message) {
+        match message {
+            copies::Message::LanguageFree | copies::Message::Missed => self.language_wanted.notify_one(),
+            copies::Message::LanguageStopped(session_id) => {
+                if let Some(keepers) = &self.language {
+                    keepers.drop_keeper(session_id);
+                }
+            }
+            copies::Message::AccountsChanged => {}
         }
     }
 
     pub async fn reconcile_languages_once(&self) -> Result<(), StoreError> {
         if let Some(keepers) = &self.language {
-            keepers.reconcile(self.store.language_targets(&self.secrets, Utc::now()).await?);
+            keepers.reconcile(self.store.language_targets(&self.secrets, Utc::now()).await?).await;
         }
         Ok(())
     }
@@ -186,6 +291,10 @@ impl AppState {
         let pending = self.store.provisioning_profiles().await?;
         let mut activated = 0;
         for batch in pending.chunks(PROFILE_RECONCILIATION_CONCURRENCY) {
+            // One copy asks the provider for all. Its claim covers this batch and its next turn.
+            if self.is_stopping() || !self.store.claim_work("profiles", item_timeout + PROFILE_CLAIM_SPARE).await? {
+                break;
+            }
             let mut workers = tokio::task::JoinSet::new();
             for profile in batch.iter().cloned() {
                 let state = self.clone();
@@ -279,11 +388,11 @@ impl AppState {
         item_timeout: Duration,
         cycle_budget: Duration,
     ) -> Result<usize, StoreError> {
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let deadline = started + cycle_budget;
         let mut count = 0;
         loop {
-            if deadline.saturating_duration_since(tokio::time::Instant::now()) < item_timeout {
+            if deadline.saturating_duration_since(Instant::now()) < item_timeout {
                 break;
             }
             let batch_now = now
@@ -455,11 +564,11 @@ impl AppState {
         attempt_budget: Duration,
         cycle_budget: Duration,
     ) -> Result<usize, StoreError> {
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let deadline = started + cycle_budget;
         let mut count = 0;
         loop {
-            if deadline.saturating_duration_since(tokio::time::Instant::now()) < attempt_budget {
+            if self.is_stopping() || deadline.saturating_duration_since(Instant::now()) < attempt_budget {
                 break;
             }
             let now = Utc::now();
@@ -507,12 +616,8 @@ impl AppState {
     }
 
     async fn reap_claimed_session(&self, session: &crate::store::ExpiringSession) {
-        let gate = self.session_locks.for_session(&session.org_id, &session.session_id).await;
-        let _guard = gate.lock.lock().await;
-
-        // A manual end may have completed while this claim waited for the
-        // in-process session gate. Revalidate both state and lease under the
-        // gate so the reaper cannot issue a second provider stop.
+        // A person who ends this session waits for the same claim, so nobody else stops it
+        // meanwhile. Revalidate both state and lease: the claim may have waited here.
         match self
             .store
             .expired_claim_is_current(&session.org_id, &session.session_id, &session.lease_id, Utc::now())
@@ -540,6 +645,7 @@ impl AppState {
                 return;
             }
         };
+        self.stop_language(&session.session_id).await;
 
         let has_recording_source = if let Some(url) = provider.recording_url.as_deref() {
             if let Err(error) = self
@@ -602,7 +708,7 @@ impl AppState {
     }
 }
 
-/// Native API middleware. `SB_ORIGIN` is the separately hosted frontend origin.
+/// Native API middleware. `SILICON_BROWSER_URL` is the separately hosted frontend origin.
 pub fn production_router(state: AppState) -> Router {
     let origin = HeaderValue::from_str(&state.public_origin).expect("AppState validates an HTTP origin");
     api_middleware(router(state), origin)
@@ -642,6 +748,7 @@ const WEBSITE_SIGN_IN: &str = "/api/v1/auth/attempts";
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/readyz", get(ready))
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/accounts", get(accounts))
         .route("/api/v1/auth/attempts", post(login::begin))
@@ -670,33 +777,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/usage", get(list_usage))
         .route("/api/v1/usage/{session_id}", get(get_usage))
         .route("/api/v1/search", post(search))
-        .route("/api/v1/fetch", post(fetch))
+        .route("/api/v1/fetch", post(long_fetch::fetch))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY))
         .with_state(state)
-}
-
-#[derive(Default)]
-struct SessionGate {
-    lock: Mutex<()>,
-}
-
-#[derive(Clone, Default)]
-struct SessionLocks(Arc<Mutex<HashMap<String, Weak<SessionGate>>>>);
-
-impl SessionLocks {
-    async fn for_session(&self, org_id: &str, session_id: &str) -> Arc<SessionGate> {
-        let key = format!("{org_id}\0{session_id}");
-        let mut locks = self.0.lock().await;
-        locks.retain(|_, lock| lock.strong_count() != 0);
-        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(SessionGate::default());
-        locks.insert(key, Arc::downgrade(&lock));
-        lock
-    }
 }
 
 #[derive(Clone)]
@@ -764,6 +849,20 @@ async fn health() -> impl IntoResponse {
     success(Health { status: "ok" })
 }
 
+/// Whether to send requests here: not before the database answers, and not once this copy is going away.
+/// Other services have their own errors, and taking every copy away would not help them.
+async fn ready(State(state): State<AppState>) -> Response {
+    let reason = if state.is_stopping() {
+        "stopping"
+    } else {
+        match tokio::time::timeout(READY_LIMIT, state.store.ping()).await {
+            Ok(Ok(())) => return Json(serde_json::json!({ "status": "ok" })).into_response(),
+            Ok(Err(_)) | Err(_) => "the database does not answer",
+        }
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "status": reason }))).into_response()
+}
+
 async fn accounts(State(state): State<AppState>) -> impl IntoResponse {
     success(AccountsInfo { app_id: state.identity.app_id().to_owned() })
 }
@@ -817,14 +916,12 @@ async fn exchange_auth(
     let legacy = legacy_partition(input.legacy_partition.as_deref(), input.contract_version)?;
     let request = AuthExchangeRequest { short_lived_token: input.short_lived_token };
     request.validate().map_err(ApiFailure::validation)?;
-    login::claim_token(&state, "exchange", &request.short_lived_token).await?;
-    let exchanged = state
-        .identity
-        .exchange_short_lived_token(ExchangeRequest {
-            idempotency_key: Uuid::new_v4().to_string(),
-            short_lived_token: request.short_lived_token,
-        })
-        .await?;
+    let identity = state.identity.clone();
+    let exchanged = login::submit_token(&state, "exchange", request.short_lived_token, move |token| async move {
+        let idempotency_key = Uuid::new_v4().to_string();
+        identity.exchange_short_lived_token(ExchangeRequest { idempotency_key, short_lived_token: token }).await
+    })
+    .await?;
     let session = auth_session(&state, exchanged).await?;
     let mut response = success(legacy_auth_response(session, legacy)?).into_response();
     response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
@@ -838,14 +935,12 @@ async fn refresh_auth(
     let legacy = legacy_partition(input.legacy_partition.as_deref(), input.contract_version)?;
     let request = AuthRefreshRequest { refresh_token: input.refresh_token };
     request.validate().map_err(ApiFailure::validation)?;
-    login::claim_token(&state, "refresh", &request.refresh_token).await?;
-    let exchanged = state
-        .identity
-        .refresh(RefreshRequest {
-            idempotency_key: stable_idempotency("refresh", &request.refresh_token, WORKSPACE),
-            refresh_token: request.refresh_token,
-        })
-        .await?;
+    let identity = state.identity.clone();
+    let exchanged = login::submit_token(&state, "refresh", request.refresh_token, move |token| async move {
+        let idempotency_key = stable_idempotency("refresh", &token, WORKSPACE);
+        identity.refresh(RefreshRequest { idempotency_key, refresh_token: token }).await
+    })
+    .await?;
     let session = auth_session(&state, exchanged).await?;
     let mut response = success(legacy_auth_response(session, legacy)?).into_response();
     response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
@@ -949,6 +1044,7 @@ async fn create_profile(
     if !state.proxy_locations.iter().any(|location| location.code.eq_ignore_ascii_case(request.location.trim())) {
         return Err(ApiFailure::field("location", "location is not supported by the configured browser provider"));
     }
+    state.needs_the_real_thing()?;
     request.access = resolve_access(&state, &scope.org_id, &request.access).await?;
     let reserved = state
         .store
@@ -1049,6 +1145,9 @@ async fn update_profile(
     let profile = state.store.profile(&scope.org_id, &scope.identity, &profile_id).await.map_err(ApiFailure::from)?;
     if !scope.identity.matches_principal(&profile.owner_id) {
         return Err(ApiFailure::forbidden("only the profile owner may update it"));
+    }
+    if request.name.is_some() {
+        state.needs_the_real_thing()?;
     }
     if let Some(access) = &request.access {
         request.access = Some(resolve_access(&state, &scope.org_id, access).await?);
@@ -1165,6 +1264,7 @@ async fn create_session(
     } else {
         (None, None)
     };
+    state.needs_the_real_thing()?;
     let reserved = state
         .store
         .reserve_session_once(&scope.org_id, &scope.identity, &request, key.as_ref(), Utc::now())
@@ -1193,7 +1293,7 @@ async fn create_session(
                             .activate_session(&scope.org_id, &reserved.id, &runtime, &state.secrets, Utc::now())
                             .await
                             .map_err(ApiFailure::from)?;
-                        state.keep_language(&session, &runtime.cdp_url);
+                        state.keep_language(&session, &runtime.cdp_url).await;
                         return Ok(success(session));
                     }
                     Ok(None) => {
@@ -1237,7 +1337,7 @@ async fn create_session(
     };
     match state.store.activate_session(&scope.org_id, &reserved.id, &runtime, &state.secrets, Utc::now()).await {
         Ok(session) => {
-            state.keep_language(&session, &runtime.cdp_url);
+            state.keep_language(&session, &runtime.cdp_url).await;
             Ok(success(session))
         }
         Err(error) => {
@@ -1263,23 +1363,40 @@ async fn end_session(
 ) -> Result<impl IntoResponse, ApiFailure> {
     let request = json_payload(payload)?;
     request.validate().map_err(ApiFailure::validation)?;
-    let gate = state.session_locks.for_session(&scope.org_id, &session_id).await;
-    let _guard = gate.lock.lock().await;
+    // Only who may see the session gets to wait for it.
     let session = state.store.session(&scope.org_id, &scope.identity, &session_id).await.map_err(ApiFailure::from)?;
+    if session.status == SessionStatus::Active {
+        state.needs_the_real_thing()?;
+    }
+    let claim = state.claim_stop(&scope.org_id, &session_id).await?;
+    let ended = end_claimed_session(&state, &scope, &session_id, &request).await;
+    if let Some(claim) = claim {
+        claim.release().await;
+    }
+    ended.map(success)
+}
+
+async fn end_claimed_session(
+    state: &AppState,
+    scope: &Scope,
+    session_id: &str,
+    request: &SessionEnd,
+) -> Result<Session, ApiFailure> {
+    let session = state.store.session(&scope.org_id, &scope.identity, session_id).await.map_err(ApiFailure::from)?;
     let runtime = state
         .store
-        .begin_end_session(&scope.org_id, &scope.identity, &session_id, &request, &state.secrets)
+        .begin_end_session(&scope.org_id, &scope.identity, session_id, request, &state.secrets)
         .await
         .map_err(ApiFailure::from)?;
     let provider =
         stop_browser_confirmed(state.browser.as_ref(), &runtime.provider_session_id).await.map_err(ApiFailure::from)?;
-    state.stop_language(&session_id);
+    state.stop_language(session_id).await;
 
     let now = Utc::now();
     let has_recording_source = if let Some(url) = provider.recording_url.as_deref() {
         state
             .store
-            .remember_provider_recording_url(&scope.org_id, &session_id, url, &state.secrets)
+            .remember_provider_recording_url(&scope.org_id, session_id, url, &state.secrets)
             .await
             .map_err(ApiFailure::from)?;
         true
@@ -1290,7 +1407,7 @@ async fn end_session(
         &state.store,
         UsageSubject {
             org_id: &scope.org_id,
-            session_id: &session_id,
+            session_id,
             incognito: session.incognito,
             started_at: session.started_at,
         },
@@ -1302,13 +1419,12 @@ async fn end_session(
     .map_err(ApiFailure::from)?;
     let duration = browser_duration_ms(&provider, session.started_at, now);
     if has_recording_source {
-        state.store.mark_recording_pending(&scope.org_id, &session_id, duration, 0).await
+        state.store.mark_recording_pending(&scope.org_id, session_id, duration, 0).await
     } else {
-        state.store.queue_recording_source_resolution(&scope.org_id, &session_id, duration, now).await
+        state.store.queue_recording_source_resolution(&scope.org_id, session_id, duration, now).await
     }
     .map_err(ApiFailure::from)?;
-    let ended = state.store.finalize_end_session(&scope.org_id, &session_id, now).await.map_err(ApiFailure::from)?;
-    Ok(success(ended))
+    state.store.finalize_end_session(&scope.org_id, session_id, now).await.map_err(ApiFailure::from)
 }
 
 async fn live_session(
@@ -1320,6 +1436,7 @@ async fn live_session(
     if session.status != SessionStatus::Active {
         return Err(ApiFailure::conflict("session_not_active", "the session is not active"));
     }
+    state.needs_the_real_thing()?;
     let grant = state
         .secrets
         .seal_for(
@@ -1363,6 +1480,7 @@ async fn redeem_live_session(
     if grant.version != 1 || grant.org_id != scope.org_id || grant.session_id != session_id || grant.expires_at <= now {
         return Err(ApiFailure::bad_request("invalid_live_grant", "live grant is invalid or expired"));
     }
+    state.needs_the_real_thing()?;
     state
         .store
         .associate_participant(
@@ -1392,6 +1510,11 @@ async fn session_connection(
     scope: Scope,
     Path(session_id): Path<String>,
 ) -> Result<Response, ApiFailure> {
+    if state.practice
+        && state.store.session(&scope.org_id, &scope.identity, &session_id).await?.status == SessionStatus::Active
+    {
+        return Err(ApiFailure::practice_copy());
+    }
     let (runtime, expires_at) =
         state.store.connection_runtime(&scope.org_id, &scope.identity, &session_id, &state.secrets, Utc::now()).await?;
     validate_provider_cdp_url(&runtime.cdp_url)?;
@@ -1510,20 +1633,9 @@ async fn search(
 ) -> Result<impl IntoResponse, ApiFailure> {
     let request = json_payload(payload)?;
     request.validate().map_err(ApiFailure::validation)?;
+    state.needs_the_real_thing()?;
     let pool = state.search.as_ref().ok_or_else(ApiFailure::discovery_unavailable)?;
     let result: SearchResponse = pool.search_for(&actor_key(&scope), request).await.map_err(ApiFailure::from)?;
-    Ok(success(result))
-}
-
-async fn fetch(
-    State(state): State<AppState>,
-    scope: Scope,
-    payload: Result<Json<FetchRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, ApiFailure> {
-    let request = json_payload(payload)?;
-    request.validate().map_err(ApiFailure::validation)?;
-    let pool = state.search.as_ref().ok_or_else(ApiFailure::discovery_unavailable)?;
-    let result: FetchResponse = pool.fetch_for(&actor_key(&scope), request).await.map_err(ApiFailure::from)?;
     Ok(success(result))
 }
 
@@ -1834,9 +1946,18 @@ async fn recover_failed_session_start(
     runtime: Option<&ProviderSession>,
     reason: &str,
 ) {
-    let retained_runtime_source = if let Some(runtime) = runtime {
-        match state.store.retain_session_runtime(org_id, &reserved.id, runtime, reason, &state.secrets).await {
-            Ok(()) => runtime.recording_url.is_some(),
+    // Until `_claim` ends, the timer leaves the browser to us.
+    let (retained_runtime_source, _claim) = if let Some(runtime) = runtime {
+        let (lease_id, until) = stopping::new_claim(&state.store);
+        match state
+            .store
+            .retain_session_runtime(org_id, &reserved.id, runtime, reason, (&lease_id, until), &state.secrets)
+            .await
+        {
+            Ok(()) => {
+                let claim = stopping::StopGuard::new(&state.store, org_id, &reserved.id, lease_id);
+                (runtime.recording_url.is_some(), Some(claim))
+            }
             Err(error) => {
                 // Even if this persistence attempt fails, keep the original
                 // starting row. It continues to hold the profile slot unless a
@@ -1846,11 +1967,11 @@ async fn recover_failed_session_start(
                     error = %error,
                     "could not retain runtime after activation failure"
                 );
-                false
+                (false, None)
             }
         }
     } else {
-        false
+        (false, None)
     };
 
     let stopped = match stop_browser_confirmed(state.browser.as_ref(), provider_session_id).await {
@@ -1968,7 +2089,7 @@ fn provider_browser_is_terminal(session: &ProviderBrowserSession) -> bool {
 /// provider-availability dependency. Final stop/reaper sampling remains the
 /// authoritative lifecycle boundary.
 async fn refresh_active_usage(state: &AppState, scope: &Scope, session: &Session) -> bool {
-    if session.status != SessionStatus::Active {
+    if state.practice || session.status != SessionStatus::Active {
         return false;
     }
     let sampled = async {
@@ -2071,9 +2192,9 @@ fn default_proxy_locations() -> Vec<ProxyLocation> {
         .collect()
 }
 
-async fn openapi() -> impl IntoResponse {
+async fn openapi(State(state): State<AppState>) -> impl IntoResponse {
     let headers = [(CONTENT_TYPE, "application/json"), (CACHE_CONTROL, "public, max-age=300")];
-    (headers, crate::openapi::DOCUMENT.as_str())
+    (headers, crate::openapi::served(&state.public_origin, &state.backend_url))
 }
 
 async fn not_found() -> ApiFailure {
@@ -2104,6 +2225,8 @@ struct FailureDiagnostic {
     operation: Option<&'static str>,
     reason: Option<&'static str>,
     upstream_request_id: Option<String>,
+    /// What broke inside the server, from `StoreError::cause`.
+    cause: Option<String>,
 }
 
 impl ApiFailure {
@@ -2163,6 +2286,14 @@ impl ApiFailure {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }
 
+    fn practice_copy() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "practice_copy",
+            "this is a practice copy: it has no browsers, no search and no videos, so nothing was done",
+        )
+    }
+
     fn discovery_unavailable() -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "search_unavailable", "search and fetch are not configured")
     }
@@ -2187,7 +2318,15 @@ impl IntoResponse for ApiFailure {
         let diagnostic = self.diagnostic.take().map(|diagnostic| *diagnostic).unwrap_or_default();
         let error = self.into_api_error();
         let request_id = error.request_id.clone().expect("API failures always carry a request id");
-        if status.is_server_error() {
+        if let Some(cause) = diagnostic.cause {
+            tracing::error!(
+                request_id = %request_id,
+                status = status.as_u16(),
+                code = %error.code,
+                cause,
+                "API request failed inside the server"
+            );
+        } else if status.is_server_error() {
             tracing::warn!(
                 request_id = %request_id,
                 status = status.as_u16(),
@@ -2218,6 +2357,7 @@ impl IntoResponse for ApiFailure {
 impl From<IdentityError> for ApiFailure {
     fn from(error: IdentityError) -> Self {
         match error {
+            IdentityError::NotTaken(error) => Self::from(*error),
             IdentityError::Unauthenticated => Self::unauthenticated(),
             IdentityError::Forbidden => Self::forbidden("this account is not authorized for Browser"),
             IdentityError::CapabilityUnavailable(_) => Self::new(
@@ -2264,6 +2404,7 @@ impl From<IdentityError> for ApiFailure {
 
 impl From<StoreError> for ApiFailure {
     fn from(error: StoreError) -> Self {
+        let cause = error.cause();
         match error {
             StoreError::Invalid(message) => Self::bad_request("invalid_request", message),
             StoreError::NotFound { kind, .. } => {
@@ -2295,8 +2436,16 @@ impl From<StoreError> for ApiFailure {
                 failure.details.insert("status".into(), status);
                 failure
             }
+            StoreError::DatabaseBusy(reason) => {
+                tracing::warn!(reason, "a request found no free database");
+                let mut failure =
+                    Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "the service is busy; nothing was changed");
+                failure.retry_after_ms = Some(1_000);
+                failure
+            }
             StoreError::Database(_) | StoreError::Migration(_) | StoreError::Corrupt { .. } | StoreError::Crypto(_) => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "an internal data operation failed")
+                    .with_diagnostic(FailureDiagnostic { cause: Some(cause), ..Default::default() })
             }
         }
     }
@@ -2306,6 +2455,7 @@ impl From<ProviderError> for ApiFailure {
     fn from(error: ProviderError) -> Self {
         match error {
             ProviderError::InvalidInput(message) => Self::bad_request("invalid_provider_request", message),
+            ProviderError::Practice => Self::practice_copy(),
             ProviderError::Unsupported { feature, .. } => {
                 Self::new(StatusCode::NOT_IMPLEMENTED, "provider_unsupported", format!("{feature} is unavailable"))
             }
@@ -2337,6 +2487,7 @@ impl From<ProviderError> for ApiFailure {
 fn provider_error_kind(error: &ProviderError) -> &'static str {
     match error {
         ProviderError::InvalidInput(_) => "invalid_input",
+        ProviderError::Practice => "practice_copy",
         ProviderError::Unsupported { .. } => "unsupported",
         ProviderError::Transport { .. } => "transport",
         ProviderError::Http { .. } => "http",
@@ -2355,79 +2506,78 @@ fn recording_reconciliation_backoff(attempt: u32) -> Duration {
     )
 }
 
+/// Everything the server does by itself. Every copy runs these timers; the claims in the database decide
+/// which one does a piece of work. They end after [`AppState::stop`], as soon as the work at hand is done.
 pub fn spawn_ttl_reaper(state: AppState, interval: Duration) -> tokio::task::JoinHandle<()> {
+    if state.practice {
+        return tokio::spawn(async {});
+    }
     tokio::spawn(async move {
-        let ttl_state = state.clone();
-        let profile_state = state.clone();
-        let ttl_loop = async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = ttl_state.reap_expired_sessions_once().await {
-                    tracing::error!(error = %error, "TTL reaper iteration failed");
-                }
-            }
-        };
-        let profile_loop = async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = profile_state.reconcile_profiles_once().await {
-                    tracing::error!(error = %error, "profile reconciliation iteration failed");
-                }
-            }
-        };
-        let language_state = state.clone();
-        let language_loop = async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = language_state.reconcile_languages_once().await {
-                    tracing::error!(error = %error, "page language iteration failed");
-                }
-            }
-        };
         let storage = (0..recording_storage::WORKERS).map(|_| {
-            let state = state.clone();
-            async move {
-                let mut timer = tokio::time::interval(interval);
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    timer.tick().await;
-                    if let Err(error) = state.store_next_recording(Utc::now()).await {
-                        tracing::error!(error = %error, "recording storage iteration failed");
-                    }
-                }
-            }
+            repeat(&state, interval, "recording storage", async |state| {
+                state.store_next_recording(Utc::now()).await.map(drop)
+            })
         });
-        let storage_loops = futures_util::future::join_all(storage);
-        let archive_state = state.clone();
-        let archive_loop = async move {
+        tokio::join!(
+            repeat(&state, interval, "TTL reaper", async |state| state.reap_expired_sessions_once().await.map(drop)),
+            repeat(&state, interval, "profile reconciliation", async |state| {
+                state.reconcile_profiles_once().await.map(drop)
+            }),
+            repeat(&state, interval * 4, "cut-off starts", async |state| {
+                state.finish_cut_off_starts_once(Utc::now()).await.map(drop)
+            }),
+            repeat_or_when(&state, interval, &state.language_wanted, "page language", async |state| {
+                state.reconcile_languages_once().await
+            }),
+            repeat(&state, RENEW_EVERY, "page language claims", async |state| {
+                state.renew_languages().await;
+                Ok(())
+            }),
+            repeat(&state, interval, "recording reconciliation", async |state| {
+                state.reconcile_recording_sources_once(Utc::now()).await.map(drop)
+            }),
+            futures_util::future::join_all(storage),
             // Requested videos take hours, so there is no hurry.
-            let mut timer = tokio::time::interval(interval * 20);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = archive_state.refresh_stored_recordings_once(Utc::now()).await {
-                    tracing::error!(error = %error, "recording archive iteration failed");
-                }
-            }
-        };
-        let recording_loop = async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = state.reconcile_recording_sources_once(Utc::now()).await {
-                    tracing::error!(error = %error, "recording reconciliation iteration failed");
-                }
-            }
-        };
-        tokio::join!(ttl_loop, profile_loop, language_loop, recording_loop, storage_loops, archive_loop);
+            repeat(&state, interval * 20, "recording archive", async |state| {
+                state.refresh_stored_recordings_once(Utc::now()).await.map(drop)
+            }),
+            repeat(&state, interval * 240, "old sign-in tokens", async |state| {
+                state.forget_old_tokens_once(Utc::now()).await.map(drop)
+            }),
+        );
     })
+}
+
+async fn repeat(
+    state: &AppState,
+    interval: Duration,
+    name: &'static str,
+    work: impl AsyncFn(&AppState) -> Result<(), StoreError>,
+) {
+    repeat_or_when(state, interval, &Notify::new(), name, work).await;
+}
+
+/// Work on a timer, and as soon as the bell rings.
+async fn repeat_or_when(
+    state: &AppState,
+    interval: Duration,
+    bell: &Notify,
+    name: &'static str,
+    work: impl AsyncFn(&AppState) -> Result<(), StoreError>,
+) {
+    let mut timer = tokio::time::interval(interval);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = state.stopped() => return,
+            _ = timer.tick() => {}
+            () = bell.notified() => {}
+        }
+        if let Err(error) = work(state).await {
+            tracing::error!(timer = name, %error, "a timer's work failed");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2447,7 +2597,22 @@ mod tests {
     mod usage_limits_contract {
         include!("server/usage_limits_tests.rs");
     }
-    use std::collections::HashSet;
+    mod long_fetch {
+        include!("server/long_fetch_tests.rs");
+    }
+    mod practice {
+        include!("server/practice_tests.rs");
+    }
+    mod sign_in {
+        include!("server/sign_in_tests.rs");
+    }
+    mod visibility {
+        include!("server/visibility_tests.rs");
+    }
+    mod copies_contract {
+        include!("server/copies_tests.rs");
+    }
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex as StdMutex;
 
     use async_trait::async_trait;
@@ -2489,6 +2654,12 @@ mod tests {
         terminal_decimals: Option<(String, String, String)>,
         hang_profile_reconciliation: bool,
         hang_recording_reconciliation: bool,
+        unreachable: bool,
+        /// The browser ordered for each session.
+        orders: HashMap<String, String>,
+        finds_orders: bool,
+        /// The answer to an order waits for this. With `false`, so does the order itself.
+        slow_start: Option<(Arc<Notify>, bool)>,
         hanging_browser_stops: HashSet<String>,
         finalize_as_ended_on_stop: Option<(String, String, Store)>,
         /// Number of terminal GET snapshots which should still omit the
@@ -2497,6 +2668,22 @@ mod tests {
     }
 
     impl FakeBrowser {
+        fn order(&self, request: StartBrowser) -> ProviderResult<ProviderBrowserSession> {
+            let mut state = self.state.lock().unwrap();
+            let id = format!("provider-browser-{}", state.browsers.len() + 1);
+            let provider = fake_provider_browser(&id, false);
+            state.orders.insert(request.reconciliation_id.clone(), id.clone());
+            state.last_reconciliation_id = Some(request.reconciliation_id);
+            state.browsers.insert(id, provider.clone());
+            if state.ambiguous_browser_start {
+                if state.malformed_mutation_response {
+                    return Err(provider_contract("malformed committed browser response"));
+                }
+                return Err(ProviderError::Transport { provider: "fake", message: "ambiguous".into() });
+            }
+            Ok(provider)
+        }
+
         fn stopped(&self) -> Vec<String> {
             self.state.lock().unwrap().stopped.clone()
         }
@@ -2558,20 +2745,16 @@ mod tests {
         }
 
         async fn start_browser(&self, request: StartBrowser) -> ProviderResult<ProviderBrowserSession> {
-            let mut state = self.state.lock().unwrap();
-            let id = format!("provider-browser-{}", state.browsers.len() + 1);
-            let provider = fake_provider_browser(&id, false);
-            state.last_reconciliation_id = Some(request.reconciliation_id);
-            state.browsers.insert(id, provider.clone());
-            if state.ambiguous_browser_start {
-                if state.malformed_mutation_response {
-                    return Err(provider_contract("malformed committed browser response"));
-                }
-                return Err(ProviderError::Transport { provider: "fake", message: "ambiguous".into() });
+            let slow = self.state.lock().unwrap().slow_start.clone();
+            if let Some((go_on, false)) = &slow {
+                go_on.notified().await;
             }
-            Ok(provider)
+            let answer = self.order(request);
+            if let Some((go_on, true)) = &slow {
+                go_on.notified().await;
+            }
+            answer
         }
-
         async fn get_browser(&self, id: &str) -> ProviderResult<ProviderBrowserSession> {
             let hang = {
                 let mut state = self.state.lock().unwrap();
@@ -2582,6 +2765,9 @@ mod tests {
                 return std::future::pending().await;
             }
             let mut state = self.state.lock().unwrap();
+            if state.unreachable {
+                return Err(ProviderError::Transport { provider: "fake", message: "away".into() });
+            }
             let materialize = match state.recording_missing_gets.get_mut(id) {
                 Some(remaining) if *remaining != 0 => {
                     *remaining -= 1;
@@ -2661,12 +2847,16 @@ mod tests {
             Ok(self.state.lock().unwrap().profiles.get(user_id).cloned())
         }
 
-        async fn find_browser_by_session_id(
-            &self,
-            _session_id: &str,
-        ) -> ProviderResult<Option<ProviderBrowserSession>> {
-            if self.state.lock().unwrap().empty_browser_reconciliation {
+        async fn find_browser_by_session_id(&self, session_id: &str) -> ProviderResult<Option<ProviderBrowserSession>> {
+            let state = self.state.lock().unwrap();
+            if state.unreachable {
+                return Err(ProviderError::Transport { provider: "fake", message: "away".into() });
+            }
+            if state.empty_browser_reconciliation {
                 return Ok(None);
+            }
+            if state.finds_orders {
+                return Ok(state.orders.get(session_id).and_then(|id| state.browsers.get(id)).cloned());
             }
             Err(ProviderError::Unsupported { provider: "fake", feature: "browser creation reconciliation" })
         }
@@ -2738,7 +2928,7 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let identity = FakeIdentityProvider::new();
         identity.allow_identity("oat_owner", principal("si:owner-1", IdentityKind::Silicon, true));
         identity.allow_identity("oat_viewer", principal("c:viewer-1", IdentityKind::Carbon, true));
@@ -3118,7 +3308,7 @@ mod tests {
         assert_eq!(params["redirect_uri"], "https://browser.example/auth/callback");
         assert_eq!(params["state"], nonce);
         assert_eq!(params["code_challenge_method"], "S256");
-        let sealed: String = sqlx::query_scalar("SELECT code_verifier_enc FROM accounts_login_attempts WHERE id=?")
+        let sealed: String = sqlx::query_scalar("SELECT code_verifier_enc FROM accounts_login_attempts WHERE id=$1")
             .bind(id)
             .fetch_one(fixture.store.pool())
             .await
@@ -3176,10 +3366,14 @@ mod tests {
             serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
             "accounts_token_already_submitted"
         );
+        fixture.identity.fail_refresh(
+            "sar_uncertain",
+            IdentityError::Upstream { kind: UpstreamFailure::Transport, request_id: None, retry_after: None },
+        );
         let refresh = json!({"refresh_token":"sar_uncertain","org_id":"browser"});
         assert_eq!(
             request(&fixture.app, "POST", "/api/v1/auth/refresh", None, Some(refresh.clone())).await.0,
-            StatusCode::UNAUTHORIZED
+            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             request(&fixture.app, "POST", "/api/v1/auth/refresh", None, Some(refresh)).await.0,
@@ -3664,8 +3858,9 @@ mod tests {
             .unwrap();
         fixture.browser.state.lock().unwrap().hang_profile_reconciliation = true;
 
+        // Far below the 10 seconds which one profile gets without this budget, and enough for a busy machine.
         let count = tokio::time::timeout(
-            Duration::from_millis(250),
+            PROFILE_RECONCILIATION_ITEM_TIMEOUT / 2,
             fixture.state.reap_expired_once_with_profile_budget(Duration::from_millis(10)),
         )
         .await
@@ -3752,14 +3947,6 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        let gate = fixture.state.session_locks.for_session("browser", &session.id).await;
-        let guard = gate.lock.lock().await;
-        let state = fixture.state.clone();
-        let claimed = claim.clone();
-        let reaper = tokio::spawn(async move {
-            state.reap_claimed_session(&claimed).await;
-        });
-
         let runtime = fixture
             .store
             .begin_end_session(
@@ -3773,8 +3960,8 @@ mod tests {
             .unwrap();
         stop_browser_confirmed(fixture.browser.as_ref(), &runtime.provider_session_id).await.unwrap();
         fixture.store.finalize_end_session("browser", &session.id, Utc::now()).await.unwrap();
-        drop(guard);
-        tokio::time::timeout(Duration::from_millis(250), reaper).await.unwrap().unwrap();
+        // The timer comes to its claim only now, long after it made it.
+        fixture.state.reap_claimed_session(&claim).await;
 
         assert_eq!(fixture.browser.stopped(), vec!["provider-expired-manual-race"]);
         assert_eq!(fixture.store.session("browser", &owner(), &session.id).await.unwrap().status, SessionStatus::Ended);

@@ -1,9 +1,10 @@
-// After `next build`: put the repository's Markdown and OpenAPI document next to the pages made from them, and write the
-// files which search engines (robots.txt, sitemap.xml) and agents (llms.txt) look for.
-import { copyFile, mkdir, readdir, writeFile } from 'node:fs/promises';
+// Before `next build`: put the repository's Markdown and OpenAPI document next to the pages made from them, and write the
+// files which search engines (robots.txt, sitemap.xml) and agents (llms.txt) look for. All of it lands in public/, unversioned.
+import { copyFile, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { SITE } from './src/lib/endpoints.ts';
 
-const SITE = 'https://browser.teamofsilicons.com';
-const out = new URL('out/', import.meta.url);
+const out = new URL('public/', import.meta.url);
+await rm(new URL('docs/', out), { recursive: true, force: true });
 
 async function publish(source, destination) {
   await mkdir(destination, { recursive: true });

@@ -7,16 +7,17 @@ Login persists across CLI invocations and website reloads. The CLI's
 `browser logout` clears its saved local login.
 
 The native Rust API on AWS owns authorization, profile/session lifecycle,
-recording metadata and resource usage. SQLite stores these
-records on private persistent storage. Accounts UUIDv4s are permanent owner and
+recording metadata and resource usage. All records are in Postgres, so any
+number of identical copies of the API can run. Accounts UUIDv4s are permanent owner and
 access keys; public `c:` and `si:` handles are resolved selectors. Custodians
 receive no implicit access to a Silicon's resources.
 
 The CLI runs its bundled native controller on the caller's machine and
 connects directly to the remote browser. Actions and their output stay outside
 the API. Browser does not collect or send command telemetry, including to
-Space Station. Older clients' command-report requests are rejected. The Next.js website, a static export built with Silicon UI, is served by Caddy on the shared AWS
-host and connects live viewers directly to the browser provider.
+Space Station. Older clients' command-report requests are rejected. The website, built with Next.js
+and Silicon UI, runs on Vercel, calls the API directly and connects live viewers directly to the
+browser provider.
 
 Profiles retain cookies, a stable fingerprint and a fixed proxy location. A
 profile has at most one active session. Incognito sessions have no profile.
