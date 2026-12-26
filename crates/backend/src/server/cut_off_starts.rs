@@ -24,8 +24,8 @@ impl AppState {
                 break;
             }
             let mut workers = tokio::task::JoinSet::new();
-            for (org_id, session) in batch.iter().cloned() {
-                let state = self.clone();
+            for (org_id, session) in batch {
+                let (state, org_id, session) = (self.clone(), org_id.clone(), session.clone());
                 workers.spawn(async move {
                     tokio::time::timeout(ITEM_LIMIT, state.finish_cut_off_start(&org_id, &session)).await
                 });

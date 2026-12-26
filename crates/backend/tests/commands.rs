@@ -200,7 +200,7 @@ fn a_stopping_copy_says_so_still_answers_and_ends_in_time() {
 async fn leave_work_for_the_timers(database: &str) {
     let store = Store::connect(database, 2).await.unwrap();
     let person = Identity {
-        id: "si:owner-1".into(),
+        id: "00000000-0000-4000-8000-000000000001".into(),
         name: "si:owner-1".into(),
         kind: IdentityKind::Silicon,
         tags: Vec::new(),
