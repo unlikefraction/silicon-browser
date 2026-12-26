@@ -1,5 +1,5 @@
-# Backend checks for pull requests and main. The shared deploy workflow keeps deploys off
-# until the SILICON_DEPLOYS variable is deliberately switched on.
+# All backend checks: the Rust tests, then the image with every API call, restarts, `migrate` and `move-data`.
+# On main the shared deploy workflow follows. It deploys nothing until the variable SILICON_DEPLOYS is on.
 name: Backend
 
 on:
@@ -10,9 +10,11 @@ on:
 
 permissions: {}
 
+# A newer push replaces a running check, but never a running deploy. A push and a pull request of the same branch
+# must not share a group: the pull request of next/pods tests nothing itself, and would stop the push that does.
 concurrency:
-  group: backend-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: backend-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 defaults:
   run:
@@ -81,13 +83,19 @@ jobs:
       - name: Tests
         env:
           SB_TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
-        run: cargo test --workspace --all-targets --locked --no-fail-fast
+        run: cargo test --workspace --all-targets --locked --no-fail-fast 2>&1 | tee tests.txt
       - name: Lints
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee lints.txt
       - name: Documentation
         env:
           RUSTDOCFLAGS: -Dwarnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --no-deps --locked 2>&1 | tee docs.txt
+      - name: What failed
+        if: failure()
+        run: |
+          { cat tests.txt lints.txt docs.txt 2>/dev/null || true; } |
+            { grep -E -A7 '^error|panicked at|^test .* FAILED' || true; } | python3 deploy/pods/annotate.py error
 
   images:
     name: Backend image and tests
@@ -112,10 +120,12 @@ jobs:
     secrets:
       aws_account: ${{ secrets.SILICON_AWS_ACCOUNT }}
 
+  # The one result to require for a pull request. It must not say "passed" for next/pods, where the push is tested.
   passed:
     name: Backend checks
     needs: [changes, rust, images]
-    if: ${{ always() && github.event_name == 'pull_request' }}
+    if: ${{ always() && github.event_name == 'pull_request' && needs.changes.result != 'skipped' }}
+    permissions: {}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 5
     steps:

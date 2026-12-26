@@ -69,8 +69,8 @@ optional:
 practice_stand_ins: [SB_PRACTICE_COPY, BROWSER_USE_API_KEY, TINYFISH_API_KEYS, SB_RECORDINGS_COMPRESSOR]
 calls: [accounts]
 size: { cpu: 100m, memory: 128Mi, memory_limit: 256Mi, tmp: 1Mi }   # the server writes no files at all
-# One copy, and an update stops it before the new one starts. This is only because the two copies test
-# (deploy/pods/two-copies.sh) has not passed yet. The two sets, always changed together:
+# One copy, and an update stops it before the new one starts. That takes Browser away for about half a minute. The test
+# with two copies passes too (deploy/pods/two-copies.sh), so both sets work. Always change all values of a set together:
 #   one copy at a time:    update: stop_first, max: 1, stop_seconds: 30, SB_STOP_SECONDS left out (25)
 #   two during an update:  no update line,     max: 6, stop_seconds: 180, SB_STOP_SECONDS: 170 and not optional
 update: stop_first

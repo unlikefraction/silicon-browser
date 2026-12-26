@@ -14,6 +14,9 @@ docker image inspect "$image" >/dev/null || { echo "FAILED: there is no image $i
 quick="${2:-}"
 case "$quick" in "" | --quick) ;; *) echo "FAILED: I don't know $quick"; exit 1 ;; esac
 
+# These versions of the `browser` command must keep working: people have them installed. They come from npm.
+[ -n "$quick" ] || export RELEASED_CLI="${RELEASED_CLI-3.2.0 3.1.0}"
+
 lines=$(mktemp)
 trap 'rm -f "$lines"' EXIT
 results="" failed=""

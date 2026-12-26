@@ -25,12 +25,16 @@ You need Docker, and nothing else:
 It starts Postgres 18, stand-ins for all outside services and the server with a read-only disk, prints one line for
 each check and removes everything again. At the end it gives separate results for one copy, two copies and the API.
 It ends with 0 only if all of them ran and passed. `--quick` after the name leaves out what the API test only sees by
-waiting. GitHub does the same after each push to `next/pods` that changes these files (`pod-two-copies.yml`).
+waiting. It also uses the released `browser` commands named in `test.sh`, which come from npm.
+
+GitHub does the same, and runs all Rust tests, for every pull request and every push to `main` that changes the
+backend (`.github/workflows/backend.yml`). After a merge the shared workflow deploys the image it has just tested, but
+only while the variable `SILICON_DEPLOYS` is `on`.
 
 ## One copy for now
 
-`deploy/pod.yaml` says `update: stop_first`: the old copy ends, then the new one starts. **What is missing for two
-copies: the two copies test has not run yet.** When it passes, `deploy/pod.yaml` gets its other set of values.
+`deploy/pod.yaml` says `update: stop_first`: the old copy ends, then the new one starts. The server is ready for two
+copies, and the test with two copies passes. To switch, give `deploy/pod.yaml` its other set of values.
 
 Until then an update takes Browser away for about half a minute. Starting or ending a browser can fail once at that
 moment. The new copy then finishes it or cleans it up, a start about 7 minutes later.
@@ -107,4 +111,15 @@ out to the internet and these settings instead of the real ones:
 
 ## Known gaps
 
-- No result yet: the tests of this folder have not passed once.
+- S3 and Lambda were only tried with stand-ins. The server signs its requests to AWS itself, so look at the first
+  stored video after going live.
+- A long fetch was not yet tried through the load balancer in front of the pods.
+- Each copy has its own queue for fetches. With two copies, one person can use both.
+
+## Numbers
+
+Measured on 26 December 2026 with GitHub's ARM machines:
+
+- The image has 54 MB. A copy with nothing to do uses 4 MB of memory.
+- `move-data` copied and compared 201,000 rows (90 MB) in 20 seconds with 8 MB of memory. Try it again with
+  `bash deploy/pods/two-copies.sh IMAGE move 20000`.
