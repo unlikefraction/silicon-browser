@@ -388,7 +388,7 @@ scenario('profiles: pending IDs, activation, handle rename, and immutable access
   const grants = page.getByRole('list', { name: 'Current access' }), tags = page.getByLabel('Add people or Silicons');
   await grants.getByText('c:ada', { exact: true }).waitFor();
   assert.equal(await grants.getByRole('button', { name: 'Remove c:ada', exact: true }).count(), 0, 'owner access cannot be removed');
-  for (const invalid of ['si:Atlas', 'c:ab', 'si:with.dot', ATLAS.id]) {
+  for (const invalid of ['si:Atlas', 'c:ab', 'c:ada.ab', 'si:with.two.dots', ATLAS.id]) {
     await tags.fill(invalid); await tags.press('Enter');
     await page.getByRole('button', { name: 'Save changes' }).click();
     await page.getByRole('alert').getByText('Enter a Carbon ID (c:handle) or Silicon ID (si:handle).').waitFor();

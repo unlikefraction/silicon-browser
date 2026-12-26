@@ -74,7 +74,8 @@ test('Next.js serves the dashboard, sign-in and redirects, passes nothing on to 
 
 test('Vercel builds with the pinned tools, and the build checks what it made', async () => {
   const config = await readJson('../vercel.json'), pkg = await readJson('../package.json');
-  assert.deepEqual(Object.keys(config).sort(), ['$schema', 'buildCommand', 'framework', 'git', 'installCommand', 'outputDirectory'], 'routes and headers are in next.config.mjs only');
+  assert.deepEqual(Object.keys(config).sort(), ['$schema', 'buildCommand', 'framework', 'git', 'installCommand', 'outputDirectory', 'regions'], 'routes and headers are in next.config.mjs only');
+  assert.deepEqual(config.regions, ['bom1'], 'the website runs in Mumbai, next to the backend');
   assert.deepEqual(config.git, { deploymentEnabled: { 'next/pods': false } }, 'every other branch is built');
   assert.equal(config.framework, 'nextjs'); assert.equal(config.outputDirectory, '.next');
   assert.equal(config.buildCommand, `npx --yes ${pkg.packageManager} run build`);
