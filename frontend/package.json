@@ -11,7 +11,7 @@
     "e2e": "node scripts/e2e.mjs"
   },
   "dependencies": {
-    "@teamofsilicons/silicon-ui": "0.9.0",
+    "@teamofsilicons/silicon-ui": "0.10.0",
     "lucide-react": "1.48.0",
     "next": "16.3.6",
     "react": "19.3.0",

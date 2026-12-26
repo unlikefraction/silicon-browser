@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@teamofsilicons/silicon-ui':
-        specifier: 0.9.0
-        version: 0.9.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+        specifier: 0.10.0
+        version: 0.10.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       lucide-react:
         specifier: 1.48.0
         version: 1.48.0(react@19.3.0)
@@ -1049,8 +1049,8 @@ packages:
   '@swc/helpers@0.5.23':
     resolution: {integrity: sha512-5lSsMOTXURePglDfvuAQUqkGek9Hg2kksOYay2m0+XR++b2NWYL/4sWyuvVBIs8oKnJaxkdi9whaL/sqN13afw==}
 
-  '@teamofsilicons/silicon-ui@0.9.0':
-    resolution: {integrity: sha512-xlKgnpnPKo2Q01NjXjwSmo+tRK8jAw3wBhxgL84vMjxgUs3pf1yNIIzgpI/kGd5Zx0h5oIZb0W0xpkiPUfs5cw==}
+  '@teamofsilicons/silicon-ui@0.10.0':
+    resolution: {integrity: sha512-uy9mCWFziLSUTX/d/iVuBQVNYxJ/yfUOAtYunv0/2U8hYfG2Ixi2LFeI+w56pDWkoqJaefznKq3TPgIh55AeBg==}
     hasBin: true
     peerDependencies:
       eslint: '>=9'
@@ -2128,7 +2128,7 @@ snapshots:
     dependencies:
       tslib: 2.8.1
 
-  '@teamofsilicons/silicon-ui@0.9.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
+  '@teamofsilicons/silicon-ui@0.10.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)':
     dependencies:
       '@radix-ui/react-accordion': 1.3.6(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
       '@radix-ui/react-checkbox': 1.4.6(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
