@@ -46,35 +46,88 @@ makes pages open in the session's language. The host therefore needs outbound
 HTTPS to the browser provider. If that connection fails, the session still works,
 in the language of its location.
 
-Migrations 0016 to 0018 run at the first start: labels of shared accounts, the
-session language, and the keys of create requests with two indexes. The
-previous release refuses to start on a database which has them, so take a backup
-first: rolling back means restoring it.
-
 Deploy the API before a CLI or website which uses `--language`, pages or
 `Idempotency-Key`: the previous API refuses request fields it does not know.
 
-Keep SQLite WAL data on private persistent local storage. Retain the stable
-`SB_ENCRYPTION_KEY` across restarts and upgrades. Terminate HTTPS at ingress.
-`/healthz` verifies process availability; test authenticated API/provider paths
-separately. Existing systemd and AWS infrastructure templates can host the
-binary, but their stored runtime secret must be updated to Accounts variables.
+Retain the stable `SB_ENCRYPTION_KEY` across restarts and upgrades. Terminate HTTPS at
+ingress, and let nothing in between collect answers before passing them on: a long
+`fetch` keeps its connection alive with single spaces. The log is one JSON object a line.
+
+`/healthz` says that the process runs and asks nobody. `/readyz` answers 200 while the
+database answers, and 503 from the moment the server is told to stop. Test authenticated
+API and provider paths separately.
+
 AWS IAM instance roles in infrastructure templates are infrastructure access
 controls and are unrelated to the retired Silicon IAM identity service.
 
-The Accounts release defaults to `silicon-browser-accounts.db` and checks its
-authorization schema before serving. Do not point it at the previous IAM
-resource database. Preserve that database, encryption key and delivery receipts;
-importing ownership requires an authenticated mapping to permanent Accounts
-UUIDv4s. Never infer continuity from a reused c:/si: handle. The existing
-Accounts database's coordinated UUIDv4 cutover is recorded in
-[the migration runbook and evidence](ACCOUNT_UUID_CUTOVER.md); it is separate
-from the preserved IAM database. Historical SQL
-migrations remain unchanged so backups retain their original checksums.
+## Database
 
-The backup service reads the API's runtime environment and working directory,
-so it snapshots the file selected by `SB_DATABASE_URL`. Confirm that setting
-points to the new Accounts database; retain the previous database separately.
+All records are in Postgres, in the database `SB_DATABASE_URL` names. There is no
+default. Use Postgres 18, like our tests.
+
+- `silicon-browser-backend migrate` prepares the database. Run it once before each
+  update. `serve`, which is also what happens without a command, changes no tables: it
+  refuses to start on a database which lacks something, and says so. A database which a
+  newer release has prepared is accepted, so a release can be taken back.
+- To check the server's certificate, end the address with
+  `?sslmode=verify-full&sslrootcert=/path/to/certificates.pem`.
+- One copy opens up to `SB_DATABASE_CONNECTIONS` connections, 5 by default and 2 at
+  least. One of them only listens for messages from other copies. It needs a real
+  connection, so a pooler between Browser and Postgres must be in session mode.
+- When no connection is free for 10 seconds, or another change takes too long, a request
+  answers `503 busy`.
+- Back up the database with your Postgres service's own backups, and keep
+  `SB_ENCRYPTION_KEY` apart from them. Without that key, saved links and running browsers
+  cannot be read.
+
+Records from the time before Postgres are in a SQLite file. An address which starts with
+`sqlite:` is refused. [Browser as pods](../deploy/pods/README.md#move-the-old-records)
+describes how to copy them, once, with `move-data`. The move needs a file from Browser
+3.2.0 with permanent account IDs. The command `--migrate-account-uuids` for older files is
+no longer part of the server; use release 3.2.0 for it, as in
+[the account cutover](ACCOUNT_UUID_CUTOVER.md). Never point Browser at the earlier IAM
+database: ownership is never guessed from a `c:` or `si:` name.
+
+### Several copies
+
+Any number of identical copies can use one database. They share everything that matters:
+who stops a session, who keeps the language of its pages, the limits of the search keys,
+and which work on a timer is whose. What a copy claims ends by itself when the copy dies:
+after 12 seconds for page languages, about 2 minutes for the end of a session, 7 minutes for
+a start, and 20 minutes for a video which is being stored. Then another copy goes on.
+
+After SIGTERM a copy says so in `/readyz`, starts no new work, still answers for 3 seconds,
+finishes the requests which are running, and gives back its claims. A long `fetch` answers with
+the pages it has 6 seconds before the end. A start or an end of a session which is cut off is
+finished by another copy, or by the next one. `SB_STOP_SECONDS` is the most it may take, 25 by
+default and 10 to 170 allowed. Give the process a few seconds more before it is killed.
+
+### A practice copy
+
+`SB_PRACTICE_COPY=true` is for a trial run on a copy of the records. The server then calls
+no provider, connects to no browser, runs no timer and reads no stored secret. What needs
+one of them answers `503 practice_copy`. It still asks Accounts who is signed in, so set
+`SILICON_ACCOUNTS_BACKEND_URL` to a practice copy of Accounts.
+
+`BROWSER_USE_API_KEY`, `TINYFISH_API_KEYS` and `SB_RECORDINGS_COMPRESSOR` must be empty or
+the word `practice`, so that no real key can get there by mistake. `SB_RECORDINGS_BUCKET` is
+ignored. A real server refuses to start with that word as a key.
+
+### What the server does by itself
+
+- Every 15 seconds: ends sessions whose time is over, and finishes ends which were cut off or
+  which the provider refused.
+- Every 15 seconds: finishes profiles the provider has not confirmed yet.
+- Every 15 seconds: looks for recordings which are ready, and stores up to 3 at a time.
+- Every 15 seconds: makes sure that every browser which needs it has its page language.
+- Every minute: finishes or fails starts which were cut off more than 7 minutes ago.
+- Every 5 minutes: looks at recordings which come back from the archive, and marks those
+  whose video has been deleted.
+- Every 4 seconds, while it keeps page languages: renews its claims on them.
+- Always: listens for messages from other copies, and keeps one connection to each browser
+  whose pages need a language.
+- With every sign-in attempt it deletes attempts which are over, and with every new profile
+  or session the keys of create requests older than 24 hours.
 
 ## Register sign-in
 
@@ -217,8 +270,14 @@ starts. It sets `SB_RECORDINGS_BUCKET`, `SB_RECORDINGS_COMPRESSOR` and `SB_RECOR
 Without them the API hands out the provider's own links, as before. To go back, remove the file
 and restart the API.
 
-A failed recording is tried 10 times over a day and a half. Then it is marked `failed` and the API
-logs `gave up storing a recording`. The function logs one line for each video, with its size
+The API needs no AWS keys of its own. It uses, in this order: keys in the environment, the pod's web
+identity, the pod's credentials address, and the role of the machine. A pod's setting which does not
+work never leads to the role of the machine.
+
+When the provider, the bucket or the function cannot be reached or refuses us, a recording waits and
+the API logs `recordings cannot be stored at the moment` each time. Only what is wrong with the
+recording itself counts as a try. After 10 tries over a day and a half it is marked `failed` and the
+API logs `gave up storing a recording`. The function logs one line for each video, with its size
 before and after, in `/aws/lambda/silicon-browser-production-recording-compressor`.
 
 ## Release

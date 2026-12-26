@@ -1,5 +1,8 @@
 # Existing Accounts UUID cutover
 
+The command `--migrate-account-uuids` is part of the server up to Browser 3.2.0, which
+kept its records in SQLite. Later servers use Postgres and have no such command.
+
 The production cutover below was completed on October 10, 2026. Browser 3.0.0
 retains historical database rows for recovery, but removes command reporting,
 command-log APIs and exports. New CLI versions discard queued legacy reports.

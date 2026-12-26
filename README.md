@@ -140,7 +140,8 @@ headless Google Chrome against a mocked API. See
 [deployment](docs/DEPLOYMENT.md), [frontend setup](frontend/README.md), and the
 [CLI reference](docs/CLI.md).
 
-The default database is `silicon-browser-accounts.db`. Keep the previous IAM
+All records are in Postgres, in the database which `SB_DATABASE_URL` names; see
+[the database](docs/DEPLOYMENT.md#database). Keep the previous IAM
 database, encryption key and recording receipts as a separate backup. Startup
 refuses to reinterpret existing IAM resources as Accounts ownership. Account
 migration requires a verified old-principal-to-Accounts-UUID mapping; handles
