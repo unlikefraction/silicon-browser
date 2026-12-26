@@ -137,7 +137,7 @@ settings=(
     --env TINYFISH_SEARCH_URL=http://127.0.0.1:9103/search --env TINYFISH_FETCH_URL=http://127.0.0.1:9103/fetch
     --env TINYFISH_API_KEYS=stand-in
     --env "SB_STOP_SECONDS=$([ "$mode" = one ] && echo 25 || echo 170)"   # both sets of deploy/pod.yaml
-    --env SB_RECORDINGS_BUCKET=recordings --env SB_RECORDINGS_COMPRESSOR=compressor
+    --env SB_RECORDINGS_BUCKET=stand-in-videos --env SB_RECORDINGS_COMPRESSOR=stand-in-compressor
     --env AWS_ENDPOINT_URL_S3=http://127.0.0.1:9104 --env AWS_ENDPOINT_URL_LAMBDA=http://127.0.0.1:9105
     --env AWS_ACCESS_KEY_ID=stand-in --env AWS_SECRET_ACCESS_KEY=stand-in
 )
@@ -157,14 +157,26 @@ if [ "$mode" = one ]; then
     docker stats --no-stream --format 'memory with nothing to do: {{.MemUsage}}' "$run-copy-1"
 fi
 
-check shared
-check message
+# Runs one part. If it fails, the others are tried all the same, so that one run shows everything.
+failed=""
+part() {
+    set +e
+    (set -e; "$@")
+    [ $? = 0 ] || failed=1
+    set -e
+}
 
+part check shared
+part check message
+
+timed() {
 # The shortest session lasts 15 minutes, so let these begin 16 minutes earlier, with the same length.
 check timed-start
 earlier() { echo "$1 = to_char(((left($1, 19) || 'Z')::timestamptz - interval '16 minutes') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') || substr($1, 20)"; }
 sql browser --command "UPDATE sessions SET $(earlier started_at), $(earlier expires_at) WHERE name LIKE 'timed %'"
 check timed
+}
+part timed
 
 # Asks copy 1 to end, and wants it to do so by itself.
 stop_1() {
@@ -186,10 +198,12 @@ if [ "$mode" = two ]; then
     start 1
     start 2
     check ready
-    check kept
+    part check kept
+    [ -z "$failed" ] || exit 1
     exit 0
 fi
 
+restarts() {
 check restarts &
 checking=$!
 sleep 4
@@ -205,8 +219,11 @@ check ready
 sleep 2
 docker exec "$run-checks" touch /tmp/enough
 wait "$checking" || exit 1
-check kept
+}
+part restarts
+part check kept
 
+old_records() {
 prepare_move
 for again in "" "" --check; do
     move "$again"
@@ -214,7 +231,10 @@ for again in "" "" --check; do
     echo "$said" | grep -q "tables with $rows rows, both sides are equal" || fail "6: not all $rows rows arrived: $said"
 done
 echo "ok 6. $rows old records copied from a disk that cannot be written, and nothing doubled by a second run"
+}
+part old_records
 
+certificates() {
 # Every connection above was encrypted, and a database that cannot prove who it is gets no password.
 open=$(sql browser --command "SELECT count(*) FILTER (WHERE s.ssl) || ' ' || count(*) FILTER (WHERE NOT s.ssl)
     FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'silicon-browser'")
@@ -232,3 +252,6 @@ move --check wrong.pem
 [ "$code" = 1 ] || fail "7: move-data with a wrong root certificate ended with code $code"
 echo "$said" | grep -q "encrypted connection to Postgres failed" || fail "7: move-data failed for another reason: $said"
 echo "ok 7. All connections to Postgres are encrypted, and a wrong certificate is refused by migrate, serve and move-data"
+}
+part certificates
+[ -z "$failed" ] || exit 1
