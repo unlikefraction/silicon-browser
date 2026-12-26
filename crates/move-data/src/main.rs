@@ -25,13 +25,18 @@ async fn main() -> ExitCode {
         eprintln!("SB_DATABASE_URL is not set");
         return ExitCode::from(2);
     };
+    let started = std::time::Instant::now();
+    let megabytes = std::fs::metadata(&from).map_or(0.0, |file| file.len() as f64 / 1_000_000.0);
     match silicon_browser_move_data::run(&from, address.trim(), check).await {
         Ok(tables) => {
             let width = tables.iter().map(|table| table.name.len()).max().unwrap_or_default();
             for table in &tables {
                 println!("{:width$}  {:>10} rows  sha256 {}", table.name, table.rows, table.sha256);
             }
-            println!("{} tables, both sides are equal.", tables.len());
+            let rows: u64 = tables.iter().map(|table| table.rows).sum();
+            let seconds = started.elapsed().as_secs_f64();
+            println!("{} tables with {rows} rows, both sides are equal.", tables.len());
+            println!("The old file has {megabytes:.1} MB. This took {seconds:.1} seconds.");
             ExitCode::SUCCESS
         }
         Err(problem) => {

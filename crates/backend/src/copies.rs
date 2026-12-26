@@ -64,7 +64,9 @@ async fn follow(store: &Store, heard: &impl Fn(Message)) -> StoreResult<std::con
             Ok(Ok(None)) => heard(Message::Missed),
             Ok(Err(error)) => return Err(error.into()),
             Err(_) => match timeout(ANSWER, (&mut listener).execute("SELECT 1")).await {
-                Ok(answer) => drop(answer?),
+                Ok(answer) => {
+                    answer?;
+                }
                 Err(_) => return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()).into()),
             },
         }

@@ -1,4 +1,5 @@
 use silicon_browser_shared::UsageLimits;
+use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 use super::*;

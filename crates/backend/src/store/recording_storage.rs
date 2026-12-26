@@ -77,6 +77,26 @@ impl Store {
         Ok(result.rows_affected() != 0)
     }
 
+    /// Try again later, and do not count this try. False when another worker has taken over.
+    pub async fn postpone_recording_storage(
+        &self,
+        claim: &RecordingSourceClaim,
+        next_attempt_at: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        let result = self
+            .write(
+                sqlx::query(
+                    "UPDATE outbox SET next_attempt_at = $1, attempts = attempts - 1 \
+                     WHERE id = $2 AND attempts = $3 AND done_at IS NULL",
+                )
+                .bind(timestamp(next_attempt_at))
+                .bind(&claim.event_id)
+                .bind(i64::from(claim.attempt)),
+            )
+            .await?;
+        Ok(result.rows_affected() != 0)
+    }
+
     /// The video is safe in storage. The provider's link is dropped: nothing needs it any more.
     pub async fn complete_recording_storage(
         &self,
