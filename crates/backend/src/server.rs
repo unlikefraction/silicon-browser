@@ -30,6 +30,7 @@ use silicon_browser_shared::{
     SessionEnd, SessionFilter, SessionStatus, UsageFilter, UsagePredicate, Validate,
 };
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
@@ -108,8 +109,8 @@ pub struct AppState {
     recordings: Option<Arc<RecordingStore>>,
     /// A trial run on a copy of the records. See `for_practice`.
     practice: bool,
-    /// True once this copy is told to stop.
-    stopping: Arc<watch::Sender<bool>>,
+    /// Set once this copy is told to stop: the moment when every request has to answer with what it has.
+    stopping: Arc<watch::Sender<Option<Instant>>>,
 }
 
 impl AppState {
@@ -148,7 +149,7 @@ impl AppState {
             language_wanted: Arc::default(),
             recordings: None,
             practice: false,
-            stopping: Arc::new(watch::Sender::new(false)),
+            stopping: Arc::new(watch::Sender::new(None)),
         })
     }
 
@@ -175,9 +176,10 @@ impl AppState {
     }
 
     /// This copy is going away: `/readyz` says so from now on, no timer starts new work, and other
-    /// copies take over what needs no request, such as page languages.
-    pub async fn stop(&self) {
-        self.stopping.send_replace(true);
+    /// copies take over what needs no request, such as page languages. A long request which can answer with
+    /// a part of its work does so at `answer_by`.
+    pub async fn stop(&self, answer_by: Instant) {
+        self.stopping.send_replace(Some(answer_by));
         if let Some(keepers) = &self.language {
             keepers.leave().await;
         }
@@ -195,13 +197,22 @@ impl AppState {
     }
 
     fn is_stopping(&self) -> bool {
-        *self.stopping.borrow()
+        self.stopping.borrow().is_some()
     }
 
     /// Returns when this copy is told to stop.
     async fn stopped(&self) {
         // The sender lives as long as this state, so waiting cannot fail.
-        let _ = self.stopping.subscribe().wait_for(|stopping| *stopping).await;
+        let _ = self.stopping.subscribe().wait_for(Option::is_some).await;
+    }
+
+    /// Returns when this copy is told to stop and has no time left to wait for anybody.
+    async fn out_of_time(&self) {
+        self.stopped().await;
+        let answer_by = *self.stopping.borrow();
+        if let Some(answer_by) = answer_by {
+            tokio::time::sleep_until(answer_by).await;
+        }
     }
 
     /// Keep each browser's pages in its session's language instead of its exit location's.
@@ -377,11 +388,11 @@ impl AppState {
         item_timeout: Duration,
         cycle_budget: Duration,
     ) -> Result<usize, StoreError> {
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let deadline = started + cycle_budget;
         let mut count = 0;
         loop {
-            if deadline.saturating_duration_since(tokio::time::Instant::now()) < item_timeout {
+            if deadline.saturating_duration_since(Instant::now()) < item_timeout {
                 break;
             }
             let batch_now = now
@@ -553,11 +564,11 @@ impl AppState {
         attempt_budget: Duration,
         cycle_budget: Duration,
     ) -> Result<usize, StoreError> {
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let deadline = started + cycle_budget;
         let mut count = 0;
         loop {
-            if self.is_stopping() || deadline.saturating_duration_since(tokio::time::Instant::now()) < attempt_budget {
+            if self.is_stopping() || deadline.saturating_duration_since(Instant::now()) < attempt_budget {
                 break;
             }
             let now = Utc::now();

@@ -182,23 +182,54 @@ async fn a_long_answer_keeps_every_page_which_fits() {
     assert_eq!(items[14]["error"]["code"], "answer_full");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stopping_copy_ends_a_long_fetch_after_the_group_it_is_loading() {
-    let slow = slow(800, 200).await;
+/// Ask for four groups, and stop the copy while it loads the second one.
+async fn stopped_while_loading(slow: &Slow, time_left: Duration) -> (Duration, Vec<Value>) {
     let urls = groups(&["one", "two", "three", "four"]);
-    let connection = ask(&slow, &urls).await;
-    let answer = tokio::spawn(listen_to(connection));
+    let answer = tokio::spawn(listen_to(ask(slow, &urls).await));
     let started = Instant::now();
     while slow.pages.asked.load(Ordering::SeqCst) < 2 {
         assert!(started.elapsed() < Duration::from_secs(10));
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    slow.state.stop().await;
+    let told = Instant::now();
+    slow.state.stop(told + time_left).await;
     let items = items(&unpack(&answer.await.unwrap().0).1);
+    let took = told.elapsed();
     assert_eq!(slow.pages.asked.load(Ordering::SeqCst), 2, "no new group starts");
-    assert!(items[..20].iter().all(|item| item["status"] == "ok"));
-    assert!(items[20..].iter().all(|item| item["error"]["code"] == "not_loaded"));
-    assert_eq!((items.len(), &items[39]["url"]), (40, &json!(urls[39])));
+    assert_eq!(items.iter().map(|item| item["url"].as_str().unwrap()).collect::<Vec<_>>(), urls);
+    (took, items)
+}
+
+/// The first `loaded` pages are there, and the rest can be asked for again.
+fn assert_loaded(items: &[Value], loaded: usize) {
+    assert_eq!(items.iter().filter(|item| item["status"] == "ok").count(), loaded);
+    assert!(items[..loaded].iter().all(|item| item["status"] == "ok"));
+    for item in &items[loaded..] {
+        assert_eq!((&item["error"]["code"], &item["error"]["retry_after_ms"]), (&json!("not_loaded"), &json!(1_000)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopping_copy_finishes_the_group_it_is_loading_when_there_is_time() {
+    let slow = slow(800, 200).await;
+    let (_, items) = stopped_while_loading(&slow, Duration::from_secs(20)).await;
+    assert_loaded(&items, 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopping_copy_without_time_answers_with_the_pages_it_has() {
+    let slow = slow(4_000, 200).await;
+    let (took, items) = stopped_while_loading(&slow, Duration::from_millis(500)).await;
+    assert!((500..2_500).contains(&took.as_millis()), "the group would take 4 seconds: {took:?}");
+    assert_loaded(&items, 10);
+}
+
+/// Also when nothing was sent yet: a clear answer is better than a closed connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopping_copy_without_time_answers_a_fetch_which_is_still_silent() {
+    let slow = slow(1_000, 30_000).await;
+    let (_, items) = stopped_while_loading(&slow, Duration::from_millis(200)).await;
+    assert_loaded(&items, 10);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

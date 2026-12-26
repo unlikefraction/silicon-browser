@@ -285,7 +285,7 @@ async fn readiness_follows_the_database_and_the_order_to_stop() {
     let two = one.second_copy().await;
     let ready = async |copy: &Fixture| request(&copy.app, "GET", "/readyz", None, None).await.0;
     assert_eq!((ready(&one).await, ready(&two).await), (StatusCode::OK, StatusCode::OK));
-    one.state.stop().await;
+    one.state.stop(tokio::time::Instant::now()).await;
     assert_eq!((ready(&one).await, ready(&two).await), (StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK));
     two.store.pool().close().await;
     assert_eq!(ready(&two).await, StatusCode::SERVICE_UNAVAILABLE);
