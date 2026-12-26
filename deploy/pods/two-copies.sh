@@ -1,53 +1,128 @@
 #!/bin/bash
-# Proves that Browser runs as two copies: bash deploy/pods/two-copies.sh [IMAGE]
+# Proves that Browser runs as two copies: bash deploy/pods/two-copies.sh IMAGE
+# Measures only the move of old records: bash deploy/pods/two-copies.sh IMAGE move SESSIONS
 #
-# Without IMAGE it builds one first. It needs only Docker and uses no port of this computer. Postgres, the
-# stand-ins for the outside services, both copies and the checks share one network of their own, because the
-# server takes plain http only from 127.0.0.1. Everything is removed at the end, also after a failure.
+# IMAGE is a finished image. It needs only Docker and uses no port of this computer. Postgres, the stand-ins
+# for the outside services, both copies and the checks share one network of their own, because the server
+# takes plain http only from 127.0.0.1. Everything is removed at the end, also after a failure.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-run="tos-browser-two-copies-$$"
 image="${1:-}"
+only="${2:-}"
+sessions="${3:-50}"
+[ -n "$image" ] || { echo "FAILED: which image? bash deploy/pods/two-copies.sh IMAGE"; exit 1; }
+
+run="tos-browser-two-copies-$$"
 cleanup() {
     result=$?
     if [ "$result" -ne 0 ]; then
-        for name in copy-1 copy-2; do
+        for name in postgres copy-1 copy-2; do
             echo "--- last lines of $name"; docker logs --tail 15 "$run-$name" 2>&1 || true
         done
     fi
-    docker rm --force --volumes "$run-copy-1" "$run-copy-2" "$run-checks" "$run-stand-ins" "$run-postgres" >/dev/null 2>&1 || true
+    docker rm --force --volumes "$run-copy-1" "$run-copy-2" "$run-once" "$run-checks" "$run-stand-ins" \
+        "$run-postgres" >/dev/null 2>&1 || true
+    docker volume rm --force "$run-certificates" "$run-old" >/dev/null 2>&1 || true
     docker network rm "$run" >/dev/null 2>&1 || true
     exit "$result"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-if [ -z "$image" ]; then
-    image=tos-browser-pod
-    docker build --quiet --tag "$image" . >/dev/null
-fi
-
 # No way out to the internet: a wrong setting must fail here, and not ask a real service.
 docker network create --internal "$run" >/dev/null
-docker run --detach --name "$run-postgres" --network "$run" --env POSTGRES_PASSWORD=test --env POSTGRES_DB=browser \
-    postgres:17-alpine >/dev/null
+
+# As in the cluster: the database has a certificate, and each pod has a file with the roots that it may trust.
+# That file has several there, so it has two here. wrong.pem has only the one that did not sign.
+docker run --rm --name "$run-once" --network none --volume "$run-certificates:/certificates" python:3.13-slim sh -ec '
+cd /certificates
+for name in right other; do
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$name root" -keyout "/tmp/$name.key" -out "/tmp/$name.pem"
+done
+openssl req -newkey rsa:2048 -nodes -subj "/CN=database.test" -keyout server.key -out /tmp/server.csr
+printf "subjectAltName=DNS:database.test\nbasicConstraints=CA:FALSE\n" > /tmp/names
+openssl x509 -req -in /tmp/server.csr -CA /tmp/right.pem -CAkey /tmp/right.key -CAcreateserial -days 2 \
+    -extfile /tmp/names -out server.pem
+cat /tmp/other.pem /tmp/right.pem > rds.pem
+cp /tmp/other.pem wrong.pem
+chmod 644 ./*' >/dev/null 2>&1 || { echo "FAILED: could not make the certificates"; exit 1; }
+
+# Postgres wants its key for itself, so it gets a copy.
+docker run --detach --name "$run-postgres" --network "$run" --add-host database.test:127.0.0.1 \
+    --env POSTGRES_PASSWORD=test --env POSTGRES_DB=browser --volume "$run-certificates:/certificates:ro" \
+    --entrypoint sh postgres:18-alpine -ec '
+install -o postgres -m 600 /certificates/server.key /etc/server.key
+exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/certificates/server.pem -c ssl_key_file=/etc/server.key
+' >/dev/null
+for _ in $(seq 60); do
+    docker exec "$run-postgres" pg_isready --quiet --host 127.0.0.1 --username postgres && break
+    sleep 1
+done
+sql() { docker exec "$run-postgres" psql --quiet --tuples-only --no-align --host 127.0.0.1 --username postgres "$@"; }
+
+# Shows what a command said only if it failed.
+quiet() { said=$("$@" 2>&1) || { echo "FAILED: $1 $2"; echo "$said" | tail -15; exit 1; }; }
+fail() { echo "FAILED $1"; exit 1; }
+
+# As a pod: nothing can be written except /tmp, not an administrator, and no more memory than deploy/pod.yaml gives.
+pod=(--network "container:$run-postgres" --volume "$run-certificates:/certificates:ro" --read-only
+    --tmpfs /tmp:size=1m --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges --memory 256m)
+# The end of the address is the same as in the cluster.
+address() { echo "SB_DATABASE_URL=postgres://postgres:test@${3:-database.test}:5432/$1?sslmode=verify-full&sslrootcert=/certificates/${2:-rds.pem}"; }
+
+# Runs one command to its end. Afterwards $code and $said tell how it went.
+once() {
+    docker run --detach --name "$run-once" "${pod[@]}" "$@" >/dev/null
+    memory="" code=""
+    end=$((SECONDS + 900))
+    [ -n "$only" ] || end=$((SECONDS + 60))
+    while [ "$(docker inspect --format '{{.State.Running}}' "$run-once")" = true ]; do
+        [ -z "$only" ] || memory="$memory $(docker stats --no-stream --format '{{.MemUsage}}' "$run-once" | cut -d/ -f1)"
+        [ "$SECONDS" -lt "$end" ] || { code="none, it still runs"; docker kill "$run-once" >/dev/null; break; }
+        sleep 0.2
+    done
+    code="${code:-$(docker inspect --format '{{.State.ExitCode}}' "$run-once")}"
+    said=$(docker logs "$run-once" 2>&1)
+    docker rm "$run-once" >/dev/null
+}
+# The old records arrive through the program in the image, from a file on a disk that cannot be written.
+move() { # MORE [CERTIFICATE]
+    # shellcheck disable=SC2086 # nothing, or one word
+    once --volume "$run-old:/old:ro" --env "$(address moved "${2:-}")" --entrypoint /move-data "$image" \
+        --from /old/old.db $1
+}
+prepare_move() {
+    rows=$(COPYFILE_DISABLE=1 tar -cf - -C "$PWD/crates/move-data" sqlite-migrations -C "$PWD/deploy/pods" old-records.py |
+        docker run --rm --interactive --name "$run-once" --network none --volume "$run-old:/old" python:3.13-slim sh -ec "
+            tar -xf - -C /tmp; python3 /tmp/old-records.py $sessions /tmp/sqlite-migrations /old/old.db")
+    sql browser --command "CREATE DATABASE moved"
+    quiet docker run --rm "${pod[@]}" --env "$(address moved)" --env SB_ENCRYPTION_KEY="$key" "$image" migrate
+}
+key=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff   # invented, and gone with this test
+
+if [ "$only" = move ]; then
+    prepare_move
+    for again in "" "" --check; do
+        move "$again"
+        [ "$code" = 0 ] || fail "move-data $again: $said"
+        echo "move-data ${again:-(copy and compare)}"; echo "$said" | tail -2; echo "Memory while it ran:$memory"
+    done
+    exit 0
+fi
+
 for name in stand-ins two-copies; do
     [ "$name" = stand-ins ] && container="$run-stand-ins" || container="$run-checks"
     [ "$name" = stand-ins ] && command="python3 -u /stand-ins.py" || command="sleep 3600"
     # shellcheck disable=SC2086
-    docker create --init --name "$container" --network "container:$run-postgres" python:3.13-alpine $command >/dev/null
+    docker create --init --name "$container" --network "container:$run-postgres" python:3.13-slim $command >/dev/null
     docker cp "deploy/pods/$name.py" "$container:/$name.py" >/dev/null
     docker start "$container" >/dev/null
 done
-# Shows what a command said only if it failed.
-quiet() { said=$("$@" 2>&1) || { echo "FAILED: $1 $2"; echo "$said" | tail -15; exit 1; }; }
 check() { docker exec "$run-checks" python3 -u /two-copies.py "$@"; }
 
-# Invented values. The key encrypts what this test writes, and is gone with it.
 settings=(
-    --env SB_DATABASE_URL=postgres://postgres:test@127.0.0.1:5432/browser
-    --env SB_ENCRYPTION_KEY=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
+    --env "SB_ENCRYPTION_KEY=$key"
     --env SILICON_BROWSER_URL=http://127.0.0.1:3000
     --env SILICON_BROWSER_BACKEND_URL=http://127.0.0.1:8081
     --env SILICON_ACCOUNTS_BACKEND_URL=http://127.0.0.1:9101
@@ -60,21 +135,14 @@ settings=(
     --env AWS_ENDPOINT_URL_S3=http://127.0.0.1:9104 --env AWS_ENDPOINT_URL_LAMBDA=http://127.0.0.1:9105
     --env AWS_ACCESS_KEY_ID=stand-in --env AWS_SECRET_ACCESS_KEY=stand-in
 )
-# As a pod: nothing can be written except /tmp, not an administrator, and no more memory than deploy/pod.yaml gives.
-pod=(--network "container:$run-postgres" --read-only --tmpfs /tmp:size=1m --user 65532:65532
-    --cap-drop ALL --security-opt no-new-privileges --memory 256m "${settings[@]}")
 start() {
-    docker run --detach --name "$run-copy-$1" "${pod[@]}" --env "PORT=808$1" "$image" serve >/dev/null
+    docker run --detach --name "$run-copy-$1" "${pod[@]}" "${settings[@]}" --env "$(address browser)" \
+        --env "PORT=808$1" "$image" serve >/dev/null
 }
 
-for _ in $(seq 60); do
-    docker exec "$run-postgres" pg_isready --quiet --host 127.0.0.1 --username postgres && break
-    sleep 1
-done
-quiet docker run --rm --network none --entrypoint /move-data "$image" --help
-quiet docker run --rm "${pod[@]}" "$image" migrate
+quiet docker run --rm "${pod[@]}" "${settings[@]}" --env "$(address browser)" "$image" migrate
 # A second update must not change anything, or an update during work could.
-quiet docker run --rm "${pod[@]}" "$image" migrate
+quiet docker run --rm "${pod[@]}" "${settings[@]}" --env "$(address browser)" "$image" migrate
 start 1
 start 2
 check ready
@@ -86,7 +154,7 @@ docker stats --no-stream --format 'memory of {{.Name}}: {{.MemUsage}}' "$run-cop
 
 # The shortest session lasts 15 minutes, so end the time of these in the database.
 check timed-start
-docker exec "$run-postgres" psql --quiet --host 127.0.0.1 --username postgres browser --command \
+sql browser --command \
     "UPDATE sessions SET expires_at = to_char(now() AT TIME ZONE 'UTC' - interval '1 minute', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') WHERE name LIKE 'timed %'"
 check timed
 
@@ -98,10 +166,7 @@ docker kill --signal TERM "$run-copy-1" >/dev/null
 code=$(docker wait "$run-copy-1")
 took=$(($(date +%s) - before))
 if ! wait "$checking"; then exit 1; fi
-if [ "$code" -ne 0 ] || [ "$took" -gt 25 ]; then
-    echo "FAILED 4: copy 1 ended with code $code after $took seconds"
-    exit 1
-fi
+if [ "$code" -ne 0 ] || [ "$took" -gt 25 ]; then fail "4: copy 1 ended with code $code after $took seconds"; fi
 echo "ok 4. SIGTERM on copy 1 during requests: none failed, copy 2 carried on, copy 1 ended by itself after $took s"
 
 docker rm --force --volumes "$run-copy-1" "$run-copy-2" >/dev/null
@@ -109,3 +174,29 @@ start 1
 start 2
 check ready
 check kept
+
+prepare_move
+for again in "" "" --check; do
+    move "$again"
+    [ "$code" = 0 ] || fail "6: move-data $again ended with code $code: $said"
+    echo "$said" | grep -q "tables with $rows rows, both sides are equal" || fail "6: not all $rows rows arrived: $said"
+done
+echo "ok 6. $rows old records copied from a disk that cannot be written, and nothing doubled by a second run"
+
+# Every connection above was encrypted, and a database that cannot prove who it is gets no password.
+open=$(sql browser --command "SELECT count(*) FILTER (WHERE s.ssl) || ' ' || count(*) FILTER (WHERE NOT s.ssl)
+    FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'silicon-browser'")
+[ "${open% *}" -ge 2 ] && [ "${open#* }" = 0 ] || fail "7: encrypted and open connections of the copies: $open"
+refused() { # WHAT ADDRESS COMMAND
+    once "${settings[@]}" --env "$2" "$image" "$3"
+    case "$code" in 0 | none*) fail "7: $3 with $1 ended with code $code: $said" ;; esac
+    echo "$said" | grep -qi "certificate" || fail "7: $3 with $1 failed for another reason: $said"
+}
+for command in migrate serve; do
+    refused "a wrong root certificate" "$(address browser wrong.pem)" "$command"
+    refused "a wrong name" "$(address browser rds.pem 127.0.0.1)" "$command"
+done
+move --check wrong.pem
+[ "$code" = 1 ] || fail "7: move-data with a wrong root certificate ended with code $code"
+echo "$said" | grep -q "encrypted connection to Postgres failed" || fail "7: move-data failed for another reason: $said"
+echo "ok 7. All connections to Postgres are encrypted, and a wrong certificate is refused by migrate, serve and move-data"

@@ -9,19 +9,23 @@ keeps nothing for itself: all records are in Postgres, all videos are in S3.
 |---|---|
 | `Dockerfile` | The image: `/server`, `/move-data`, certificates, and nothing else. No shell, no Node |
 | `deploy/pod.yaml` | What the server needs: settings, secrets, rights, size |
-| `deploy/pods/two-copies.sh` | The proof that two copies work together |
+| `deploy/pods/test.sh` | Runs all tests against a finished image |
+| `deploy/pods/two-copies.sh` | The proof that two copies work together, and that the old records arrive |
+| `deploy/pods/api-test.sh` | Calls every API route on two copies |
 | `deploy/pods/stand-ins.py` | Plays Accounts, Browser Use, TinyFish, S3 and Lambda for tests |
 | `crates/move-data` | Copies the old SQLite records to Postgres, once |
 
-## Run two copies on your own computer
+## Test an image
 
 You need Docker, and nothing else:
 
-    bash deploy/pods/two-copies.sh
+    docker build --tag tos-browser-pod .
+    bash deploy/pods/test.sh tos-browser-pod
 
-It builds the image, starts Postgres, the stand-ins and two copies with a read-only disk, checks five things and
-removes everything again. It prints one line for each check and ends with an error if one fails. To test an image
-that you already have, give its name: `two-copies.sh NAME`.
+It starts Postgres 18, stand-ins for all outside services and two copies with a read-only disk, prints one line for
+each check and removes everything again. It ends with 0 only if every test ran and passed. The whole test takes about
+15 minutes. `--quick` after the name leaves out what the API test only sees by waiting, and takes about half as long.
+GitHub does the same after each push to `next/pods` that changes these files (`pod-two-copies.yml`).
 
 ## Commands
 
@@ -64,9 +68,13 @@ It looks every 15 seconds, and one copy does each piece of work for all:
 - finishes or cleans up profiles and browsers whose start was interrupted,
 - asks Browser Use for the link of a new recording, and asks the function in `SB_RECORDINGS_COMPRESSOR` to store it.
 
-So a copy of the real records with the real keys would stop the browsers of real people. A practice copy must have
-invented keys, a bucket of its own and no way out to the internet. `deploy/pod.yaml` also names `SB_PRACTICE_COPY`,
-but **the server does not read it yet, so today it protects nothing**.
+So a copy of the real records with the real keys would stop the browsers of real people. A practice copy has no way
+out to the internet and these settings instead of the real ones:
+
+- `SB_PRACTICE_COPY`: `true`
+- `BROWSER_USE_API_KEY`, `TINYFISH_API_KEYS` and `SB_RECORDINGS_COMPRESSOR`: the word `practice`
+
+**The server does not read `SB_PRACTICE_COPY` yet, so today it protects nothing.**
 
 ## What surprises people
 
@@ -79,6 +87,9 @@ but **the server does not read it yet, so today it protects nothing**.
   minutes; after that another copy looks whether the video has arrived, and only asks again if not.
 - **At most 5 connections to Postgres per copy**, and one of them only listens to messages. Change it with
   `SB_DATABASE_CONNECTIONS`.
+- **The connection to Postgres is encrypted and checked.** The address ends with
+  `?sslmode=verify-full&sslrootcert=/certificates/rds.pem`, for the server and for `/move-data`. With a wrong
+  certificate or a wrong name nothing starts.
 - **Plain http works only for 127.0.0.1.** That is why the test puts all containers into one network.
 
 ## Known gaps

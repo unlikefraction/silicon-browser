@@ -10,9 +10,9 @@ needs:
   files:
     # The server only reads here, asks for archived videos back and signs links. The function named in
     # SB_RECORDINGS_COMPRESSOR writes the videos, with a role of its own. deploy/recordings.json has the bucket,
-    # its rules for deleting and the exact rights.
-    # Two rights go beyond reading: s3:ListBucket on this bucket for recordings/*, because without it a missing
-    # video answers 403 instead of 404, and s3:RestoreObject (below).
+    # its rules for deleting and the exact rights. s3:ListBucket is needed too, and comes with every bucket here.
+    # Only s3:RestoreObject (below) goes beyond that.
+    # The bucket exists already and stays: the infrastructure's own settings must name it, or it makes an empty one.
     - name: recordings
       holds: Compressed videos of browser sessions
       env: SB_RECORDINGS_BUCKET
@@ -63,9 +63,9 @@ optional:
   - TINYFISH_FETCH_URL
   - TINYFISH_API_KEYS
   - RUST_LOG
-# A practice copy does not start without a value for each of these in its settings file: true for the first one,
-# invented keys for the others. Without real keys it cannot stop the browsers of real people.
-practice_stand_ins: [SB_PRACTICE_COPY, BROWSER_USE_API_KEY, TINYFISH_API_KEYS]
+# A practice copy needs a value for each of these in its settings file: true for the first one, and the word
+# practice for the others. Without real keys it cannot stop the browsers of real people.
+practice_stand_ins: [SB_PRACTICE_COPY, BROWSER_USE_API_KEY, TINYFISH_API_KEYS, SB_RECORDINGS_COMPRESSOR]
 calls: [accounts]
 size: { cpu: 100m, memory: 128Mi, memory_limit: 256Mi, tmp: 1Mi }   # the server writes no files at all
 scale: { min: 1, max: 6, cpu_percent: 70 }     # two copies run during every update

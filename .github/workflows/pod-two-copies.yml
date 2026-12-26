@@ -35,10 +35,9 @@ jobs:
           tags: tos-browser-pod
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Two copies
-        run: bash deploy/pods/two-copies.sh tos-browser-pod
-      - name: Every API route, and the released command
-        if: success() || failure()
+      - name: All tests
         env:
           RELEASED_CLI: 3.2.0 3.1.0
-        run: bash deploy/pods/api-test.sh tos-browser-pod
+        run: bash deploy/pods/test.sh tos-browser-pod --quick
+      - name: Speed of moving 200,000 old records
+        run: bash deploy/pods/two-copies.sh tos-browser-pod move 20000
