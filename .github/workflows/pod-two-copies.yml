@@ -1,0 +1,39 @@
+name: pod-two-copies
+
+# Builds the image and proves that two copies of the server work together. It publishes nothing and needs no secrets.
+on:
+  push:
+    branches: [next/pods]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - deploy/pods/**
+      - .github/workflows/pod-two-copies.yml
+
+permissions:
+  contents: read
+
+# All our projects share the machines, so only the newest push is tested.
+concurrency:
+  group: pod-two-copies
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: tos-browser-pod
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Two copies
+        run: bash deploy/pods/two-copies.sh tos-browser-pod
