@@ -1375,8 +1375,9 @@ def recordings(session):
         hidden = ask("carol", "GET", path, copy=1)
         fact(session not in left or hidden.data.get("status") == "trashed", covered(gone, OTHER),
              "it is gone for the others too", "not in the list, or trashed", hidden)
-        twice = {key: one["writes"] for key, one in stand_in("/objects").items()
-                 if one["writes"] != 1 and "recordings/" in key}
+        # Not `key`: Python would take that name from the function around this one as well.
+        twice = {stored: one["writes"] for stored, one in stand_in("/objects").items()
+                 if one["writes"] != 1 and "recordings/" in stored}
         fact(not twice, covered(answer, "timer"), "no video was stored twice", {}, twice)
     return finish
 
