@@ -2471,11 +2471,10 @@ dependencies = [
 name = "silicon-browser-move-data"
 version = "3.2.0"
 dependencies = [
- "chrono",
  "futures-util",
  "hex",
- "serde_json",
  "sha2 0.11.0",
+ "silicon-browser-shared",
  "sqlx",
  "tempfile",
  "tokio",
