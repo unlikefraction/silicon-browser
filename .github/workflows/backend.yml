@@ -86,15 +86,16 @@ jobs:
         run: cargo test --workspace --all-targets --locked --no-fail-fast 2>&1 | tee tests.txt
       - name: Lints
         if: success() || failure()
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings 2>&1 | tee lints.txt
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings 2>&1 | tee lints.txt
       - name: Documentation
+        if: success() || failure()
         env:
           RUSTDOCFLAGS: -Dwarnings
         run: cargo doc --workspace --no-deps --locked 2>&1 | tee docs.txt
       - name: What failed
         if: failure()
         run: |
-          { cat tests.txt lints.txt docs.txt 2>/dev/null || true; } |
+          { cat tests.txt lints.txt docs.txt 2>/dev/null || true; } | sed 's/\x1b\[[0-9;]*m//g' |
             { grep -E -A7 '^error|panicked at|^test .* FAILED' || true; } | python3 deploy/pods/annotate.py error
 
   images:

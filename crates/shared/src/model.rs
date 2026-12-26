@@ -1108,6 +1108,29 @@ fn validate_selectors(selectors: &[String], field: &'static str) -> Result<(), V
     Ok(())
 }
 
+/// A sensitive, direct provider connection. The client controls the browser;
+/// this is not a backend proxy and grants are bounded by the browser's lifetime.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SessionConnection {
+    pub session_id: SessionId,
+    /// Immutable requesting caller identity for local controller isolation.
+    pub principal_id: String,
+    /// Chrome DevTools Protocol address. Whoever has it controls the browser: treat it as a password.
+    pub cdp_url: String,
+    /// When the browser ends.
+    pub expires_at: DateTime<Utc>,
+}
+impl std::fmt::Debug for SessionConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionConnection")
+            .field("session_id", &self.session_id)
+            .field("cdp_url", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod model_tests {
     use chrono::TimeZone;
@@ -1516,28 +1539,5 @@ mod model_tests {
         request.flags.clear();
         request.command = "x".repeat(1_048_577);
         assert_eq!(request.validate(), Err(ValidationError::TooLong { field: "command", max: 1_048_576 }));
-    }
-}
-
-/// A sensitive, direct provider connection. The client controls the browser;
-/// this is not a backend proxy and grants are bounded by the browser's lifetime.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct SessionConnection {
-    pub session_id: SessionId,
-    /// Immutable requesting caller identity for local controller isolation.
-    pub principal_id: String,
-    /// Chrome DevTools Protocol address. Whoever has it controls the browser: treat it as a password.
-    pub cdp_url: String,
-    /// When the browser ends.
-    pub expires_at: DateTime<Utc>,
-}
-impl std::fmt::Debug for SessionConnection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SessionConnection")
-            .field("session_id", &self.session_id)
-            .field("cdp_url", &"[REDACTED]")
-            .field("expires_at", &self.expires_at)
-            .finish()
     }
 }
