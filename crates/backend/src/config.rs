@@ -16,6 +16,8 @@ use crate::providers::{BROWSER_USE_API_URL, TINYFISH_FETCH_URL, TINYFISH_SEARCH_
 use crate::store::LEAST_CONNECTIONS;
 use crate::url_policy::is_https_or_loopback_http;
 
+/// What every key of a practice copy says, so that nobody takes it for a real one.
+const PRACTICE: &str = "practice";
 const DEFAULT_CONNECTIONS: u32 = 5;
 const DEFAULT_STOP_SECONDS: u64 = 25;
 /// Less leaves no time to finish anything, and after more the pod is killed.
@@ -29,6 +31,8 @@ pub struct Config {
     /// This backend, as programs reach it.
     pub backend_url: String,
     pub database_url: String,
+    /// A trial run on a copy of the records: it calls no provider and changes nothing by itself.
+    pub practice_copy: bool,
     /// The most database connections this copy opens, all purposes together.
     pub database_connections: u32,
     /// How long this copy may take to end once it is told to stop.
@@ -67,6 +71,7 @@ impl Config {
 
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let need = |name: &str| var(name).filter(|v| !v.trim().is_empty()).ok_or_else(|| format!("{name} is not set"));
+        let practice_copy = practice_copy(&var)?;
         let port =
             var("PORT").unwrap_or_else(|| "8080".into()).parse::<u16>().map_err(|_| "PORT must be a port number")?;
         refuse_renamed(&["SB_ORIGIN", "SB_BACKEND_URL", "ACCOUNTS_URL"], &var)?;
@@ -85,6 +90,7 @@ impl Config {
         hex::decode_to_slice(&key, &mut encryption_key).map_err(|_| "SB_ENCRYPTION_KEY is not valid hexadecimal")?;
         let tinyfish_api_keys = var("TINYFISH_API_KEYS")
             .or_else(|| var("TINYFISH_API_KEY"))
+            .filter(|_| !practice_copy)
             .unwrap_or_default()
             .split(',')
             .map(str::trim)
@@ -92,6 +98,7 @@ impl Config {
             .map(str::to_owned)
             .collect();
         let recordings = match (setting("SB_RECORDINGS_BUCKET"), setting("SB_RECORDINGS_COMPRESSOR")) {
+            _ if practice_copy => None,
             (Some(bucket), Some(compressor)) => Some(RecordingSettings {
                 region: setting("SB_RECORDINGS_REGION").unwrap_or_else(|| "us-east-1".into()),
                 bucket,
@@ -107,6 +114,7 @@ impl Config {
             origin,
             backend_url,
             database_url: need("SB_DATABASE_URL")?,
+            practice_copy,
             database_connections: match setting("SB_DATABASE_CONNECTIONS") {
                 Some(value) => {
                     value.trim().parse().ok().filter(|connections| *connections >= LEAST_CONNECTIONS).ok_or_else(
@@ -132,7 +140,7 @@ impl Config {
             accounts_app_id,
             accounts_app_secret: need("ACCOUNTS_APP_SECRET")?,
             accounts_webhook_secret: var("ACCOUNTS_WEBHOOK_SECRET").filter(|value| !value.is_empty()),
-            browser_use_api_key: need("BROWSER_USE_API_KEY")?,
+            browser_use_api_key: if practice_copy { String::new() } else { need("BROWSER_USE_API_KEY")? },
             browser_use_api_url: address("BROWSER_USE_API_URL", BROWSER_USE_API_URL)?,
             tinyfish_api_keys,
             tinyfish_search_url: address("TINYFISH_SEARCH_URL", TINYFISH_SEARCH_URL)?,
@@ -140,6 +148,26 @@ impl Config {
             recordings,
         })
     }
+}
+
+/// A practice copy must not hold a key which could be real, and a real server none which is not.
+fn practice_copy(var: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    let practice = match var("SB_PRACTICE_COPY").as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        // Never a guess: a typing mistake must not give a practice copy real browsers.
+        Some(_) => return Err("SB_PRACTICE_COPY must be true or false".into()),
+    };
+    for name in ["BROWSER_USE_API_KEY", "TINYFISH_API_KEYS", "TINYFISH_API_KEY", "SB_RECORDINGS_COMPRESSOR"] {
+        let value = var(name).unwrap_or_default();
+        if practice && !matches!(value.trim(), "" | PRACTICE) {
+            return Err(format!("with SB_PRACTICE_COPY=true, {name} must be empty or the word {PRACTICE}"));
+        }
+        if !practice && value.split(',').any(|key| key.trim() == PRACTICE) {
+            return Err(format!("{name} is the stand-in of a practice copy, but SB_PRACTICE_COPY is not true"));
+        }
+    }
+    Ok(practice)
 }
 
 fn http_url(value: &str, name: &str) -> Result<String, String> {
@@ -331,6 +359,50 @@ mod tests {
             lambda_url: None,
         };
         assert_eq!(both.unwrap().recordings, Some(expected));
+    }
+    #[test]
+    fn a_practice_copy_holds_no_real_key_and_a_real_server_no_stand_in() {
+        let config = |extra: &[(&str, &str)]| {
+            let base = [
+                ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+                ("ACCOUNTS_APP_SECRET", "sa_app_private"),
+                ("SB_DATABASE_URL", "postgres://db.example/browser"),
+            ];
+            Config::from_vars(|name| {
+                extra.iter().chain(&base).find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
+            })
+        };
+        let (on, off) = (("SB_PRACTICE_COPY", "true"), ("SB_PRACTICE_COPY", "false"));
+        let stand_ins = [
+            ("BROWSER_USE_API_KEY", "practice"),
+            ("TINYFISH_API_KEYS", "practice"),
+            ("SB_RECORDINGS_COMPRESSOR", "practice"),
+            ("SB_RECORDINGS_BUCKET", "any-name"),
+        ];
+        for settings in [&[on][..], &[&[on][..], &stand_ins].concat(), &[on, ("BROWSER_USE_API_KEY", "")]] {
+            let config = config(settings).unwrap();
+            assert!(config.practice_copy && config.recordings.is_none() && config.tinyfish_api_keys.is_empty());
+        }
+        let real = [
+            ("BROWSER_USE_API_KEY", "bu_private"),
+            ("TINYFISH_API_KEYS", "practice,tf_private"),
+            ("TINYFISH_API_KEY", "tf_private"),
+            ("SB_RECORDINGS_COMPRESSOR", "compress"),
+        ];
+        for (name, value) in real {
+            let refused = config(&[on, (name, value)]).err().unwrap();
+            assert!(refused.contains(name) && !refused.contains("private"), "{refused}");
+        }
+        let key = ("BROWSER_USE_API_KEY", "bu_private");
+        assert!(!config(&[key]).unwrap().practice_copy && !config(&[off, key]).unwrap().practice_copy);
+        assert!(config(&[off]).is_err(), "a real server needs its key");
+        for (name, value) in &stand_ins[..3] {
+            let refused = config(&[(name, value), key]).err().unwrap();
+            assert!(refused.contains(name), "{refused}");
+        }
+        for wrong in ["", " ", "True", "TRUE", "yes", "1", "ture", "true "] {
+            assert!(config(&[("SB_PRACTICE_COPY", wrong), key]).is_err(), "{wrong:?}");
+        }
     }
     #[test]
     fn dotenv_never_overrides_process_environment() {

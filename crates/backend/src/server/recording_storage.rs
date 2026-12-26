@@ -209,6 +209,10 @@ pub(super) async fn request_recording(
             state.store.mark_recording_requested(&session_id, &scope.identity.id, Utc::now()).await?;
             read().await?
         }
+        (Some(RecordingStorage::Archived), None) => {
+            state.needs_the_real_thing()?;
+            recording
+        }
         // Asking again changes nothing.
         (Some(_), _) => recording,
         (None, _) => {

@@ -265,6 +265,8 @@ pub struct Store {
     copy_id: std::sync::Arc<str>,
     /// Recordings are kept in our own storage, so the provider's links are never handed out.
     stored_recordings: bool,
+    /// This copy cannot read stored secrets: its key is not the one which sealed them.
+    practice: bool,
     #[cfg(test)]
     usage_write_test_hook: Option<UsageWriteTestHook>,
     /// Dropped with the last copy of the store, which removes the test's database.
@@ -1234,6 +1236,19 @@ impl Store {
             )
             .await?;
         if result.rows_affected() == 0 {
+            // A start can be finished twice, by its request and by another copy which took it for cut off.
+            let already: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sessions \
+                 WHERE org_id = $1 AND id = $2 AND status = 'active' AND provider_session_id = $3)",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(&provider.id)
+            .fetch_one(&self.pool)
+            .await?;
+            if already {
+                return self.session_unchecked(org_id, session_id).await;
+            }
             let row = self.session_row(org_id, session_id).await?;
             if parse_timestamp(&row.expires_at, "session.expires_at")? <= now && row.is_live() {
                 // Persist the just-created remote runtime before returning the
@@ -1365,19 +1380,44 @@ impl Store {
         reason: &str,
         now: DateTime<Utc>,
     ) -> StoreResult<Session> {
+        self.fail_session_if(org_id, session_id, &["starting", "active", "ending"], reason, now).await?;
+        self.session_unchecked(org_id, session_id).await
+    }
+
+    /// The same, but only while the session still has no browser. False when it has one or is over.
+    pub async fn fail_unfinished_start(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
+        self.fail_session_if(org_id, session_id, &["starting"], reason, now).await
+    }
+
+    async fn fail_session_if(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        states: &[&str],
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> StoreResult<bool> {
         required(reason, "reason")?;
         let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
             "UPDATE sessions SET status = 'failed', ended_at = $1, end_note = $2 \
-             WHERE org_id = $3 AND id = $4 AND status IN ('starting', 'active', 'ending')",
+             WHERE org_id = $3 AND id = $4 AND status = ANY($5)",
         )
         .bind(timestamp(now))
         .bind(reason.trim())
         .bind(org_id)
         .bind(session_id)
+        .bind(states)
         .execute(&mut *transaction)
         .await?;
-        if result.rows_affected() != 0 {
+        let failed = result.rows_affected() != 0;
+        if failed {
             sqlx::query("UPDATE recordings SET status = 'failed' WHERE session_id = $1 AND status = 'recording'")
                 .bind(session_id)
                 .execute(&mut *transaction)
@@ -1385,7 +1425,29 @@ impl Store {
             forget_create(&mut transaction, session_id).await?;
         }
         transaction.commit().await?;
-        self.session_unchecked(org_id, session_id).await
+        Ok(failed)
+    }
+
+    /// Sessions which got no browser since `started_before`, with their workspaces, the oldest first.
+    pub async fn unfinished_starts(
+        &self,
+        started_before: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<Vec<(String, Session)>> {
+        let rows = sqlx::query(
+            "SELECT s.*, p.location AS profile_location FROM sessions s LEFT JOIN profiles p ON p.id = s.profile_id \
+             WHERE s.status = 'starting' AND s.expires_at > $1 AND s.started_at <= $2 \
+             ORDER BY s.started_at LIMIT 100",
+        )
+        .bind(timestamp(now))
+        .bind(timestamp(started_before))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut starts = Vec::with_capacity(rows.len());
+        for row in rows {
+            starts.push((row.try_get("org_id")?, self.map_session(DbSession::from_row(&row)?).await?));
+        }
+        Ok(starts)
     }
 
     /// Atomically release a failed-start profile slot after the caller has
@@ -3752,7 +3814,7 @@ impl Store {
             sqlx::query_scalar(PARTICIPANTS).bind(session_id).fetch_all(&self.pool).await?;
         let profile_id: Option<String> = row.try_get("profile_id")?;
         let status: String = row.try_get("status")?;
-        let link = if status == "trashed" {
+        let link = if status == "trashed" || self.practice {
             None
         } else {
             row.try_get::<Option<String>, _>("briefcase_url_enc")?
@@ -3764,7 +3826,11 @@ impl Store {
                 })
                 .transpose()?
         };
-        let native_link = if !self.stored_recordings && org_id == "browser" && status != "trashed" && secrets.is_some()
+        let native_link = if !self.stored_recordings
+            && !self.practice
+            && org_id == "browser"
+            && status != "trashed"
+            && secrets.is_some()
         {
             row.try_get::<Option<String>, _>("provider_recording_url_enc")?
                 .map(|encrypted| {

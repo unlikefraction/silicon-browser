@@ -1,17 +1,21 @@
 #!/bin/bash
-# Proves that Browser runs as two copies: bash deploy/pods/two-copies.sh IMAGE
-# Measures only the move of old records: bash deploy/pods/two-copies.sh IMAGE move SESSIONS
+# Tests a finished image with everything it needs around it:
 #
-# IMAGE is a finished image. It needs only Docker and uses no port of this computer. Postgres, the stand-ins
+#   bash deploy/pods/two-copies.sh IMAGE [two]           two copies work together
+#   bash deploy/pods/two-copies.sh IMAGE one             one copy, its restarts, move-data and the certificate
+#   bash deploy/pods/two-copies.sh IMAGE move SESSIONS   only measures how long moving old records takes
+#
+# It needs only Docker and uses no port of this computer. Postgres, the stand-ins
 # for the outside services, both copies and the checks share one network of their own, because the server
 # takes plain http only from 127.0.0.1. Everything is removed at the end, also after a failure.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 image="${1:-}"
-only="${2:-}"
+mode="${2:-two}"
 sessions="${3:-50}"
 [ -n "$image" ] || { echo "FAILED: which image? bash deploy/pods/two-copies.sh IMAGE"; exit 1; }
+case "$mode" in one | two | move) ;; *) echo "FAILED: I don't know $mode, only one, two and move"; exit 1 ;; esac
 
 run="tos-browser-two-copies-$$"
 cleanup() {
@@ -76,9 +80,9 @@ once() {
     docker run --detach --name "$run-once" "${pod[@]}" "$@" >/dev/null
     memory="" code=""
     end=$((SECONDS + 900))
-    [ -n "$only" ] || end=$((SECONDS + 60))
+    [ "$mode" = move ] || end=$((SECONDS + 60))
     while [ "$(docker inspect --format '{{.State.Running}}' "$run-once")" = true ]; do
-        [ -z "$only" ] || memory="$memory $(docker stats --no-stream --format '{{.MemUsage}}' "$run-once" | cut -d/ -f1)"
+        [ "$mode" != move ] || memory="$memory $(docker stats --no-stream --format '{{.MemUsage}}' "$run-once" | cut -d/ -f1)"
         [ "$SECONDS" -lt "$end" ] || { code="none, it still runs"; docker kill "$run-once" >/dev/null; break; }
         sleep 0.2
     done
@@ -101,7 +105,7 @@ prepare_move() {
 }
 key=00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff   # invented, and gone with this test
 
-if [ "$only" = move ]; then
+if [ "$mode" = move ]; then
     prepare_move
     for again in "" "" --check; do
         move "$again"
@@ -115,7 +119,8 @@ for name in stand-ins two-copies; do
     [ "$name" = stand-ins ] && container="$run-stand-ins" || container="$run-checks"
     [ "$name" = stand-ins ] && command="python3 -u /stand-ins.py" || command="sleep 3600"
     # shellcheck disable=SC2086
-    docker create --init --name "$container" --network "container:$run-postgres" python:3.13-slim $command >/dev/null
+    docker create --init --name "$container" --network "container:$run-postgres" \
+        --env "ONE_COPY=$([ "$mode" = one ] && echo 1)" python:3.13-slim $command >/dev/null
     docker cp "deploy/pods/$name.py" "$container:/$name.py" >/dev/null
     docker start "$container" >/dev/null
 done
@@ -130,7 +135,7 @@ settings=(
     --env BROWSER_USE_API_URL=http://127.0.0.1:9102 --env BROWSER_USE_API_KEY=stand-in
     --env TINYFISH_SEARCH_URL=http://127.0.0.1:9103/search --env TINYFISH_FETCH_URL=http://127.0.0.1:9103/fetch
     --env TINYFISH_API_KEYS=stand-in
-    --env SB_STOP_SECONDS=170
+    --env "SB_STOP_SECONDS=$([ "$mode" = one ] && echo 25 || echo 170)"   # both sets of deploy/pod.yaml
     --env SB_RECORDINGS_BUCKET=recordings --env SB_RECORDINGS_COMPRESSOR=compressor
     --env AWS_ENDPOINT_URL_S3=http://127.0.0.1:9104 --env AWS_ENDPOINT_URL_LAMBDA=http://127.0.0.1:9105
     --env AWS_ACCESS_KEY_ID=stand-in --env AWS_SECRET_ACCESS_KEY=stand-in
@@ -144,13 +149,15 @@ quiet docker run --rm "${pod[@]}" "${settings[@]}" --env "$(address browser)" "$
 # A second update must not change anything, or an update during work could.
 quiet docker run --rm "${pod[@]}" "${settings[@]}" --env "$(address browser)" "$image" migrate
 start 1
-start 2
+[ "$mode" = one ] || start 2
 check ready
-echo "image: $(docker image inspect --format '{{.Architecture}} {{.Size}}' "$image" | awk '{printf "%s, %.1f MB", $1, $2 / 1000000}')"
+if [ "$mode" = one ]; then
+    docker image inspect --format '{{.Architecture}} {{.Size}}' "$image" | awk '{printf "image: %s, %.1f MB\n", $1, $2 / 1000000}'
+    docker stats --no-stream --format 'memory with nothing to do: {{.MemUsage}}' "$run-copy-1"
+fi
 
 check shared
 check message
-docker stats --no-stream --format 'memory of {{.Name}}: {{.MemUsage}}' "$run-copy-1" "$run-copy-2" | sed "s/$run-//"
 
 # The shortest session lasts 15 minutes, so end the time of these in the database.
 check timed-start
@@ -158,21 +165,45 @@ sql browser --command \
     "UPDATE sessions SET expires_at = to_char(now() AT TIME ZONE 'UTC' - interval '1 minute', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') WHERE name LIKE 'timed %'"
 check timed
 
-check stop &
-checking=$!
-sleep 6
-before=$(date +%s)
-docker kill --signal TERM "$run-copy-1" >/dev/null
-code=$(docker wait "$run-copy-1")
-took=$(($(date +%s) - before))
-if ! wait "$checking"; then exit 1; fi
-if [ "$code" -ne 0 ] || [ "$took" -gt 25 ]; then fail "4: copy 1 ended with code $code after $took seconds"; fi
-echo "ok 4. SIGTERM on copy 1 during requests: none failed, copy 2 carried on, copy 1 ended by itself after $took s"
+# Asks copy 1 to end, and wants it to do so by itself.
+stop_1() {
+    before=$SECONDS
+    docker kill --signal TERM "$run-copy-1" >/dev/null
+    code=$(docker wait "$run-copy-1")
+    took=$((SECONDS - before))
+    if [ "$code" -ne 0 ] || [ "$took" -gt 25 ]; then fail "4: copy 1 ended with code $code after $took seconds"; fi
+}
 
-docker rm --force --volumes "$run-copy-1" "$run-copy-2" >/dev/null
+if [ "$mode" = two ]; then
+    check stop &
+    checking=$!
+    sleep 6
+    stop_1
+    wait "$checking" || exit 1
+    echo "ok 4. SIGTERM on copy 1 during requests: none failed, copy 2 carried on, copy 1 ended by itself after $took s"
+    docker rm --force --volumes "$run-copy-1" "$run-copy-2" >/dev/null
+    start 1
+    start 2
+    check ready
+    check kept
+    exit 0
+fi
+
+check restarts &
+checking=$!
+sleep 4
+stop_1
+docker rm --volumes "$run-copy-1" >/dev/null
 start 1
-start 2
 check ready
+sleep 4
+docker kill --signal KILL "$run-copy-1" >/dev/null
+docker rm --volumes "$run-copy-1" >/dev/null
+start 1
+check ready
+sleep 2
+docker exec "$run-checks" touch /tmp/enough
+wait "$checking" || exit 1
 check kept
 
 prepare_move
@@ -186,7 +217,7 @@ echo "ok 6. $rows old records copied from a disk that cannot be written, and not
 # Every connection above was encrypted, and a database that cannot prove who it is gets no password.
 open=$(sql browser --command "SELECT count(*) FILTER (WHERE s.ssl) || ' ' || count(*) FILTER (WHERE NOT s.ssl)
     FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'silicon-browser'")
-[ "${open% *}" -ge 2 ] && [ "${open#* }" = 0 ] || fail "7: encrypted and open connections of the copies: $open"
+[ "${open% *}" -ge 1 ] && [ "${open#* }" = 0 ] || fail "7: encrypted and open connections of the copies: $open"
 refused() { # WHAT ADDRESS COMMAND
     once "${settings[@]}" --env "$2" "$image" "$3"
     case "$code" in 0 | none*) fail "7: $3 with $1 ended with code $code: $said" ;; esac

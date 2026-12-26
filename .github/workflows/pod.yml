@@ -27,7 +27,7 @@ jobs:
     timeout-minutes: 45
     services:
       postgres:
-        image: postgres:18-alpine
+        image: postgres:17-alpine
         env:
           POSTGRES_PASSWORD: test
         ports:

@@ -16,16 +16,29 @@ case "$quick" in "" | --quick) ;; *) echo "FAILED: I don't know $quick"; exit 1 
 
 lines=$(mktemp)
 trap 'rm -f "$lines"' EXIT
-# SCRIPT CHECKS [MORE]: it must pass, and print at least so many lines that start with "ok".
-passes() {
-    echo "== $1"
-    [ -s "deploy/pods/$1" ] || { echo "FAILED: deploy/pods/$1 is missing"; exit 1; }
-    # shellcheck disable=SC2086 # nothing, or one word
-    bash "deploy/pods/$1" "$image" ${3:-} 2>&1 | tee "$lines" || { echo "FAILED: $1"; exit 1; }
-    count=$(grep -c '^ok ' "$lines" || true)
-    [ "$count" -ge "$2" ] || { echo "FAILED: $1 passed only $count checks, and at least $2 are expected"; exit 1; }
+results="" failed=""
+# NAME CHECKS SCRIPT [MORE]: it must pass, and print at least so many lines that start with "ok". A failure does not
+# hide the results of the others.
+run() {
+    name="$1" wanted="$2" script="$3"
+    shift 3
+    printf '\n== %s\n' "$name"
+    result=passed
+    if [ ! -s "deploy/pods/$script" ]; then
+        result="FAILED, because deploy/pods/$script is missing"
+    elif ! bash "deploy/pods/$script" "$image" "$@" 2>&1 | tee "$lines"; then
+        result=FAILED
+    elif [ "$(grep -c '^ok ' "$lines")" -lt "$wanted" ]; then
+        result="FAILED, because it checked less than $wanted things"
+    fi
+    [ "$result" = passed ] || failed=1
+    results="$results$name: $result"$'\n'
 }
 
-passes two-copies.sh 7
-passes api-test.sh 100 "$quick"
+# shellcheck disable=SC2086 # nothing, or one word
+run "One copy" 7 two-copies.sh one
+run "Two copies" 5 two-copies.sh two
+run "API" 400 api-test.sh $quick
+printf '\n%s' "$results"
+[ -z "$failed" ] || exit 1
 echo "All tests passed${quick:+, but only the quick ones}."
