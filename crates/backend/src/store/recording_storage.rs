@@ -7,6 +7,11 @@ use super::{RecordingSourceClaim, Store, StoreResult, corrupt, parse_timestamp, 
 use crate::recordings::{KEEP_FOR, SOURCE_LASTS};
 
 impl Store {
+    pub(crate) fn for_practice(mut self) -> Self {
+        self.practice = true;
+        self
+    }
+
     pub(crate) fn with_stored_recordings(mut self) -> Self {
         self.stored_recordings = true;
         self

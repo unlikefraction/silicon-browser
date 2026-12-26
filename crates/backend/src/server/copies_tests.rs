@@ -130,7 +130,7 @@ async fn one_profile_never_has_two_live_sessions() {
     let mut racing = tokio::task::JoinSet::new();
     for number in 0..12 {
         let store = if number % 2 == 0 { one.store.clone() } else { two.store.clone() };
-        let wanted = SessionCreate { profile_id: Some(profile.clone()), ..incognito("exclusive") };
+        let wanted = SessionCreate { profile_id: Some(profile.clone()), incognito: false, ..incognito("exclusive") };
         racing.spawn(async move { store.reserve_session("browser", &owner(), &wanted, Utc::now()).await });
     }
     let results = racing.join_all().await;
@@ -292,4 +292,152 @@ async fn readiness_follows_the_database_and_the_order_to_stop() {
     assert_eq!(request(&two.app, "GET", "/healthz", None, None).await.0, StatusCode::OK, "it asks nobody");
     let reaper = spawn_ttl_reaper(one.state.clone(), Duration::from_millis(10));
     tokio::time::timeout(Duration::from_secs(2), reaper).await.expect("a stopping copy starts no timers").unwrap();
+}
+
+/// Start a session with a profile, and with a key which makes a retry safe.
+async fn start(app: Router, profile: String) -> (StatusCode, Value) {
+    let wanted = json!({ "profile_id": profile, "name": "Cut off", "description": "A task", "ttl": "30m" });
+    let start = Request::post("/api/v1/sessions")
+        .header(AUTHORIZATION, "Bearer oat_owner")
+        .header(CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "one-start")
+        .body(Body::from(wanted.to_string()))
+        .unwrap();
+    let response = app.oneshot(start).await.unwrap();
+    let status = response.status();
+    (status, serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap())
+}
+
+/// Two copies, a profile, and a provider which answers an order only after the bell.
+async fn slow_starts(browser_exists: bool) -> (Fixture, Fixture, String, Arc<Notify>) {
+    let one = fixture().await;
+    let two = one.second_copy().await;
+    let create = json!({ "name": "Shop", "location": "us" });
+    let (_, _, body) =
+        request(&one.app, "POST", "/api/v1/profiles", Some(("oat_owner", "browser")), Some(create)).await;
+    let bell = Arc::new(Notify::new());
+    {
+        let mut provider = one.browser.state.lock().unwrap();
+        provider.finds_orders = true;
+        provider.slow_start = Some((bell.clone(), browser_exists));
+    }
+    (one, two, data(&body)["id"].as_str().unwrap().to_owned(), bell)
+}
+
+async fn status_of_the_only_session(fixture: &Fixture) -> String {
+    sqlx::query_scalar("SELECT status FROM sessions").fetch_one(fixture.store.pool()).await.unwrap()
+}
+
+fn much_later() -> DateTime<Utc> {
+    Utc::now() + TimeDelta::minutes(8)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_whose_copy_was_killed_is_finished_by_another_copy() {
+    let (one, two, profile, _bell) = slow_starts(true).await;
+    let killed = tokio::spawn(start(one.app.clone(), profile.clone()));
+    wait_until("the order", async || one.browser.state.lock().unwrap().orders.len() == 1).await;
+    killed.abort();
+    assert!(killed.await.unwrap_err().is_cancelled());
+
+    let (status, answer) = start(two.app.clone(), profile.clone()).await;
+    assert_eq!((status, &answer["error"]["code"]), (StatusCode::CONFLICT, &json!("request_in_progress")));
+    assert_eq!(two.state.finish_cut_off_starts_once(Utc::now()).await.unwrap(), 0, "it could still be running");
+    assert_eq!(status_of_the_only_session(&one).await, "starting");
+    let (first, second) = tokio::join!(
+        one.state.finish_cut_off_starts_once(much_later()),
+        two.state.finish_cut_off_starts_once(much_later())
+    );
+    assert_eq!(first.unwrap() + second.unwrap(), 1, "exactly one copy does it");
+
+    let (status, answer) = start(two.app.clone(), profile).await;
+    assert_eq!((status, &answer["data"]["status"]), (StatusCode::OK, &json!("active")), "{answer}");
+    assert_eq!(one.browser.state.lock().unwrap().orders.len(), 1, "a retry orders no second browser");
+    assert_eq!(end(&two, answer["data"]["id"].as_str().unwrap()).await.0, StatusCode::OK);
+    assert_eq!(one.browser.stopped(), ["provider-browser-1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_whose_caller_hung_up_is_finished_all_the_same() {
+    use tokio::io::AsyncWriteExt as _;
+    let (one, two, profile, _bell) = slow_starts(true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut caller = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let server = tokio::spawn(axum::serve(listener, one.app.clone()).into_future());
+    let wanted =
+        json!({ "profile_id": profile, "name": "Cut off", "description": "A task", "ttl": "30m" }).to_string();
+    let start = format!(
+        "POST /api/v1/sessions HTTP/1.1\r\nhost: browser.test\r\nauthorization: Bearer oat_owner\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{wanted}",
+        wanted.len()
+    );
+    caller.write_all(start.as_bytes()).await.unwrap();
+    wait_until("the order", async || one.browser.state.lock().unwrap().orders.len() == 1).await;
+    drop(caller);
+
+    assert_eq!(two.state.finish_cut_off_starts_once(much_later()).await.unwrap(), 1);
+    assert_eq!(status_of_the_only_session(&one).await, "active");
+    assert!(one.browser.stopped().is_empty());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_which_is_still_running_and_its_repair_never_both_win() {
+    // The browser exists: both end with the same one.
+    let (one, two, profile, bell) = slow_starts(true).await;
+    let running = tokio::spawn(start(one.app.clone(), profile));
+    wait_until("the order", async || one.browser.state.lock().unwrap().orders.len() == 1).await;
+    assert_eq!(two.state.finish_cut_off_starts_once(much_later()).await.unwrap(), 1);
+    bell.notify_one();
+    let (status, answer) = running.await.unwrap();
+    assert_eq!((status, &answer["data"]["status"]), (StatusCode::OK, &json!("active")), "{answer}");
+    assert!(one.browser.stopped().is_empty());
+
+    // The provider had not even heard of it: the session has failed, so its late browser is stopped.
+    let (one, two, profile, bell) = slow_starts(false).await;
+    let running = tokio::spawn(start(one.app.clone(), profile.clone()));
+    let reserved = async || {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions)")
+            .fetch_one(one.store.pool())
+            .await
+            .unwrap()
+    };
+    wait_until("the reservation", reserved).await;
+    assert_eq!(two.state.finish_cut_off_starts_once(much_later()).await.unwrap(), 1);
+    assert_eq!(status_of_the_only_session(&one).await, "failed");
+    bell.notify_one();
+    assert_ne!(running.await.unwrap().0, StatusCode::OK);
+    assert_eq!(one.browser.stopped(), ["provider-browser-1"]);
+    assert_eq!(status_of_the_only_session(&one).await, "failed");
+    one.browser.state.lock().unwrap().slow_start = None;
+    let (status, answer) = start(two.app.clone(), profile).await;
+    assert_eq!(status, StatusCode::OK, "the profile and the key are free again: {answer}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_start_waits_until_the_provider_gives_a_clear_answer() {
+    let (one, two, profile, _bell) = slow_starts(true).await;
+    let killed = tokio::spawn(start(one.app.clone(), profile));
+    wait_until("the order", async || one.browser.state.lock().unwrap().orders.len() == 1).await;
+    killed.abort();
+    one.browser.state.lock().unwrap().unreachable = true;
+    for _ in 0..3 {
+        assert_eq!(two.state.finish_cut_off_starts_once(much_later()).await.unwrap(), 0);
+        assert_eq!(status_of_the_only_session(&one).await, "starting");
+    }
+    one.browser.state.lock().unwrap().unreachable = false;
+    assert_eq!(two.state.finish_cut_off_starts_once(much_later()).await.unwrap(), 1);
+    assert_eq!(status_of_the_only_session(&one).await, "active");
+}
+
+#[tokio::test]
+async fn a_cut_off_start_whose_browser_is_gone_already_frees_its_profile() {
+    let (one, two, profile, _bell) = slow_starts(true).await;
+    let killed = tokio::spawn(start(one.app.clone(), profile));
+    wait_until("the order", async || one.browser.state.lock().unwrap().orders.len() == 1).await;
+    killed.abort();
+    let gone = fake_provider_browser("provider-browser-1", true);
+    one.browser.state.lock().unwrap().browsers.insert(gone.id.clone(), gone);
+    assert_eq!(two.state.finish_cut_off_starts_once(much_later()).await.unwrap(), 1);
+    assert_eq!(status_of_the_only_session(&one).await, "failed");
 }
