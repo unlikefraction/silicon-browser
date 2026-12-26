@@ -420,6 +420,52 @@ def every_route_without_sign_in_and_with_a_broken_body():
                        "a strange id is not found", 404, "not_found")
 
 
+def every_field_of_every_body():
+    """From openapi.json: each field with a wrong type and just past each of its limits, and each one that is needed
+    left out. Nothing of this may reach an outside service."""
+    items = {"urls": "https://example.com/{}", "access": "c:limit-{}", "include_domains": "site-{}.example",
+             "exclude_domains": "site-{}.example"}
+    asked = len(outside("tinyfish")) + len(outside("browser-use", "POST|PATCH"))
+    for route, methods in SPEC["paths"].items():
+        for method, described in methods.items():
+            content = described.get("requestBody", {}).get("content", {}).get("application/json")
+            if not content:
+                continue
+            method, path = method.upper(), re.sub(r"\{[^}]+\}", NOT_THERE, route)
+            who = "alice" if described.get("security") != [] else None
+            example = json.loads(json.dumps(content["example"]).replace("\\u2026", "x"))
+            schemas = SPEC["components"]["schemas"]
+            resolve = lambda part: schemas.get(part.get("$ref", "").split("/")[-1], part)
+            schema = resolve(content["schema"])
+            for name, part in schema["properties"].items():
+                part = resolve(next((one for one in part.get("anyOf", []) if "$ref" in one), part))
+                wrong = {"of a wrong type": {"wrong": 1}}
+                if "maxLength" in part:
+                    wrong[f"of {part['maxLength'] + 1} letters"] = "x" * (part["maxLength"] + 1)
+                if part.get("minLength"):
+                    wrong["which is empty"] = ""
+                if "maximum" in part:
+                    wrong["past its maximum"] = part["maximum"] + 1
+                if "minimum" in part:
+                    wrong["below its minimum"] = part["minimum"] - 1
+                if "maxItems" in part:
+                    wrong[f"with {part['maxItems'] + 1} entries"] = [items.get(name, "x{}").format(number)
+                                                                    for number in range(part["maxItems"] + 1)]
+                if part.get("minItems"):
+                    wrong["without entries"] = []
+                for what, value in wrong.items():
+                    answer = ask(who, method, path, {**example, name: value})
+                    fact(answer.status == 400 and answer.error.get("code") in ("invalid_json", "invalid_request"),
+                         covered(answer, WRONG), f"{name} {what} is refused", "400 invalid_json or invalid_request", answer)
+            for name in schema.get("required", []):
+                if name == "contract_version":  # programs from before version 2 leave it out
+                    continue
+                answer = ask(who, method, path, {one: value for one, value in example.items() if one != name})
+                expect(answer, WRONG, f"without {name} it is refused", 400, "invalid_json")
+    now = len(outside("tinyfish")) + len(outside("browser-use", "POST|PATCH"))
+    fact(now == asked, "wrong input", "never reaches an outside service", asked, now)
+
+
 def signing_in():
     exchange, refresh = "/auth/exchange", "/auth/refresh"
     token = f"slt_scout-{uuid.uuid4()}"
@@ -1615,6 +1661,7 @@ def main():
     section(health_and_documents)
     section(interfaces_on_other_sites)
     section(every_route_without_sign_in_and_with_a_broken_body)
+    section(every_field_of_every_body)
     archived = section(an_archived_recording)
     section(usage_limits)
     section(signing_in)
