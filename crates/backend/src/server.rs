@@ -54,6 +54,7 @@ use crate::store::{
 };
 use crate::url_policy::{has_forbidden_host, is_https_or_loopback_http};
 
+mod cut_off_starts;
 mod login;
 mod recording_storage;
 mod stopping;
@@ -2513,6 +2514,9 @@ pub fn spawn_ttl_reaper(state: AppState, interval: Duration) -> tokio::task::Joi
             repeat(&state, interval, "profile reconciliation", async |state| {
                 state.reconcile_profiles_once().await.map(drop)
             }),
+            repeat(&state, interval * 4, "cut-off starts", async |state| {
+                state.finish_cut_off_starts_once(Utc::now()).await.map(drop)
+            }),
             repeat_or_when(&state, interval, &state.language_wanted, "page language", async |state| {
                 state.reconcile_languages_once().await
             }),
@@ -2633,6 +2637,11 @@ mod tests {
         hang_profile_reconciliation: bool,
         hang_recording_reconciliation: bool,
         unreachable: bool,
+        /// The browser ordered for each session.
+        orders: HashMap<String, String>,
+        finds_orders: bool,
+        /// The answer to an order waits for this. With `false`, so does the order itself.
+        slow_start: Option<(Arc<Notify>, bool)>,
         hanging_browser_stops: HashSet<String>,
         finalize_as_ended_on_stop: Option<(String, String, Store)>,
         /// Number of terminal GET snapshots which should still omit the
@@ -2641,6 +2650,22 @@ mod tests {
     }
 
     impl FakeBrowser {
+        fn order(&self, request: StartBrowser) -> ProviderResult<ProviderBrowserSession> {
+            let mut state = self.state.lock().unwrap();
+            let id = format!("provider-browser-{}", state.browsers.len() + 1);
+            let provider = fake_provider_browser(&id, false);
+            state.orders.insert(request.reconciliation_id.clone(), id.clone());
+            state.last_reconciliation_id = Some(request.reconciliation_id);
+            state.browsers.insert(id, provider.clone());
+            if state.ambiguous_browser_start {
+                if state.malformed_mutation_response {
+                    return Err(provider_contract("malformed committed browser response"));
+                }
+                return Err(ProviderError::Transport { provider: "fake", message: "ambiguous".into() });
+            }
+            Ok(provider)
+        }
+
         fn stopped(&self) -> Vec<String> {
             self.state.lock().unwrap().stopped.clone()
         }
@@ -2702,20 +2727,16 @@ mod tests {
         }
 
         async fn start_browser(&self, request: StartBrowser) -> ProviderResult<ProviderBrowserSession> {
-            let mut state = self.state.lock().unwrap();
-            let id = format!("provider-browser-{}", state.browsers.len() + 1);
-            let provider = fake_provider_browser(&id, false);
-            state.last_reconciliation_id = Some(request.reconciliation_id);
-            state.browsers.insert(id, provider.clone());
-            if state.ambiguous_browser_start {
-                if state.malformed_mutation_response {
-                    return Err(provider_contract("malformed committed browser response"));
-                }
-                return Err(ProviderError::Transport { provider: "fake", message: "ambiguous".into() });
+            let slow = self.state.lock().unwrap().slow_start.clone();
+            if let Some((go_on, false)) = &slow {
+                go_on.notified().await;
             }
-            Ok(provider)
+            let answer = self.order(request);
+            if let Some((go_on, true)) = &slow {
+                go_on.notified().await;
+            }
+            answer
         }
-
         async fn get_browser(&self, id: &str) -> ProviderResult<ProviderBrowserSession> {
             let hang = {
                 let mut state = self.state.lock().unwrap();
@@ -2808,12 +2829,16 @@ mod tests {
             Ok(self.state.lock().unwrap().profiles.get(user_id).cloned())
         }
 
-        async fn find_browser_by_session_id(
-            &self,
-            _session_id: &str,
-        ) -> ProviderResult<Option<ProviderBrowserSession>> {
-            if self.state.lock().unwrap().empty_browser_reconciliation {
+        async fn find_browser_by_session_id(&self, session_id: &str) -> ProviderResult<Option<ProviderBrowserSession>> {
+            let state = self.state.lock().unwrap();
+            if state.unreachable {
+                return Err(ProviderError::Transport { provider: "fake", message: "away".into() });
+            }
+            if state.empty_browser_reconciliation {
                 return Ok(None);
+            }
+            if state.finds_orders {
+                return Ok(state.orders.get(session_id).and_then(|id| state.browsers.get(id)).cloned());
             }
             Err(ProviderError::Unsupported { provider: "fake", feature: "browser creation reconciliation" })
         }
