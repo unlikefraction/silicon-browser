@@ -1577,17 +1577,22 @@ def stopping_in_the_middle_of_work(alone):
     sql(f"UPDATE outbox SET next_attempt_at = '2026-01-01T00:00:00.000Z' WHERE id = 'recording.store:{video}'",
         alone.database)
     server = alone.start()
-    state = lambda name: ask("alice", "GET", f"/sessions/{ids[name]}").data
-    wait_for(100, lambda: "starting" not in (state("Found")["status"], state("Lost")["status"]))
+    # The API knows three states: a start is `active` there, and one which failed is `ended`. The records say more.
+    state = lambda name: sql(f"SELECT status FROM sessions WHERE id = '{ids[name]}'", alone.database)[0][0]
+    wait_for(100, lambda: "starting" not in (state("Found"), state("Lost")))
+    states = {name: state(name) for name in ids}
+    fact(states == {"Found": "active", "Lost": "failed"}, "after a stop", "the records say what became of both starts",
+         "Found active, Lost failed", states)
     expect(ask("alice", "GET", f"/sessions/{ids['Found']}"), "after a stop", "the start whose browser exists gets it", 200,
            {"status": "active"})
+    expect(ask("alice", "GET", f"/sessions/{ids['Found']}/connection"), "after a stop", "and it can be used", 200)
     body, key = starts[found]
     expect(ask("alice", "POST", "/sessions", body, key=key), "after a stop", "asking again gives this session", 200,
            {"id": ids["Found"]})
     fact(len(stand_in(f"/browsers?session={ids['Found']}")) == 1, "after a stop", "and it has one browser", 1,
          len(stand_in(f"/browsers?session={ids['Found']}")))
-    expect(ask("alice", "GET", f"/sessions/{ids['Lost']}"), "after a stop", "the start without a browser has failed", 200,
-           {"status": "failed"})
+    expect(ask("alice", "GET", f"/sessions/{ids['Lost']}"), "after a stop", "the start without a browser is over", 200,
+           {"status": "ended", "end_note": lambda value: bool(value)})
     again = ask("alice", "POST", "/sessions", starts[lost][0])
     expect(again, "after a stop", "and its profile is free", 200, {"status": "active"})
     wait_for(60, lambda: ask("alice", "GET", f"/sessions/{ending}").data["status"] == "ended")
