@@ -108,7 +108,7 @@ result=0
     --backend https://backend.browser.stand-in.test --program "/$(basename "$program")" "$@" || result=$?
 if [ -n "${RELEASED_CLI:-}" ]; then
     # shellcheck disable=SC2086 # several versions, several words
-    inside python3 /pods/api-test-cli.py --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
+    inside env -u SSL_CERT_FILE python3 /pods/api-test-cli.py --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
         ${CLI_OPTIONS:-} $RELEASED_CLI || result=1
 fi
 [ "$result" = 0 ] || show_servers 60
