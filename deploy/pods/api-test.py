@@ -1059,7 +1059,8 @@ def reading_the_web():
         ("an address of another kind", {"urls": ["file:///etc/passwd"]}, 400, "invalid_request"),
         ("an unknown format", {"urls": ["https://example.com/"], "format": "pdf"}, 400, "invalid_json"),
         ("parts of a page", {"urls": ["https://example.com/"], "include_selectors": ["main"]}, 501, "provider_unsupported"),
-        ("a body of 3 MB", {"urls": ["https://example.com/" + "x" * 3_000_000]}, 400, "invalid_json"),
+        # Only a little over 2 MB: of a much longer one the server hangs up before all is sent, and its answer can get lost.
+        ("a body over 2 MB", {"urls": ["https://example.com/" + "x" * 2 * 1024 * 1024]}, 400, "invalid_json"),
     ]:
         expect(ask("alice", "POST", "/fetch", wrong), WRONG, what, status, code)
     next_answer("tinyfish", "^POST", drop=True)
