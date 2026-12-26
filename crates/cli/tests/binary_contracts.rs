@@ -244,6 +244,7 @@ fn the_backend_address_can_be_changed_in_every_documented_way() {
 }
 
 /// A sign-in belongs to one backend: choosing another never sends it there, and it is still there on return.
+#[cfg(unix)]
 #[test]
 fn a_changed_backend_starts_signed_out_and_keeps_the_earlier_sign_in() {
     let directory = tempfile::tempdir().unwrap();

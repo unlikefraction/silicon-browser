@@ -12,6 +12,8 @@ on:
         required: false
         default: ''
   push:
+    # Changes the backend, and offers no package.
+    branches-ignore: [next/pods]
     paths:
       - apps.yaml
       - .github/workflows/apps.yml

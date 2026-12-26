@@ -2,6 +2,8 @@ name: ci
 
 on:
   push:
+    # Its pull request runs the same checks.
+    branches-ignore: [next/pods]
   pull_request:
 
 permissions:
