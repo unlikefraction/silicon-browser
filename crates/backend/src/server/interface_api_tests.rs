@@ -228,3 +228,48 @@ async fn interfaces_may_call_from_any_origin_but_not_begin_a_website_sign_in() {
         assert_eq!(headers["access-control-allow-origin"], "https://browser.example");
     }
 }
+
+#[derive(Clone, Default)]
+struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_internal_failure_names_its_cause_in_the_log_and_nowhere_else() {
+    let fixture = fixture().await;
+    let auth = Some(("oat_owner", "browser"));
+    let create = json!({ "name": "Broken", "location": "us" });
+    let (_, _, body) = request(&fixture.app, "POST", "/api/v1/profiles", auth, Some(create)).await;
+    let id = data(&body)["id"].as_str().unwrap().to_owned();
+    sqlx::query("UPDATE profiles SET access_json = '[\"@si:owner-1\", private-value' WHERE id = $1")
+        .bind(&id)
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt().json().with_writer(move || writer.clone()).finish();
+    let logging = tracing::subscriber::set_default(subscriber);
+    let (status, headers, body) = request(&fixture.app, "GET", &format!("/api/v1/profiles/{id}"), auth, None).await;
+    drop(logging);
+    let (body, log) = (String::from_utf8(body).unwrap(), String::from_utf8(log.0.lock().unwrap().clone()).unwrap());
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(body.contains("an internal data operation failed") && !body.contains("access_json"), "{body}");
+    let line = log.lines().find(|line| line.contains(headers["x-request-id"].to_str().unwrap())).expect("a log line");
+    assert!(line.contains("ERROR") && line.contains("profiles.access_json"), "{line}");
+    assert!(!log.contains("private-value"), "{log}");
+
+    let twice = sqlx::query("INSERT INTO profiles SELECT * FROM profiles").execute(fixture.store.pool()).await;
+    let cause = StoreError::from(twice.unwrap_err()).cause();
+    assert!(cause.contains("23505") && cause.contains("constraint profiles_"), "{cause}");
+    assert!(!cause.contains(&id), "{cause}");
+}

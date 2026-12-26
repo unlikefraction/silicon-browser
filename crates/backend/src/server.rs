@@ -2179,6 +2179,8 @@ struct FailureDiagnostic {
     operation: Option<&'static str>,
     reason: Option<&'static str>,
     upstream_request_id: Option<String>,
+    /// What broke inside the server, from `StoreError::cause`.
+    cause: Option<String>,
 }
 
 impl ApiFailure {
@@ -2262,7 +2264,15 @@ impl IntoResponse for ApiFailure {
         let diagnostic = self.diagnostic.take().map(|diagnostic| *diagnostic).unwrap_or_default();
         let error = self.into_api_error();
         let request_id = error.request_id.clone().expect("API failures always carry a request id");
-        if status.is_server_error() {
+        if let Some(cause) = diagnostic.cause {
+            tracing::error!(
+                request_id = %request_id,
+                status = status.as_u16(),
+                code = %error.code,
+                cause,
+                "API request failed inside the server"
+            );
+        } else if status.is_server_error() {
             tracing::warn!(
                 request_id = %request_id,
                 status = status.as_u16(),
@@ -2339,6 +2349,7 @@ impl From<IdentityError> for ApiFailure {
 
 impl From<StoreError> for ApiFailure {
     fn from(error: StoreError) -> Self {
+        let cause = error.cause();
         match error {
             StoreError::Invalid(message) => Self::bad_request("invalid_request", message),
             StoreError::NotFound { kind, .. } => {
@@ -2379,6 +2390,7 @@ impl From<StoreError> for ApiFailure {
             }
             StoreError::Database(_) | StoreError::Migration(_) | StoreError::Corrupt { .. } | StoreError::Crypto(_) => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "an internal data operation failed")
+                    .with_diagnostic(FailureDiagnostic { cause: Some(cause), ..Default::default() })
             }
         }
     }
@@ -2518,6 +2530,9 @@ mod tests {
     }
     mod usage_limits_contract {
         include!("server/usage_limits_tests.rs");
+    }
+    mod visibility {
+        include!("server/visibility_tests.rs");
     }
     mod copies_contract {
         include!("server/copies_tests.rs");

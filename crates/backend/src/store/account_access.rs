@@ -106,7 +106,7 @@ impl Store {
         let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, access_json FROM profiles WHERE org_id = $1 AND owner_id <> $2 AND EXISTS(SELECT 1 FROM json_array_elements_text(profiles.access_json::json) AS entry(value) WHERE entry.value = $3)")
             .bind(org_id).bind(public_id).bind(&pending).fetch_all(&mut *transaction).await?;
         for (profile_id, json) in &rows {
-            let access: Vec<String> = serde_json::from_str(json).map_err(corrupt_json)?;
+            let access: Vec<String> = serde_json::from_str(json).map_err(corrupt_access)?;
             let mut seen = HashSet::new();
             let replaced: Vec<String> = access
                 .into_iter()

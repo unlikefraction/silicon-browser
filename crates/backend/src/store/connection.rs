@@ -13,32 +13,26 @@ impl Store {
         secrets: &SecretBox,
         now: DateTime<Utc>,
     ) -> StoreResult<(ProviderRuntime, DateTime<Utc>)> {
-        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT s.*, p.access_json, p.status AS profile_status FROM sessions s \
+            "SELECT s.*, p.access_json, p.status AS profile_status, \
+             EXISTS(SELECT 1 FROM session_participants WHERE session_id = s.id AND actor_id = ANY($3)) AS participates \
+             FROM sessions s \
              LEFT JOIN profiles p ON p.id = s.profile_id AND p.org_id = s.org_id \
              WHERE s.org_id = $1 AND s.id = $2",
         )
         .bind(org)
         .bind(session_id)
-        .fetch_optional(&mut *tx)
+        .bind(viewer_ids(actor))
+        .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| not_found("session", session_id))?;
         let authorized = if row.try_get::<Option<&str>, _>("profile_id")?.is_some() {
             row.try_get::<Option<&str>, _>("profile_status")? == Some("active")
-                && serde_json::from_str::<AccessList>(row.try_get("access_json")?).map_err(corrupt_json)?.allows(actor)
+                && serde_json::from_str::<AccessList>(row.try_get("access_json")?)
+                    .map_err(corrupt_access)?
+                    .allows(actor)
         } else {
-            let mut participant = false;
-            for id in actor.principal_ids() {
-                participant |= sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM session_participants WHERE session_id = $1 AND actor_id = $2)",
-                )
-                .bind(session_id)
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-            }
-            participant
+            row.try_get("participates")?
         };
         if !authorized {
             return Err(not_found("session", session_id));
@@ -49,7 +43,6 @@ impl Store {
             return Err(StoreError::SessionState { session_id: session_id.into(), status: status.into() });
         }
         let runtime = runtime_from_row(&row, org, session_id, secrets)?;
-        tx.commit().await?;
         Ok((runtime, expires_at))
     }
 }

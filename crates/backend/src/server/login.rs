@@ -23,8 +23,12 @@ pub(super) struct ExchangeAttemptRequest {
     #[serde(default)]
     contract_version: Option<u8>,
 }
-fn storage_error(_: impl std::fmt::Debug) -> ApiFailure {
+fn storage_error(error: impl Into<StoreError>) -> ApiFailure {
     ApiFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "login_unavailable", "login state is unavailable")
+        .with_diagnostic(FailureDiagnostic { cause: Some(error.into().cause()), ..Default::default() })
+}
+fn secret_error(error: String) -> ApiFailure {
+    storage_error(StoreError::Crypto(error))
 }
 fn no_store<T: Serialize>(value: T) -> Response {
     let mut response = success(value).into_response();
@@ -69,7 +73,7 @@ pub(super) async fn begin(
     // This exact fixed URI can be registered once with Accounts. State carries the attempt ID.
     let redirect = format!("{}/auth/callback", state.public_origin);
     let authorize_url = state.identity.authorization_url(&redirect, &nonce, &challenge).await?;
-    let sealed = state.secrets.seal_for(&format!("accounts-login:{id}"), &verifier).map_err(storage_error)?;
+    let sealed = state.secrets.seal_for(&format!("accounts-login:{id}"), &verifier).map_err(secret_error)?;
     let mut transaction = state.store.begin_write().await.map_err(storage_error)?;
     sqlx::query("DELETE FROM accounts_login_attempts WHERE expires_at <= $1")
         .bind(now)
@@ -108,7 +112,7 @@ pub(super) async fn exchange(
         .bind(Utc::now().timestamp()).bind(id.to_string()).bind(hex::encode(Sha256::digest(input.state.as_bytes()))).bind(Utc::now().timestamp()).fetch_optional(state.store.pool()).await.map_err(storage_error)?;
     let (sealed, redirect_uri) = row.ok_or_else(ApiFailure::unauthenticated)?;
     claim_token(&state, "authorization_code", &input.code).await?;
-    let code_verifier = state.secrets.open_for(&format!("accounts-login:{id}"), &sealed).map_err(storage_error)?;
+    let code_verifier = state.secrets.open_for(&format!("accounts-login:{id}"), &sealed).map_err(secret_error)?;
     let exchanged = state
         .identity
         .exchange_authorization_code(CodeExchangeRequest { code: input.code, redirect_uri, code_verifier })

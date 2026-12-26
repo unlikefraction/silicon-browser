@@ -95,8 +95,48 @@ impl From<sqlx::Error> for StoreError {
             sqlx::Error::Database(database) if database.code().as_deref() == Some("55P03") => {
                 Self::DatabaseBusy("the database is busy with other changes")
             }
+            // Postgres keeps no NUL in a text, so nothing has such an ID either.
+            sqlx::Error::Database(database) if database.code().as_deref() == Some("22021") => {
+                Self::Invalid("a text contains a NUL character".into())
+            }
             _ => Self::Database(error),
         }
+    }
+}
+
+impl StoreError {
+    /// What went wrong inside, for the log. It names places, never what is stored in them: the messages
+    /// of Postgres and of the drivers can quote a value or an address.
+    pub fn cause(&self) -> String {
+        match self {
+            Self::Database(error) => database_cause(error),
+            Self::Migration(_) => "the database migrations".into(),
+            Self::Corrupt { kind, reason } => format!("stored {kind}: {reason}"),
+            Self::Crypto(reason) => format!("stored secret: {reason}"),
+            _ => "not a fault of the database".into(),
+        }
+    }
+}
+
+fn database_cause(error: &sqlx::Error) -> String {
+    match error {
+        sqlx::Error::Database(error) => {
+            let mut cause = format!("Postgres error {}", error.code().as_deref().unwrap_or("without a code"));
+            for (what, name) in [("table", error.table()), ("constraint", error.constraint())] {
+                if let Some(name) = name {
+                    cause.push_str(&format!(", {what} {name}"));
+                }
+            }
+            cause
+        }
+        sqlx::Error::ColumnDecode { index, .. } => format!("column {index} cannot be read"),
+        sqlx::Error::ColumnNotFound(name) => format!("column {name} is missing"),
+        sqlx::Error::RowNotFound => "a row is missing".into(),
+        sqlx::Error::Io(error) => format!("the connection to the database: {}", error.kind()),
+        sqlx::Error::Tls(_) => "the connection to the database: TLS".into(),
+        sqlx::Error::Protocol(_) => "the connection to the database: protocol".into(),
+        sqlx::Error::PoolClosed => "the server is closing its database connections".into(),
+        _ => "the database driver".into(),
     }
 }
 
@@ -341,7 +381,7 @@ impl Store {
             for row in rows {
                 let profile_id: String = row.try_get("id")?;
                 let owner_id: String = row.try_get("owner_id")?;
-                let access: AccessList = serde_json::from_str(row.try_get("access_json")?).map_err(corrupt_json)?;
+                let access: AccessList = serde_json::from_str(row.try_get("access_json")?).map_err(corrupt_access)?;
                 let rewritten = AccessList::new(access.iter().map(|entry| {
                     if same_principal(entry, &legacy_id) { format!("@{public_id}") } else { entry.to_owned() }
                 }))
@@ -715,20 +755,32 @@ impl Store {
     }
 
     pub async fn profile(&self, org_id: &str, viewer: &Identity, profile_id: &str) -> StoreResult<Profile> {
-        let db = self.profile_row(org_id, profile_id).await?;
-        if db.status == "provisioning" || !db.access()?.allows(viewer) {
-            return Err(StoreError::NotFound { kind: "profile", id: profile_id.to_owned() });
+        let db = self.visible_profile(org_id, viewer, profile_id).await?;
+        if db.status == "provisioning" {
+            return Err(not_found("profile", profile_id));
         }
         self.map_profile(db).await
+    }
+
+    /// The one way to look up a profile for somebody. What they cannot see gets the same answer as what
+    /// does not exist, after the same single question to the database.
+    async fn visible_profile(&self, org_id: &str, viewer: &Identity, profile_id: &str) -> StoreResult<DbProfile> {
+        let db = self.profile_row(org_id, profile_id).await?;
+        // Until a profile is ready, only its owner knows of it.
+        let shared = db.status != "provisioning" && db.access()?.allows(viewer);
+        if shared || viewer.matches_principal(&db.owner_id) { Ok(db) } else { Err(not_found("profile", profile_id)) }
+    }
+
+    /// 404 for somebody who cannot see the profile, 403 for somebody who only sees it.
+    async fn owned_profile(&self, org_id: &str, actor: &Identity, profile_id: &str) -> StoreResult<()> {
+        let db = self.visible_profile(org_id, actor, profile_id).await?;
+        if actor.matches_principal(&db.owner_id) { Ok(()) } else { Err(forbidden("profile", profile_id)) }
     }
 
     /// Resolve the opaque upstream id only after applying the same visibility
     /// rules as a normal profile read.
     pub async fn provider_profile_id(&self, org_id: &str, viewer: &Identity, profile_id: &str) -> StoreResult<String> {
-        let db = self.profile_row(org_id, profile_id).await?;
-        if !db.access()?.allows(viewer) {
-            return Err(StoreError::NotFound { kind: "profile", id: profile_id.to_owned() });
-        }
+        let db = self.visible_profile(org_id, viewer, profile_id).await?;
         if db.status != "active" {
             return Err(StoreError::ProfileRetired { profile_id: profile_id.to_owned() });
         }
@@ -747,6 +799,7 @@ impl Store {
         if request.name.as_ref().is_some_and(|name| name.chars().count() > 100) {
             return Err(StoreError::Invalid("profile name must contain at most 100 characters".into()));
         }
+        self.owned_profile(org_id, actor, profile_id).await?;
         let mut transaction = self.begin_write().await?;
         let row = sqlx::query("SELECT owner_id, name, access_json, status FROM profiles WHERE org_id = $1 AND id = $2")
             .bind(org_id)
@@ -768,7 +821,7 @@ impl Store {
         let name = request.name.as_deref().unwrap_or(row.try_get::<&str, _>("name")?).trim().to_owned();
         let access = match &request.access {
             Some(access) => access.normalized_with_owner(&owner_id).map_err(invalid)?,
-            None => serde_json::from_str::<AccessList>(row.try_get("access_json")?).map_err(corrupt_json)?,
+            None => serde_json::from_str::<AccessList>(row.try_get("access_json")?).map_err(corrupt_access)?,
         };
         sqlx::query("UPDATE profiles SET name = $1, access_json = $2 WHERE org_id = $3 AND id = $4")
             .bind(name)
@@ -791,6 +844,7 @@ impl Store {
     ) -> StoreResult<Profile> {
         request.validate().map_err(invalid)?;
         storable(&request.note, "note")?;
+        self.owned_profile(org_id, actor, profile_id).await?;
         let mut transaction = self.begin_write().await?;
         let row = sqlx::query("SELECT owner_id, status FROM profiles WHERE org_id = $1 AND id = $2")
             .bind(org_id)
@@ -865,7 +919,7 @@ impl Store {
             status: match row.status.as_str() {
                 "active" | "provisioning" => ProfileStatus::Active,
                 "ended" | "failed" => ProfileStatus::Retired,
-                value => return Err(corrupt("profile", format!("unknown status {value}"))),
+                _ => return Err(corrupt("profile", "unknown value in profiles.status")),
             },
             created_at: parse_timestamp(&row.created_at, "profile.created_at")?,
             ended_at: optional_timestamp(row.ended_at.as_deref(), "profile.ended_at")?,
@@ -908,7 +962,7 @@ impl DbProfile {
     }
 
     fn access(&self) -> StoreResult<AccessList> {
-        serde_json::from_str(&self.access_json).map_err(corrupt_json)
+        serde_json::from_str(&self.access_json).map_err(corrupt_access)
     }
 }
 
@@ -956,16 +1010,16 @@ impl Store {
                 .fetch_optional(&mut *transaction)
                 .await?
                 .ok_or_else(|| not_found("profile", profile_id))?;
+            let access: AccessList = serde_json::from_str(row.try_get("access_json")?).map_err(corrupt_access)?;
+            if !access.allows(initiator) {
+                return Err(not_found("profile", profile_id));
+            }
             let status: String = row.try_get("status")?;
             if matches!(status.as_str(), "ended" | "failed") {
                 return Err(StoreError::ProfileRetired { profile_id: profile_id.clone() });
             }
             if status != "active" {
                 return Err(StoreError::Invalid(format!("profile is not ready ({status})")));
-            }
-            let access: AccessList = serde_json::from_str(row.try_get("access_json")?).map_err(corrupt_json)?;
-            if !access.allows(initiator) {
-                return Err(not_found("profile", profile_id));
             }
         }
 
@@ -1083,7 +1137,7 @@ impl Store {
             let allowed = participant
                 || row
                     .try_get::<Option<&str>, _>("access_json")?
-                    .map(|json| serde_json::from_str::<AccessList>(json).map_err(corrupt_json))
+                    .map(|json| serde_json::from_str::<AccessList>(json).map_err(corrupt_access))
                     .transpose()?
                     .is_some_and(|access| access.allows(viewer));
             if !allowed {
@@ -1103,10 +1157,7 @@ impl Store {
     }
 
     pub async fn session(&self, org_id: &str, viewer: &Identity, session_id: &str) -> StoreResult<Session> {
-        let row = self.session_row(org_id, session_id).await?;
-        if !self.session_visible(&row, viewer).await? {
-            return Err(not_found("session", session_id));
-        }
+        let row = self.visible_session(org_id, viewer, session_id).await?;
         self.map_session(row).await
     }
 
@@ -1869,32 +1920,26 @@ impl Store {
         DbSession::from_row(&row)
     }
 
-    async fn session_visible(&self, row: &DbSession, viewer: &Identity) -> StoreResult<bool> {
-        for principal_id in viewer.principal_ids() {
-            let participant: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM session_participants WHERE session_id = $1 AND actor_id = $2)",
-            )
-            .bind(&row.id)
-            .bind(principal_id)
-            .fetch_one(&self.pool)
-            .await?;
-            if participant {
-                return Ok(true);
-            }
-        }
-        let Some(profile_id) = &row.profile_id else {
-            return Ok(false);
-        };
-        let access_json: Option<String> = sqlx::query_scalar("SELECT access_json FROM profiles WHERE id = $1")
-            .bind(profile_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        access_json
-            .map(|json| {
-                serde_json::from_str::<AccessList>(&json).map_err(corrupt_json).map(|access| access.allows(viewer))
-            })
-            .transpose()
-            .map(|allowed| allowed.unwrap_or(false))
+    /// The one way to look up a session for somebody. What they cannot see gets the same answer as what
+    /// does not exist, after the same single question to the database.
+    async fn visible_session(&self, org_id: &str, viewer: &Identity, session_id: &str) -> StoreResult<DbSession> {
+        let row = sqlx::query(
+            "SELECT s.*, p.location AS profile_location, p.access_json, \
+             EXISTS(SELECT 1 FROM session_participants WHERE session_id = s.id AND actor_id = ANY($3)) AS participates \
+             FROM sessions s LEFT JOIN profiles p ON p.id = s.profile_id WHERE s.org_id = $1 AND s.id = $2",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(viewer_ids(viewer))
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| not_found("session", session_id))?;
+        let visible = row.try_get("participates")?
+            || match row.try_get::<Option<&str>, _>("access_json")? {
+                Some(json) => serde_json::from_str::<AccessList>(json).map_err(corrupt_access)?.allows(viewer),
+                None => false,
+            };
+        if visible { DbSession::from_row(&row) } else { Err(not_found("session", session_id)) }
     }
 
     async fn map_session(&self, row: DbSession) -> StoreResult<Session> {
@@ -1909,7 +1954,7 @@ fn map_session_model(row: DbSession, participant_ids: Vec<String>, usage: &Usage
         "starting" | "active" | "ending" => SessionStatus::Active,
         "ended" | "failed" => SessionStatus::Ended,
         "expired" => SessionStatus::Expired,
-        value => return Err(corrupt("session", format!("unknown status {value}"))),
+        _ => return Err(corrupt("session", "unknown value in sessions.status")),
     };
     Ok(Session {
         id: row.id,
@@ -2111,7 +2156,7 @@ fn ttl_from_dates(started: &str, expires: &str) -> StoreResult<SessionTtl> {
     SessionTtl::ALL
         .into_iter()
         .find(|ttl| ttl.seconds() == seconds)
-        .ok_or_else(|| corrupt("session", format!("unsupported persisted TTL of {seconds} seconds")))
+        .ok_or_else(|| corrupt("session", "unsupported time between sessions.started_at and expires_at"))
 }
 
 fn identity_kind(kind: IdentityKind) -> &'static str {
@@ -2296,8 +2341,13 @@ fn corrupt(kind: &'static str, reason: impl Into<String>) -> StoreError {
     StoreError::Corrupt { kind, reason: reason.into() }
 }
 
-fn corrupt_json(error: serde_json::Error) -> StoreError {
-    corrupt("json", error.to_string())
+fn corrupt_json(_: serde_json::Error) -> StoreError {
+    corrupt("JSON", "a value cannot be written as JSON")
+}
+
+/// Without the parser's own message, which can quote the value.
+fn corrupt_access(error: serde_json::Error) -> StoreError {
+    corrupt("access list", format!("profiles.access_json has a {:?} error", error.classify()))
 }
 
 fn not_found(kind: &'static str, id: &str) -> StoreError {
@@ -3380,7 +3430,7 @@ impl Store {
             return Ok(false);
         }
         if !matches!(status.as_str(), "recording" | "pending" | "failed") {
-            return Err(corrupt("recording", format!("cannot resolve recording in {status} state")));
+            return Err(corrupt("recording", "a recording in this recordings.status cannot be resolved"));
         }
         sqlx::query(
             "UPDATE sessions SET provider_recording_url_enc = $1 \
@@ -3624,6 +3674,10 @@ impl Store {
         now: DateTime<Utc>,
         secrets: &SecretBox,
     ) -> StoreResult<Recording> {
+        self.visible_session(org_id, actor, session_id).await.map_err(|error| match error {
+            StoreError::NotFound { id, .. } => StoreError::NotFound { kind: "recording", id },
+            other => other,
+        })?;
         let mut transaction = self.begin_write().await?;
         let row = sqlx::query(
             "SELECT r.owner_id, r.status AS recording_status, s.status AS session_status \
@@ -3779,7 +3833,7 @@ impl Store {
                 "available" => RecordingStatus::Available,
                 "trashed" => RecordingStatus::Trashed,
                 "failed" => RecordingStatus::Failed,
-                value => return Err(corrupt("recording", format!("unknown status {value}"))),
+                _ => return Err(corrupt("recording", "unknown value in recordings.status")),
             },
             created_at: parse_timestamp(row.try_get("started_at")?, "recording.created_at")?,
             trashed_at: optional_timestamp(row.try_get::<Option<&str>, _>("trashed_at")?, "recording.trashed_at")?,

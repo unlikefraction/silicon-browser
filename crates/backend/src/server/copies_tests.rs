@@ -93,7 +93,7 @@ async fn one_recording_is_claimed_by_one_copy() {
 async fn the_same_request_on_two_copies_starts_one_browser() {
     let one = fixture().await;
     let two = one.second_copy().await;
-    let key = CreateKey { key_digest: "key".into(), request_digest: "request".into() };
+    let key = CreateKey::new("key", &"request").unwrap();
     let mut racing = tokio::task::JoinSet::new();
     for number in 0..12 {
         let (store, key) = (if number % 2 == 0 { one.store.clone() } else { two.store.clone() }, key.clone());

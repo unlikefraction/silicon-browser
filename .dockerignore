@@ -1,6 +1,14 @@
-target
-.git
-.env
-*.db
-*.db-shm
-*.db-wal
+# Only what the server is built from goes into the build.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+**/target
+**/.env*
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/*.dump
+**/*.log
+**/__pycache__
+**/.DS_Store
