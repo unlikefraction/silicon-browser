@@ -118,6 +118,11 @@ def everyday(version, program, server):
          f"{out.code} {out.out}")
     works("signs in", "login", "--slt", f"slt_alice-{uuid.uuid4()}")
     works("Alice is signed in", "login", "status", judge=lambda value: value["authenticated"] and found(value, "c:alice"))
+    dora = Command(version, program, server)
+    dora("--json", "login", "--slt", f"slt_dora-{uuid.uuid4()}")
+    done = dora("--json", "login", "status")
+    fact(found(done.json, "c:dora.acme-c56d03"), f"{version}: browser login: with the account of an organization",
+         "c:dora.acme-c56d03", f"{done.out[:400]} {done.error[:400]}")
     works("lists countries", "proxy", "ls", judge=lambda value: found(value, "Germany"))
     name = f"CLI {version}"
     profile = works("makes a profile", "profile", "new", "--name", name, "--location", "de", "--access", "si:scout",

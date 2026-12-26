@@ -85,7 +85,8 @@ browser session end SESSION_ID --note done
 
 Share with lowercase Carbon IDs (`c:alice`) or Silicon IDs (`si:assistant`).
 The `@` prefix and list brackets are optional. Handles contain 3–30 lowercase
-letters, digits, `_` or `-`. Existing canonical Accounts UUIDs remain accepted
+letters, digits, `_` or `-`. The account that somebody has in an organization
+is `c:alice.acme`. Existing canonical Accounts UUIDs remain accepted
 for compatibility; retired short IDs and membership tags grant no access.
 
 Browser resolves an existing Accounts ID to its permanent UUID even when that

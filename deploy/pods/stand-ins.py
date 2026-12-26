@@ -17,7 +17,8 @@ Settings for a server which should use them (these are the usual ports):
   AWS_ENDPOINT_URL_LAMBDA=http://127.0.0.1:9105        AWS_SECRET_ACCESS_KEY=stand-in
   SB_RECORDINGS_BUCKET=any   SB_RECORDINGS_COMPRESSOR=any
 
-People: alice, bob, carol, dave (Carbons, c:alice ...), scout, helper (Silicons, si:scout ...).
+People: alice, bob, carol, dave (Carbons, c:alice ...), scout, helper (Silicons, si:scout ...),
+dora (a Carbon with an account in an organization, c:dora.acme-c56d03).
 Alice, Bob and Scout are in the group north, the others in the group south.
 
   Access token        test.alice.token               works at once, for as long as this runs
@@ -73,8 +74,10 @@ PEOPLE = {
     for number, (name, prefix, kind, group) in enumerate([
         ("alice", "c", "carbon", "north"), ("bob", "c", "carbon", "north"), ("carol", "c", "carbon", "south"),
         ("dave", "c", "carbon", "south"), ("scout", "si", "silicon", "north"), ("helper", "si", "silicon", "south"),
+        ("dora", "c", "carbon", "south"),
     ], start=0xA1)
 }
+PEOPLE["dora"]["id"] = "c:dora.acme-c56d03"   # the account which somebody has in an organization
 LOCK = threading.RLock()
 CALLS, PLANS = [], []
 TOKENS, USED, CODES = {}, set(), {}

@@ -1676,7 +1676,8 @@ mod tests {
             parse_access("550e8400-e29b-41d4-a716-446655440000").unwrap().as_slice(),
             ["@550e8400-e29b-41d4-a716-446655440000"]
         );
-        for invalid in ["c:ab", "si:Bad", "@si:has.dot"] {
+        assert_eq!(parse_access("c:dora.acme,@si:bot.acme").unwrap().as_slice(), ["@c:dora.acme", "@si:bot.acme"]);
+        for invalid in ["c:ab", "si:Bad", "@si:has.two.dots"] {
             assert!(parse_access(invalid).unwrap_err().to_string().contains("3–30"));
         }
         assert!(parse_access("[@c:alice,]").is_err());

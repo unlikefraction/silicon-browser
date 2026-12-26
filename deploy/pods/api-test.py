@@ -41,7 +41,8 @@ NORMAL, NOBODY, OTHER, WRONG = "normal", "without sign-in", "somebody else", "wr
 API = "/api/v1"
 NOT_THERE = "01a2ab33-7c26-7fe3-826c-5df812a60a0c"
 IDS = {name: f"{0xA1 + place:08x}-0000-4000-8000-0000000000{0xA1 + place:02x}"
-       for place, name in enumerate(["alice", "bob", "carol", "dave", "scout", "helper"])}
+       for place, name in enumerate(["alice", "bob", "carol", "dave", "scout", "helper", "dora"])}
+DORA = "c:dora.acme-c56d03"   # an account in an organization
 
 OPTIONS = argparse.Namespace()
 RESULTS = {"ok": 0, "failed": collections.Counter()}
@@ -491,6 +492,11 @@ def signing_in():
            "accounts_token_already_submitted")
     asked = [call for call in outside("accounts", "oauth/token") if (call["body"] or {}).get("slt") == token]
     fact(len(asked) == 1, covered(first, NORMAL), "Accounts saw the token once", 1, len(asked))
+    dora = ask(None, "POST", exchange, {"short_lived_token": f"slt_dora-{uuid.uuid4()}", "contract_version": 2}, copy=0)
+    expect(dora, NORMAL, "somebody signs in with the account of an organization", 200,
+           {"identity": {"id": IDS["dora"], "name": DORA, "kind": "carbon"}})
+    expect(ask((dora.data or {}).get("access_token"), "GET", "/me", copy=1), NORMAL,
+           "and is known on the other copy", 200, {"id": IDS["dora"], "name": DORA})
     old = ask(None, "POST", exchange, {"token": f"slt_alice-{uuid.uuid4()}", "org_id": "browser"})
     expect(old, NORMAL, "an older program still gets its form", 200, {"org": {"id": "browser", "name": "Browser"}})
     expect(ask(None, "POST", exchange, {"short_lived_token": "wrong", "contract_version": 2}), WRONG,
@@ -681,6 +687,11 @@ def profiles():
            "an invitation counts once the ID exists", 200,
            {"access": lambda value: f"@{IDS['helper']}" in value and "@si:tomorrow" not in value})
     stand_in("/people", {"name": "helper", "id": "si:helper"})
+    shared = new_profile(name="For an organization", access=[DORA])
+    expect(ask("dora", "GET", f"/profiles/{shared['id']}", copy=1), OTHER,
+           "shared with the account of an organization", 200, {"name": "For an organization"})
+    expect(ask("alice", "PATCH", one, {"access": ["c:dora.acme.more"]}), WRONG, "a name with two dots", 400,
+           "invalid_request")
 
     expect(ask("alice", "POST", f"{one}/end", {"note": ""}), WRONG, "a retirement needs a note", 400, "invalid_request")
     expect(ask("alice", "POST", f"/profiles/{NOT_THERE}/end", {"note": "x"}), WRONG, "an unknown profile", 404,
@@ -976,6 +987,7 @@ def lists():
     # Account IDs are public: everybody may look one up, here as well as when sharing a profile.
     for path in ("/sessions", "/recordings", "/usage"):
         expect(ask("dave", "GET", f"{path}?filter=for:c:alice"), "filter", "the ID of an account", 200, [])
+        expect(ask("dave", "GET", f"{path}?filter=for:{DORA}"), "filter", "the account of an organization", 200, [])
         expect(ask("dave", "GET", f"{path}?filter=for:c:nobody"), "filter", "an ID which no account has", 400,
                "invalid_request")
     return made + [extra]

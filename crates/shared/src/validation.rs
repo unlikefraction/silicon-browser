@@ -23,19 +23,20 @@ pub trait Validate {
     fn validate(&self) -> Result<(), ValidationError>;
 }
 
-/// Mutable Silicon Accounts display handle; never a durable ownership key.
+/// Mutable Silicon Accounts display handle; never a durable ownership key. The account which somebody has in an
+/// organization is named `c:alice.acme`: both parts follow the same rule.
 pub fn actor_id(value: &str, field: &'static str) -> Result<crate::IdentityKind, ValidationError> {
     let parsed = value
         .strip_prefix("c:")
-        .map(|handle| (handle, 30, crate::IdentityKind::Carbon))
-        .or_else(|| value.strip_prefix("si:").map(|handle| (handle, 30, crate::IdentityKind::Silicon)));
-    if let Some((handle, max, kind)) = parsed
-        && (3..=max).contains(&handle.len())
-        && handle.bytes().all(handle_byte)
+        .map(|handle| (handle, crate::IdentityKind::Carbon))
+        .or_else(|| value.strip_prefix("si:").map(|handle| (handle, crate::IdentityKind::Silicon)));
+    let part = |text: &str| (3..=30).contains(&text.len()) && text.bytes().all(handle_byte);
+    if let Some((handle, kind)) = parsed
+        && handle.split_once('.').map_or_else(|| part(handle), |(name, organization)| part(name) && part(organization))
     {
         return Ok(kind);
     }
-    Err(ValidationError::Invalid { field, reason: "expected c:<carbon-handle> (3–30 characters) or si:<silicon-handle> (3–30 characters), using lowercase letters, digits, _ or -; migrate old selectors or sign in again".into() })
+    Err(ValidationError::Invalid { field, reason: "expected c:<carbon-handle> or si:<silicon-handle>, or c:<carbon-handle>.<organization> for an account in an organization; each part has 3–30 lowercase letters, digits, _ or -; migrate old selectors or sign in again".into() })
 }
 
 /// Permanent Silicon Accounts UUIDv4 in canonical lowercase hyphenated form.
@@ -90,7 +91,15 @@ fn public_identifiers_preserve_kinds_and_handle_limits() {
         assert!(actor_id(&format!("{prefix}{}", "a".repeat(max)), "id").is_ok());
         assert!(actor_id(&format!("{prefix}{}", "a".repeat(max + 1)), "id").is_err());
     }
+    assert_eq!(actor_id("c:dora.acme-c56d03", "id"), Ok(Carbon));
+    assert_eq!(actor_id("si:scout_2.acme", "id"), Ok(Silicon));
+    assert!(actor_id(&format!("c:{0}.{0}", "a".repeat(30)), "id").is_ok());
     for value in ["alice", "chef:tos", "c:ab", "si:ab", "si:Chef", "c:alice:tos", "@c:alice"] {
+        assert!(actor_id(value, "id").is_err(), "{value}");
+    }
+    let long = format!("c:dora.{}", "a".repeat(31));
+    for value in ["dora.acme", "c:.acme", "c:dora.", "c:do.acme", "c:dora.ac", "c:dora.acme.more", "c:dora.Acme", &long]
+    {
         assert!(actor_id(value, "id").is_err(), "{value}");
     }
     for value in ["browser", "briefcase", "a", &"a".repeat(80)] {

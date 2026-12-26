@@ -199,7 +199,8 @@ curl "$API/profiles" -H "Authorization: Bearer $TOKEN" \
 
 Send lowercase Carbon or Silicon IDs in `access`, for example
 `["c:alice","si:assistant","@si:future"]`. The `@` prefix is optional on input;
-handles contain 3–30 lowercase letters, digits, `_` or `-`. Canonical Accounts
+handles contain 3–30 lowercase letters, digits, `_` or `-`. The account that
+somebody has in an organization is `c:alice.acme`. Canonical Accounts
 UUIDs remain accepted for existing clients. Membership tags have no authority.
 
 An existing Accounts ID resolves globally to its permanent UUID, even if that

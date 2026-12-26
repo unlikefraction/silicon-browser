@@ -21,7 +21,7 @@ function cleanAccess(tags: readonly string[]) {
   return [...new Set(tags.flatMap(splitAccess).map(tag => `@${tag.replace(/^@/, '')}`))];
 }
 function checkAccess(ids: string[]) {
-  if (ids.some(id => !/^@(?:c|si):[a-z0-9_-]{3,30}$/.test(id))) throw new Error('Enter a Carbon ID (c:handle) or Silicon ID (si:handle). Handles use 3–30 lowercase letters, numbers, underscores, or hyphens.');
+  if (ids.some(id => !/^@(?:c|si):[a-z0-9_-]{3,30}(?:\.[a-z0-9_-]{3,30})?$/.test(id))) throw new Error('Enter a Carbon ID (c:handle) or Silicon ID (si:handle). An account in an organization is c:handle.organization. Handles use 3–30 lowercase letters, numbers, underscores, or hyphens.');
 }
 /**
  * Pressing Save keeps focus where it is. Otherwise the press blurs the access field, which commits its draft as a tag and grows
