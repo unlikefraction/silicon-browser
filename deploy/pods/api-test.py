@@ -32,6 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 NORMAL, NOBODY, OTHER, WRONG = "normal", "without sign-in", "somebody else", "wrong input"
@@ -95,8 +96,8 @@ def http(method, url, body=None, headers=None, timeout=60):
         return 0, {}, f"no answer: {error}".encode()
 
 
-def ask(who, method, path, body=None, copy=None, key=None, **headers):
-    """One API call. Without `copy`, the two copies take turns."""
+def ask(who, method, path, body=None, copy=None, key=None, broken=False, **headers):
+    """One API call. Without `copy`, the two copies take turns. Only with `broken` may the answer be 500."""
     copy = next(TURN) % 2 if copy is None else copy
     headers = {name.replace("_", "-"): value for name, value in headers.items()}
     if who:
@@ -111,7 +112,7 @@ def ask(who, method, path, body=None, copy=None, key=None, **headers):
     full = path if path.startswith(("/healthz", "/readyz", "/webhooks", "/api", "/nothing")) else API + path
     status, received, text = http(method, OPTIONS.copy[copy] + full, data, headers)
     answer = Answer(method, full, data, copy + 1, status, received, text)
-    if status in (0, 500):  # nothing that is planned here may end like this, whatever the check around it says
+    if status in (0, 500) and not broken:  # nothing that is planned here may end like this, whatever the check around it says
         when = time.strftime("%H:%M:%S", time.gmtime())
         report(False, f"{method} {template(method, full)} [every call]", "is never answered with 500", "another status",
                f"{answer} (copy {copy + 1}, {when} UTC, request {received.get('x-request-id')})")
@@ -297,7 +298,13 @@ def sql(statement, database=None):
 
 
 def run_out(session, database=None):
-    sql(f"UPDATE sessions SET expires_at = '2026-01-01T00:00:00.000Z' WHERE id = '{session}'", database)
+    """Move the start and the end back by the same time, so that the session ended a minute ago with its length."""
+    times = sql(f"SELECT started_at, expires_at FROM sessions WHERE id = '{session}'", database)[0]
+    start, over = (datetime.fromisoformat(one) for one in times)
+    back = over - datetime.now(timezone.utc) + timedelta(minutes=1)
+    back -= timedelta(microseconds=back.microseconds)  # whole seconds, so the rest of the text stays as it is
+    start, over = ((one - back).strftime("%Y-%m-%dT%H:%M:%S") + text[19:] for one, text in zip((start, over), times))
+    sql(f"UPDATE sessions SET started_at = '{start}', expires_at = '{over}' WHERE id = '{session}'", database)
 
 
 # --- Making things -------------------------------------------------------------------------------
@@ -987,6 +994,22 @@ def reading_the_web():
            "provider_unavailable")
 
 
+def a_record_which_makes_no_sense():
+    """A length of 17 minutes does not exist. The server must not guess, and api-test.sh looks for the cause in its log."""
+    session = new_session("helper", name="Broken record")["id"]
+    right = sql(f"SELECT expires_at FROM sessions WHERE id = '{session}'")[0][0]
+    wrong = (datetime.fromisoformat(right) + timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%S") + right[19:]
+    sql(f"UPDATE sessions SET expires_at = '{wrong}' WHERE id = '{session}'")
+    try:
+        for path in (f"/sessions/{session}", "/recordings"):
+            expect(ask("helper", "GET", path, broken=True), "broken record", "is an error, and no guess", 500, "internal")
+        expect(ask("alice", "GET", "/recordings"), "broken record", "and nobody else notices", 200)
+    finally:
+        sql(f"UPDATE sessions SET expires_at = '{right}' WHERE id = '{session}'")
+    expect(ask("helper", "GET", f"/sessions/{session}"), "broken record", "repaired, it can be read again", 200)
+    end(session, "helper")
+
+
 def a_character_which_postgres_cannot_keep():
     """NUL in every kind of text. The answer says 400, or that there is no such item, but never 500."""
     session = {"incognito": True, "name": "x", "description": "x", "ttl": "15m"}
@@ -1442,6 +1465,7 @@ def main():
     section(browser_use_fails_at_sessions)
     section(languages)
     section(reading_the_web)
+    section(a_record_which_makes_no_sense)
     section(a_character_which_postgres_cannot_keep)
     section(removed_operations)
     if ready_later:
