@@ -170,11 +170,11 @@ part check shared
 part check message
 
 timed() {
-# The shortest session lasts 15 minutes, so let these begin 16 minutes earlier, with the same length.
-check timed-start
-earlier() { echo "$1 = to_char(((left($1, 19) || 'Z')::timestamptz - interval '16 minutes') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') || substr($1, 20)"; }
-sql browser --command "UPDATE sessions SET $(earlier started_at), $(earlier expires_at) WHERE name LIKE 'timed %'"
-check timed
+    # The shortest session lasts 15 minutes, so let these begin 16 minutes earlier, with the same length.
+    check timed-start
+    earlier() { echo "$1 = to_char(((left($1, 19) || 'Z')::timestamptz - interval '16 minutes') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS') || substr($1, 20)"; }
+    sql browser --command "UPDATE sessions SET $(earlier started_at), $(earlier expires_at) WHERE name LIKE 'timed %'"
+    check timed
 }
 part timed
 
@@ -204,54 +204,54 @@ if [ "$mode" = two ]; then
 fi
 
 restarts() {
-check restarts &
-checking=$!
-sleep 4
-stop_1
-docker rm --volumes "$run-copy-1" >/dev/null
-start 1
-check ready
-sleep 4
-docker kill --signal KILL "$run-copy-1" >/dev/null
-docker rm --volumes "$run-copy-1" >/dev/null
-start 1
-check ready
-sleep 2
-docker exec "$run-checks" touch /tmp/enough
-wait "$checking" || exit 1
+    check restarts &
+    checking=$!
+    sleep 4
+    stop_1
+    docker rm --volumes "$run-copy-1" >/dev/null
+    start 1
+    check ready
+    sleep 4
+    docker kill --signal KILL "$run-copy-1" >/dev/null
+    docker rm --volumes "$run-copy-1" >/dev/null
+    start 1
+    check ready
+    sleep 2
+    docker exec "$run-checks" touch /tmp/enough
+    wait "$checking" || exit 1
 }
 part restarts
 part check kept
 
 old_records() {
-prepare_move
-for again in "" "" --check; do
-    move "$again"
-    [ "$code" = 0 ] || fail "6: move-data $again ended with code $code: $said"
-    echo "$said" | grep -q "tables with $rows rows, both sides are equal" || fail "6: not all $rows rows arrived: $said"
-done
-echo "ok 6. $rows old records copied from a disk that cannot be written, and nothing doubled by a second run"
+    prepare_move
+    for again in "" "" --check; do
+        move "$again"
+        [ "$code" = 0 ] || fail "6: move-data $again ended with code $code: $said"
+        echo "$said" | grep -q "tables with $rows rows, both sides are equal" || fail "6: not all $rows rows arrived: $said"
+    done
+    echo "ok 6. $rows old records copied from a disk that cannot be written, and nothing doubled by a second run"
 }
 part old_records
 
 certificates() {
-# Every connection above was encrypted, and a database that cannot prove who it is gets no password.
-open=$(sql browser --command "SELECT count(*) FILTER (WHERE s.ssl) || ' ' || count(*) FILTER (WHERE NOT s.ssl)
-    FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'silicon-browser'")
-[ "${open% *}" -ge 1 ] && [ "${open#* }" = 0 ] || fail "7: encrypted and open connections of the copies: $open"
-refused() { # WHAT ADDRESS COMMAND
-    once "${settings[@]}" --env "$2" "$image" "$3"
-    case "$code" in 0 | none*) fail "7: $3 with $1 ended with code $code: $said" ;; esac
-    echo "$said" | grep -qi "certificate" || fail "7: $3 with $1 failed for another reason: $said"
-}
-for command in migrate serve; do
-    refused "a wrong root certificate" "$(address browser wrong.pem)" "$command"
-    refused "a wrong name" "$(address browser rds.pem 127.0.0.1)" "$command"
-done
-move --check wrong.pem
-[ "$code" = 1 ] || fail "7: move-data with a wrong root certificate ended with code $code"
-echo "$said" | grep -q "encrypted connection to Postgres failed" || fail "7: move-data failed for another reason: $said"
-echo "ok 7. All connections to Postgres are encrypted, and a wrong certificate is refused by migrate, serve and move-data"
+    # Every connection above was encrypted, and a database that cannot prove who it is gets no password.
+    open=$(sql browser --command "SELECT count(*) FILTER (WHERE s.ssl) || ' ' || count(*) FILTER (WHERE NOT s.ssl)
+        FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'silicon-browser'")
+    [ "${open% *}" -ge 1 ] && [ "${open#* }" = 0 ] || fail "7: encrypted and open connections of the copies: $open"
+    refused() { # WHAT ADDRESS COMMAND
+        once "${settings[@]}" --env "$2" "$image" "$3"
+        case "$code" in 0 | none*) fail "7: $3 with $1 ended with code $code: $said" ;; esac
+        echo "$said" | grep -qi "certificate" || fail "7: $3 with $1 failed for another reason: $said"
+    }
+    for command in migrate serve; do
+        refused "a wrong root certificate" "$(address browser wrong.pem)" "$command"
+        refused "a wrong name" "$(address browser rds.pem 127.0.0.1)" "$command"
+    done
+    move --check wrong.pem
+    [ "$code" = 1 ] || fail "7: move-data with a wrong root certificate ended with code $code"
+    echo "$said" | grep -q "encrypted connection to Postgres failed" || fail "7: move-data failed for another reason: $said"
+    echo "ok 7. All connections to Postgres are encrypted, and a wrong certificate is refused by migrate, serve and move-data"
 }
 part certificates
 [ -z "$failed" ] || exit 1

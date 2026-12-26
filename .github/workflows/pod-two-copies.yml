@@ -28,6 +28,7 @@ jobs:
           persist-credentials: false
       # What matters is also shown on the page of the run, so nobody needs the whole log.
       - name: Build the image
+        id: image
         run: |
           log="$RUNNER_TEMP/build.txt"
           docker build --progress plain --tag tos-browser-pod . 2>&1 | tee "$log" && exit 0
@@ -47,6 +48,7 @@ jobs:
           exit "$code"
         shell: bash
       - name: Speed of moving 200,000 old records
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}   # also if a test failed
         run: |
           log="$RUNNER_TEMP/speed.txt"
           bash deploy/pods/two-copies.sh tos-browser-pod move 20000 2>&1 | tee "$log" && code=0 || code=1
