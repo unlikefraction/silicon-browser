@@ -28,7 +28,7 @@ async-trait = "0.1"
 # The WebSocket runs over the HTTP client's own TLS connection, so it needs no TLS stack here.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "migrate"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "migrate"] }
 aes-gcm = "0.10"
 base64 = "0.22"
 hex = "0.4"
