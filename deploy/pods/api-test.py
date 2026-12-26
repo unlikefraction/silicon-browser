@@ -14,7 +14,6 @@ test is a failure too. Give the same address twice to test a single server.
 
 import argparse
 import concurrent.futures
-import hashlib
 import itertools
 import json
 import os
@@ -22,6 +21,7 @@ import re
 import signal
 import socket
 import sqlite3
+import statistics
 import struct
 import subprocess
 import sys
@@ -33,6 +33,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPConnection
 from pathlib import Path
 
 NORMAL, NOBODY, OTHER, WRONG = "normal", "without sign-in", "somebody else", "wrong input"
@@ -46,6 +47,7 @@ RESULTS = {"ok": 0, "failed": []}
 TESTED = {}  # (method, route) -> kinds of checks
 SPEC = {}
 SHAPES = {"checked": 0}
+UNSEEN = {}  # name of an ID in the API -> state -> an item which Dave cannot see
 TURN = itertools.count()
 
 
@@ -1101,11 +1103,104 @@ def webhooks():
     stand_in("/people", {"name": "bob", "tokens": True})
 
 
+# --- The same answer for everything a person cannot see -------------------------------------------
+
+
+def calls_with_an_id():
+    """(name of the ID, method, route with ID in it, body) for every call which takes one, from openapi.json and the
+    router. The second result has what this does not understand, such as an ID with a new name."""
+    calls, unknown = [], []
+    for method, route in sorted(TESTED):
+        described = SPEC["paths"].get(route, {}).get(method.lower(), {})
+        content = described.get("requestBody", {}).get("content", {}).get("application/json", {})
+        body = json.loads(json.dumps(content.get("example")).replace("\\u2026", "x"))
+        if "{attempt_id}" in route:
+            body = {"state": "x", "code": "x", "contract_version": 2}
+        names = re.findall(r"\{([^}]+)\}", route)
+        if names:
+            calls.append((names[0], method, re.sub(r"\{[^}]+\}", "ID", route), body))
+        schema = content.get("schema", {})
+        schema = SPEC["components"]["schemas"].get(schema.get("$ref", "").split("/")[-1], schema)
+        inside = [name for name in schema.get("properties", {}) if re.search(r"(^|_)ids?$", name)]
+        calls += [(name, method, route, {**body, name: "ID"}) for name in inside]
+        for parameter in described.get("parameters", []):
+            if parameter["in"] == "query" and parameter["name"] == "filter":
+                for word, value in re.findall(r"(\w+):<([^>]+)>", parameter["description"]):
+                    if value.endswith(" id"):
+                        calls.append((value.replace(" ", "_"), method, f"{route}?filter={word}:ID", None))
+                    elif value not in ("text", "pattern", "account"):
+                        unknown.append(f"{method} {route}?filter={word}:<{value}>")
+            elif parameter["name"] not in ("limit", "cursor", "Idempotency-Key", *names):
+                unknown.append(f"{method} {route}: {parameter['name']}")
+        unknown += [f"{method} {route}: {name}" for name in names[1:]]
+    return calls, unknown + [f"{method} {route}: {name}" for name, method, route, _ in calls if name not in UNSEEN]
+
+
+def times(method, *calls, count=100):
+    """Milliseconds of `count` requests for each of the calls, which take turns on one open connection."""
+    address = urllib.parse.urlsplit(OPTIONS.copy[0])
+    connection = HTTPConnection(address.hostname, address.port, timeout=30)
+    headers = {"authorization": "Bearer test.dave.token", "content-type": "application/json"}
+    taken = [[] for _ in calls]
+    for turn in range(count):
+        for number in range(len(calls)) if turn % 2 else reversed(range(len(calls))):
+            path, body = calls[number]
+            path = path if path.startswith("/api") else API + path
+            started = time.perf_counter()
+            connection.request(method, path, None if body is None else json.dumps(body), headers)
+            connection.getresponse().read()
+            taken[number].append((time.perf_counter() - started) * 1000)
+    connection.close()
+    return taken
+
+
+def what_a_person_cannot_see():
+    """An item which is hidden from Dave, and an ID which nobody has: he gets the same answer in the same time."""
+    retired, used = new_profile()["id"], new_profile()["id"]
+    ask("alice", "POST", f"/profiles/{retired}/end", {"note": "x"})
+    running, ended = new_session(profile_id=used)["id"], new_session()["id"]
+    end(ended)
+    UNSEEN["profile_id"] = {"free": new_profile()["id"], "in use": used, "retired": retired}
+    UNSEEN.setdefault("session_id", {}).update({"running": running, "ended": ended})
+    UNSEEN["attempt_id"] = {"started": ask(None, "POST", "/auth/attempts", {"identity_kind": "carbon"}).data["attempt_id"]}
+    calls, unknown = calls_with_an_id()
+    fact(not unknown, "what a person cannot see", f"all {len(calls)} calls with an ID are tested", "nothing new", unknown)
+
+    def filled(value, item):
+        return json.loads(json.dumps(value).replace("ID", item))
+
+    def seen(answer, item):
+        headers = {name.lower(): value for name, value in answer.headers.items()}
+        for name in ("date", "x-request-id"):
+            headers.pop(name, None)
+        text = answer.body.decode(errors="replace").replace(item, "ID")
+        return answer.status, re.sub(r'"request_id":"[^"]*"', "", text), headers
+
+    for name, method, route, body in calls:
+        for state, item in UNSEEN.get(name, {}).items():
+            made_up = str(uuid.uuid4()) if name == "attempt_id" else NOT_THERE
+            answers = [ask("dave", method, filled(route, one), filled(body, one), copy=0) for one in (item, made_up)]
+            kind = f"{covered(answers[0], OTHER)}{' ' + route[route.index('?'):] if '?' in route else ''}, {state}"
+            hidden, nothing = seen(answers[0], item), seen(answers[1], made_up)
+            fact(hidden == nothing, kind, "the same answer for everything a person cannot see", nothing, hidden)
+            asked = [(filled(route, one), filled(body, one)) for one in (item, made_up)]
+            hidden, nothing = times(method, *asked)
+            # A real difference shows in both halves of the measurement, chance does not.
+            half = len(hidden) // 2
+            middle = [(statistics.median(hidden[part]), statistics.median(nothing[part]))
+                      for part in (slice(None), slice(half), slice(half, None))]
+            clear = all(max(pair) > 1.3 * min(pair) and max(pair) - min(pair) > 0.5 for pair in middle)
+            fact(not clear, kind, f"in the same time: {middle[0][0]:.2f} ms, and {middle[0][1]:.2f} ms for a made-up ID",
+                 "no clear difference", f"both halves: {middle[1:]}")
+    end(running)
+
+
 # --- Work on timers ------------------------------------------------------------------------------
 
 
 def sessions_that_run_out():
     many = [new_session("carol", name=f"Runs out {number}")["id"] for number in range(6)]
+    UNSEEN.setdefault("session_id", {})["run out"] = many[0]
     slow = new_session("carol", name="Stops at the second try")["id"]
     name = "session time limit [timer]"
     match = f"PATCH /api/v3/browsers/{at_provider(slow)['id']}"
@@ -1220,6 +1315,7 @@ def recordings(session):
         trash = f"{path}/trash"
         expect(ask("carol", "POST", trash), OTHER, "who only watched may not trash it", 403, "forbidden")
         gone = ask("alice", "POST", trash, copy=0)
+        UNSEEN.setdefault("session_id", {})["with a deleted video"] = session
         expect(gone, NORMAL, "who started the session trashes it", 200,
                {"status": "trashed", "briefcase_link": None, "trashed_at": lambda value: bool(value)})
         expect(ask("alice", "POST", trash, copy=1), "same key twice", "a second time changes nothing", 200,
@@ -1475,6 +1571,7 @@ def main():
         section(video)
     if stopped:
         section(stopped)
+    section(what_a_person_cannot_see)
     section(webhooks)
     section(accounts_fails)
     if OPTIONS.program and OPTIONS.long_waits:
