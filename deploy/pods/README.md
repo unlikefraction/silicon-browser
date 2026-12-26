@@ -49,12 +49,14 @@ moment. The new copy then finishes it or cleans it up, a start about 7 minutes l
 4. It prints a line with the count and SHA-256 of each table when both sides are equal, and ends with 0. After an
    error nothing was copied, because it all happens in one transaction. Only if the connection breaks at the very
    last moment, it says that it does not know. Then run it again.
-5. Only then start the new server.
+5. Only then start the new server. If it runs earlier, it writes records of its own, and `move-data` stops at the first
+   one. Then take a new empty database.
 
 What to know:
 
 - The old file is never changed. Best is to give a copy made with SQLite's own `.backup`: it is one complete file, and
   its folder may be read-only.
+- The image has no shell. Mount the folder with the file. User 65532 must be allowed to read it.
 - If you give the server's own file, run `move-data` as the user that owns it. SQLite puts two small files next to it
   (`-shm`, `-wal`), and if they belong to another user, the old server may not open its database again.
 - If there is a `-wal` file next to the old file, it belongs to it. Copying only the main file loses records.
