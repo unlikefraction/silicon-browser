@@ -13,6 +13,7 @@ test is a failure too. Give the same address twice to test a single server.
 """
 
 import argparse
+import collections
 import concurrent.futures
 import itertools
 import json
@@ -43,7 +44,9 @@ IDS = {name: f"{0xA1 + place:08x}-0000-4000-8000-0000000000{0xA1 + place:02x}"
        for place, name in enumerate(["alice", "bob", "carol", "dave", "scout", "helper"])}
 
 OPTIONS = argparse.Namespace()
-RESULTS = {"ok": 0, "failed": []}
+RESULTS = {"ok": 0, "failed": collections.Counter()}
+ENOUGH = 20  # equal failures: more of them say nothing new
+PRINTING = threading.Lock()
 TESTED = {}  # (method, route) -> kinds of checks
 SPEC = {}
 SHAPES = {"checked": 0}
@@ -165,12 +168,17 @@ def template(method, path):
 
 
 def report(good, name, what, expected="", came=""):
-    if good:
-        RESULTS["ok"] += 1
-        print(f"ok    {name}: {what}", flush=True)
-    else:
-        RESULTS["failed"].append(f"{name}: {what}")
-        print(f"FAIL  {name}: {what}\n      expected: {expected}\n      came:     {came}", flush=True)
+    with PRINTING:
+        if good:
+            RESULTS["ok"] += 1
+            print(f"ok    {name}: {what}", flush=True)
+            return good
+        RESULTS["failed"][f"{name}: {what}"] += 1
+        times = RESULTS["failed"][f"{name}: {what}"]
+        if times <= ENOUGH:
+            print(f"FAIL  {name}: {what}\n      expected: {expected}\n      came:     {came}", flush=True)
+        if times == ENOUGH:
+            print(f"      This was the {ENOUGH}th time. From now on it is only counted.", flush=True)
     return good
 
 
@@ -1259,14 +1267,15 @@ def sessions_that_run_out():
     for session in many + [slow]:
         run_out(session)
     # The timers take these sessions within 15 seconds. All that time the lists are read from both copies.
-    lists_read, until = [], time.time() + 25
+    lists_read, wrong, until = [], [], time.time() + 25
 
     def read_lists(number):
         for turn in itertools.count(number):
-            if time.time() > until:
+            if time.time() > until or len(wrong) >= ENOUGH:
                 return
             path = ["/recordings", "/recordings?filter=is:mine", "/sessions", "/usage"][turn % 4]
-            lists_read.append(ask("carol", "GET", path, copy=number % 2))
+            answer = ask("carol", "GET", path, copy=number % 2)
+            (lists_read if answer.status == 200 else wrong).append(answer)
 
     readers = [threading.Thread(target=read_lists, args=(number,), daemon=True) for number in range(4)]
     for reader in readers:
@@ -1275,7 +1284,6 @@ def sessions_that_run_out():
     def finish():
         for reader in readers:
             reader.join(40)
-        wrong = [answer for answer in lists_read if answer.status != 200]
         fact(lists_read and not wrong, name, f"{len(lists_read)} lists read at that time from both copies all come",
              "200 each time", f"{len(wrong)} others, the first: {wrong[0] if wrong else 'none was read'}")
         strange = []
@@ -1285,8 +1293,10 @@ def sessions_that_run_out():
             strange.extend(str(answer) for answer in read if answer.status != 200)
             return [answer.data["status"] if answer.data else answer.status for answer in read]
 
-        over = wait_for(60, lambda: set(states()) == {"expired"})
-        fact(over, name, "sessions which run out end by themselves", "expired", states())
+        # Answers which are no state are no reason to wait for the full time.
+        wait_for(60, lambda: set(states()) == {"expired"} or len(strange) >= ENOUGH)
+        came = states()
+        fact(set(came) == {"expired"}, name, "sessions which run out end by themselves", "expired", came)
         fact(not strange, name, "and can be read all the time", "200", strange[:3])
         return lambda: [
             fact([stops(one) for one in many] == [1] * 6, name, "each was stopped exactly once at Browser Use", [1] * 6,
@@ -1375,8 +1385,9 @@ def recordings(session):
         hidden = ask("carol", "GET", path, copy=1)
         fact(session not in left or hidden.data.get("status") == "trashed", covered(gone, OTHER),
              "it is gone for the others too", "not in the list, or trashed", hidden)
-        twice = {key: one["writes"] for key, one in stand_in("/objects").items()
-                 if one["writes"] != 1 and "recordings/" in key}
+        # Not `key`: Python would take that name from the function around this one as well.
+        twice = {stored: one["writes"] for stored, one in stand_in("/objects").items()
+                 if one["writes"] != 1 and "recordings/" in stored}
         fact(not twice, covered(answer, "timer"), "no video was stored twice", {}, twice)
     return finish
 
@@ -1725,14 +1736,14 @@ def main():
                 needs.add(WRONG)
         fact(needs <= kinds, f"{method} {route}", ", ".join(sorted(kinds)) or "no test at all", sorted(needs),
              f"missing: {sorted(needs - kinds)}")
-    count = len(RESULTS["failed"])
+    count = sum(RESULTS["failed"].values())
     if not OPTIONS.long_waits:
         print("\nLeft out because of --quick: a video that comes back from the archive, the practice copy, stopping")
     print(f"\n{SHAPES['checked']} answers compared with openapi.json")
     print(f"{len(TESTED)} routes, {RESULTS['ok'] + count} checks, {RESULTS['ok']} passed, {count} failed, "
           f"{time.time() - started:.0f} seconds")
-    for failure in RESULTS["failed"]:
-        print(f"  failed: {failure}")
+    for failure, times in RESULTS["failed"].items():
+        print(f"  failed: {failure}{f' ({times} times)' if times > 1 else ''}")
     sys.exit(1 if count or not RESULTS["ok"] else 0)
 
 
