@@ -33,7 +33,7 @@ waiting. GitHub does the same after each push to `next/pods` that changes these 
 copies: the two copies test has not run yet.** When it passes, `deploy/pod.yaml` gets its other set of values.
 
 Until then an update takes Browser away for about half a minute. Starting or ending a browser can fail once at that
-moment. A start that was cut off is finished or cleaned up by the new copy, about 7 minutes later.
+moment. The new copy then finishes it or cleans it up, a start about 7 minutes later.
 
 ## Commands
 

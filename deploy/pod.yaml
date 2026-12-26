@@ -79,8 +79,8 @@ max_request_mb: 3              # the server takes 2 MiB (MAX_REQUEST_BODY), whic
 # One question to TinyFish may take 150 seconds, and starting or ending a browser may take two questions to
 # Browser Use of 70 seconds each. 300 leaves room for waiting in the search queue.
 max_request_seconds: 300
-# Starting or ending a browser may take 140 seconds. A start that is cut off is finished or cleaned up by the new
-# copy, about 7 minutes later. The same for ends is being built.
+# Starting or ending a browser may take 140 seconds. What is cut off is finished or cleaned up by the new copy, a
+# start about 7 minutes later.
 stop_seconds: 30
 live_connections: false
 jobs: []                       # the server does its timed work itself, once for all copies
