@@ -19,7 +19,8 @@ use crate::url_policy::is_https_or_loopback_http;
 /// What every key of a practice copy says, so that nobody takes it for a real one.
 const PRACTICE: &str = "practice";
 const DEFAULT_CONNECTIONS: u32 = 5;
-const DEFAULT_STOP_SECONDS: u64 = 25;
+/// Enough to finish the start or the end of a browser. A copy with nothing to do leaves at once.
+const DEFAULT_STOP_SECONDS: u64 = 170;
 /// Less leaves no time to finish anything, and after more the pod is killed.
 const STOP_SECONDS: std::ops::RangeInclusive<u64> = 10..=170;
 
@@ -251,7 +252,7 @@ mod tests {
         assert_eq!(config.accounts_app_id, "browser");
         assert_eq!(config.database_url, "postgres://db.example/browser");
         assert_eq!(config.database_connections, 5);
-        assert_eq!(config.stop_within, Duration::from_secs(25));
+        assert_eq!(config.stop_within, Duration::from_secs(170));
         assert_eq!(config.browser_use_api_url, "https://api.browser-use.com");
         assert_eq!(config.tinyfish_search_url, "https://api.search.tinyfish.ai");
         assert_eq!(config.tinyfish_fetch_url, "https://api.fetch.tinyfish.ai");

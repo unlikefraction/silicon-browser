@@ -31,13 +31,32 @@ GitHub does the same, and runs all Rust tests, for every pull request and every 
 backend (`.github/workflows/backend.yml`). After a merge the shared workflow deploys the image it has just tested, but
 only while the variable `SILICON_DEPLOYS` is `on`.
 
-## One copy for now
+## Several copies
 
-`deploy/pod.yaml` says `update: stop_first`: the old copy ends, then the new one starts. The server is ready for two
-copies, and the test with two copies passes. To switch, give `deploy/pod.yaml` its other set of values.
+One copy is normal, and up to 6 run when there is much to do. An update starts the new copy next to the old one, so
+nobody notices it. The old copy then has 180 seconds to finish what it is doing, and leaves at once when that is done.
 
-Until then an update takes Browser away for about half a minute. Starting or ending a browser can fail once at that
-moment. The new copy then finishes it or cleans it up, a start about 7 minutes later.
+**During an update two versions use one database.** So a migration may only add what the version before it does not
+mind. Take something away in a later update, when no copy uses it any more.
+
+What the copies share in Postgres, so that nothing happens twice and nothing is billed twice:
+
+- who stops a browser, and who finishes a start which was cut off,
+- the keys which make a repeated request safe: one key makes one browser, on whichever copy,
+- one browser at a time for each profile,
+- the requests to TinyFish in the last minute, and keys which TinyFish told us to leave alone for a while,
+- sign-ins which are under way, and sign-in tokens which were used,
+- who keeps the language of a browser's pages, and who stores a recording.
+
+What each copy keeps in its own memory. Losing it, or having it six times, only makes a limit softer or an answer a
+little older:
+
+- **Who somebody is, for 15 seconds.** A message from Accounts clears it on all copies at once. If a copy misses the
+  message, the 15 seconds are the most.
+- **The queue for searches and fetches.** Each copy takes turns between people by itself, so somebody whose requests
+  reach several copies gets more turns. The limit of requests to TinyFish still counts for all copies together.
+- **How many browsers our account at Browser Use may run,** for one minute. It is only shown, never used to decide.
+- The server's own sign-in at AWS, and its API description.
 
 ## Commands
 
@@ -95,8 +114,6 @@ out to the internet and these settings instead of the real ones:
 - **A copy starts without Accounts.** `/readyz` only asks the database, so it says nothing about Accounts.
 - **A database belongs to one Accounts.** The server saves its name in `accounts_issuer`. With another Accounts it
   signs nobody in and logs why.
-- **A copy remembers a sign-in for 15 seconds.** When Accounts says that somebody lost access, the copy that gets the
-  message tells the others through Postgres, so all of them forget at once.
 - **Storing one video can take 15 minutes**, and a stopping copy does not wait for it. The work is claimed for 20
   minutes; after that another copy looks whether the video has arrived, and only asks again if not.
 - **A fetch of many addresses can take minutes** (`POST /api/v1/fetch` takes up to 1,000). After 15 seconds the server
@@ -114,7 +131,6 @@ out to the internet and these settings instead of the real ones:
 - S3 and Lambda were only tried with stand-ins. The server signs its requests to AWS itself, so look at the first
   stored video after going live.
 - A long fetch was not yet tried through the load balancer in front of the pods.
-- Each copy has its own queue for fetches. With two copies, one person can use both.
 
 ## Numbers
 

@@ -41,13 +41,7 @@ run() {
 # shellcheck disable=SC2086 # nothing, or one word
 run "One copy" 7 two-copies.sh one
 run "API" 400 api-test.sh $quick
-needed="$failed"
 run "Two copies" 5 two-copies.sh two
-if grep -q '^update: stop_first' deploy/pod.yaml; then
-    # Two copies never run together then, so this result is only reported.
-    failed="$needed"
-    results="${results}Two copies are not needed while deploy/pod.yaml says update: stop_first."$'\n'
-fi
 printf '\n== Results\n%s' "$results"
 [ -z "$failed" ] || { echo "The tests FAILED."; exit 1; }
-echo "All needed tests passed${quick:+, but only the quick ones}."
+echo "All tests passed${quick:+, but only the quick ones}."

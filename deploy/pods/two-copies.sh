@@ -136,7 +136,7 @@ settings=(
     --env BROWSER_USE_API_URL=http://127.0.0.1:9102 --env BROWSER_USE_API_KEY=stand-in
     --env TINYFISH_SEARCH_URL=http://127.0.0.1:9103/search --env TINYFISH_FETCH_URL=http://127.0.0.1:9103/fetch
     --env TINYFISH_API_KEYS=stand-in
-    --env "SB_STOP_SECONDS=$([ "$mode" = one ] && echo 25 || echo 170)"   # both sets of deploy/pod.yaml
+    --env "SB_STOP_SECONDS=$([ "$mode" = one ] && echo 25 || echo 170)"   # alone, a copy has to leave early
     --env SB_RECORDINGS_BUCKET=stand-in-videos --env SB_RECORDINGS_COMPRESSOR=stand-in-compressor
     --env AWS_ENDPOINT_URL_S3=http://127.0.0.1:9104 --env AWS_ENDPOINT_URL_LAMBDA=http://127.0.0.1:9105
     --env AWS_ACCESS_KEY_ID=stand-in --env AWS_SECRET_ACCESS_KEY=stand-in
