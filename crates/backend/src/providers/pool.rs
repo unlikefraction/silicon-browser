@@ -61,7 +61,7 @@ impl FairSearchPool {
     }
 
     /// Convenience constructor which keeps one TinyFish adapter (and quota bucket) per key.
-    pub fn from_tinyfish_api_keys<I, S>(api_keys: I) -> ProviderResult<Self>
+    pub fn from_tinyfish_api_keys<I, S>(api_keys: I, search_url: &str, fetch_url: &str) -> ProviderResult<Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -74,7 +74,7 @@ impl FairSearchPool {
                     "TinyFish API keys must be distinct so quota buckets cannot double-count one credential".into(),
                 ));
             }
-            providers.push(Arc::new(TinyFish::new(key)?) as Arc<dyn SearchProvider>);
+            providers.push(Arc::new(TinyFish::with_endpoints(key, search_url, fetch_url)?) as Arc<dyn SearchProvider>);
         }
         Self::new(providers)
     }
@@ -574,6 +574,7 @@ fn discard_cancelled(by_actor: &mut BTreeMap<String, VecDeque<QuotaRequest>>, ac
 
 #[cfg(test)]
 mod tests {
+    use crate::providers::{TINYFISH_FETCH_URL, TINYFISH_SEARCH_URL};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -668,7 +669,8 @@ mod tests {
     #[tokio::test]
     async fn duplicate_tinyfish_keys_are_rejected_without_disclosing_the_key() {
         let secret = "duplicate-secret-key";
-        let error = FairSearchPool::from_tinyfish_api_keys([secret, secret]).unwrap_err();
+        let error = FairSearchPool::from_tinyfish_api_keys([secret, secret], TINYFISH_SEARCH_URL, TINYFISH_FETCH_URL)
+            .unwrap_err();
         assert!(matches!(error, ProviderError::InvalidInput(_)));
         assert!(error.to_string().contains("distinct"));
         assert!(!error.to_string().contains(secret));

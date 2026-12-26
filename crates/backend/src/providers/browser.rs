@@ -165,9 +165,12 @@ impl std::fmt::Debug for BrowserUseV3 {
     }
 }
 
+/// Where Browser Use answers, unless `BROWSER_USE_API_URL` says otherwise.
+pub const BROWSER_USE_API_URL: &str = "https://api.browser-use.com";
+
 impl BrowserUseV3 {
     pub fn new(api_key: impl AsRef<str>) -> ProviderResult<Self> {
-        Self::with_base_url(api_key, "https://api.browser-use.com")
+        Self::with_base_url(api_key, BROWSER_USE_API_URL)
     }
 
     /// Alternate endpoint for a compatible deployment or a local contract test.

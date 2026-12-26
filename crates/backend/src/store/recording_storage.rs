@@ -19,16 +19,16 @@ impl Store {
         now: DateTime<Utc>,
         lease_until: DateTime<Utc>,
     ) -> StoreResult<Option<RecordingSourceClaim>> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let claimed = sqlx::query(
-            "UPDATE outbox SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ( \
+            "UPDATE outbox SET attempts = attempts + 1, next_attempt_at = $1 WHERE id = ( \
                SELECT o.id FROM outbox o \
                JOIN sessions s ON o.id = 'recording.store:' || s.id \
                JOIN recordings r ON r.session_id = s.id \
-               WHERE o.event_type = 'recording.store' AND o.done_at IS NULL AND o.next_attempt_at <= ? \
+               WHERE o.event_type = 'recording.store' AND o.done_at IS NULL AND o.next_attempt_at <= $2 \
                AND s.provider_session_id IS NOT NULL AND s.status IN ('ended', 'expired', 'failed') \
                AND r.status = 'pending' \
-               ORDER BY s.started_at DESC, o.id LIMIT 1 \
+               ORDER BY s.started_at DESC, o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED \
              ) RETURNING id, attempts",
         )
         .bind(timestamp(lease_until))
@@ -43,7 +43,7 @@ impl Store {
         let attempt = u32::try_from(claimed.try_get::<i64, _>("attempts")?)
             .map_err(|_| corrupt("outbox", "recording storage attempt is outside the supported range"))?;
         let session =
-            sqlx::query("SELECT org_id, id, provider_session_id FROM sessions WHERE ? = 'recording.store:' || id")
+            sqlx::query("SELECT org_id, id, provider_session_id FROM sessions WHERE $1 = 'recording.store:' || id")
                 .bind(&event_id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -64,13 +64,16 @@ impl Store {
         claim: &RecordingSourceClaim,
         next_attempt_at: DateTime<Utc>,
     ) -> StoreResult<bool> {
-        let result =
-            sqlx::query("UPDATE outbox SET next_attempt_at = ? WHERE id = ? AND attempts = ? AND done_at IS NULL")
+        let result = self
+            .write(
+                sqlx::query(
+                    "UPDATE outbox SET next_attempt_at = $1 WHERE id = $2 AND attempts = $3 AND done_at IS NULL",
+                )
                 .bind(timestamp(next_attempt_at))
                 .bind(&claim.event_id)
-                .bind(i64::from(claim.attempt))
-                .execute(&self.pool)
-                .await?;
+                .bind(i64::from(claim.attempt)),
+            )
+            .await?;
         Ok(result.rows_affected() != 0)
     }
 
@@ -82,8 +85,8 @@ impl Store {
         stored_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> StoreResult<()> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, ?) WHERE id = ?")
+        let mut transaction = self.begin_write().await?;
+        sqlx::query("UPDATE outbox SET done_at = COALESCE(done_at, $1) WHERE id = $2")
             .bind(timestamp(now))
             .bind(&claim.event_id)
             .execute(&mut *transaction)
@@ -91,7 +94,7 @@ impl Store {
         // A recording which was hidden meanwhile stays hidden, and is still deleted on time.
         sqlx::query(
             "UPDATE recordings SET status = CASE status WHEN 'trashed' THEN status ELSE 'available' END, \
-             size_bytes = ?, stored_at = ?, purge_after = ? WHERE session_id = ?",
+             size_bytes = $1, stored_at = $2, purge_after = $3 WHERE session_id = $4",
         )
         .bind(to_i64(size_bytes, "recording.size_bytes")?)
         .bind(timestamp(stored_at))
@@ -99,7 +102,7 @@ impl Store {
         .bind(&claim.session_id)
         .execute(&mut *transaction)
         .await?;
-        sqlx::query("UPDATE sessions SET provider_recording_url_enc = NULL WHERE id = ?")
+        sqlx::query("UPDATE sessions SET provider_recording_url_enc = NULL WHERE id = $1")
             .bind(&claim.session_id)
             .execute(&mut *transaction)
             .await?;
@@ -114,8 +117,8 @@ impl Store {
         reason: &'static str,
         now: DateTime<Utc>,
     ) -> StoreResult<bool> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let owned = sqlx::query("UPDATE outbox SET done_at = ? WHERE id = ? AND attempts = ? AND done_at IS NULL")
+        let mut transaction = self.begin_write().await?;
+        let owned = sqlx::query("UPDATE outbox SET done_at = $1 WHERE id = $2 AND attempts = $3 AND done_at IS NULL")
             .bind(timestamp(now))
             .bind(&claim.event_id)
             .bind(i64::from(claim.attempt))
@@ -127,7 +130,7 @@ impl Store {
         }
         // The provider had this video once, so it was made, and then deleted before it was stored.
         let had_video: bool =
-            sqlx::query_scalar("SELECT provider_recording_url_enc IS NOT NULL FROM sessions WHERE id = ?")
+            sqlx::query_scalar("SELECT provider_recording_url_enc IS NOT NULL FROM sessions WHERE id = $1")
                 .bind(&claim.session_id)
                 .fetch_one(&mut *transaction)
                 .await?;
@@ -139,16 +142,16 @@ impl Store {
 
     /// The provider has deleted its copy by now, so what was not stored is gone.
     pub async fn fail_expired_recordings(&self, now: DateTime<Utc>) -> StoreResult<usize> {
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut transaction = self.begin_write().await?;
         let lost: Vec<String> = sqlx::query_scalar(
-            "UPDATE outbox SET done_at = ? WHERE id IN ( \
+            "UPDATE outbox SET done_at = $1 WHERE id = ANY(ARRAY( \
                SELECT o.id FROM outbox o \
                JOIN sessions s ON o.id = 'recording.store:' || s.id \
                JOIN recordings r ON r.session_id = s.id \
-               WHERE o.event_type = 'recording.store' AND o.done_at IS NULL AND o.next_attempt_at <= ? \
+               WHERE o.event_type = 'recording.store' AND o.done_at IS NULL AND o.next_attempt_at <= $2 \
                AND r.status = 'pending' AND s.status IN ('ended', 'expired', 'failed') \
-               AND COALESCE(s.ended_at, s.expires_at) <= ? LIMIT 1000 \
-             ) RETURNING substr(id, length('recording.store:') + 1)",
+               AND COALESCE(s.ended_at, s.expires_at) <= $3 LIMIT 1000 FOR UPDATE OF o SKIP LOCKED \
+             )) RETURNING substr(id, length('recording.store:') + 1)",
         )
         .bind(timestamp(now))
         .bind(timestamp(now))
@@ -169,16 +172,17 @@ impl Store {
         actor_id: &str,
         now: DateTime<Utc>,
     ) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE recordings SET requested_at = ?, requested_by = ?, restored_until = NULL \
-             WHERE session_id = ? AND status = 'available' AND stored_at IS NOT NULL \
-             AND (requested_at IS NULL OR restored_until <= ?)",
+        self.write(
+            sqlx::query(
+                "UPDATE recordings SET requested_at = $1, requested_by = $2, restored_until = NULL \
+             WHERE session_id = $3 AND status = 'available' AND stored_at IS NOT NULL \
+             AND (requested_at IS NULL OR restored_until <= $4)",
+            )
+            .bind(timestamp(now))
+            .bind(actor_id)
+            .bind(session_id)
+            .bind(timestamp(now)),
         )
-        .bind(timestamp(now))
-        .bind(actor_id)
-        .bind(session_id)
-        .bind(timestamp(now))
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
@@ -196,55 +200,59 @@ impl Store {
     }
 
     pub async fn mark_recording_restored(&self, session_id: &str, until: DateTime<Utc>) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE recordings SET restored_until = ? \
-             WHERE session_id = ? AND requested_at IS NOT NULL AND restored_until IS NULL",
+        self.write(
+            sqlx::query(
+                "UPDATE recordings SET restored_until = $1 \
+             WHERE session_id = $2 AND requested_at IS NOT NULL AND restored_until IS NULL",
+            )
+            .bind(timestamp(until))
+            .bind(session_id),
         )
-        .bind(timestamp(until))
-        .bind(session_id)
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     /// The archive knows nothing of this request, so the video can be requested again.
     pub async fn forget_recording_request(&self, session_id: &str) -> StoreResult<()> {
-        sqlx::query(
-            "UPDATE recordings SET requested_at = NULL, requested_by = NULL \
-             WHERE session_id = ? AND restored_until IS NULL",
+        self.write(
+            sqlx::query(
+                "UPDATE recordings SET requested_at = NULL, requested_by = NULL \
+             WHERE session_id = $1 AND restored_until IS NULL",
+            )
+            .bind(session_id),
         )
-        .bind(session_id)
-        .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     /// Storage deletes videos by itself after `KEEP_FOR`. Stop listing them then.
     pub async fn retire_deleted_recordings(&self, now: DateTime<Utc>) -> StoreResult<u64> {
-        let result = sqlx::query(
-            "UPDATE recordings SET status = 'trashed', trashed_at = purge_after \
-             WHERE stored_at IS NOT NULL AND status <> 'trashed' AND purge_after <= ?",
-        )
-        .bind(timestamp(now))
-        .execute(&self.pool)
-        .await?;
+        let result = self
+            .write(
+                sqlx::query(
+                    "UPDATE recordings SET status = 'trashed', trashed_at = purge_after \
+             WHERE stored_at IS NOT NULL AND status <> 'trashed' AND purge_after <= $1",
+                )
+                .bind(timestamp(now)),
+            )
+            .await?;
         Ok(result.rows_affected())
     }
 }
 
 async fn mark_lost(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     session_id: &str,
     reason: &'static str,
     now: DateTime<Utc>,
 ) -> StoreResult<()> {
-    sqlx::query("UPDATE recordings SET status = 'failed' WHERE session_id = ? AND status = 'pending'")
+    sqlx::query("UPDATE recordings SET status = 'failed' WHERE session_id = $1 AND status = 'pending'")
         .bind(session_id)
         .execute(&mut **transaction)
         .await?;
     sqlx::query(
         "INSERT INTO recording_artifacts (session_id, kind, state, next_attempt_at, last_error) \
-         VALUES (?, 'video', 'failed', ?, ?) \
+         VALUES ($1, 'video', 'failed', $2, $3) \
          ON CONFLICT (session_id, kind) DO UPDATE SET state = 'failed', last_error = excluded.last_error",
     )
     .bind(session_id)

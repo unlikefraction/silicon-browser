@@ -74,7 +74,7 @@ async fn read(fixture: &Fixture, method: &'static str, path: &str) -> (StatusCod
 
 async fn age(fixture: &Fixture, session_id: &str, by: TimeDelta) {
     let then = |time: DateTime<Utc>| (time - by).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    sqlx::query("UPDATE recordings SET stored_at = ?, purge_after = ? WHERE session_id = ?")
+    sqlx::query("UPDATE recordings SET stored_at = $1, purge_after = $2 WHERE session_id = $3")
         .bind(then(Utc::now()))
         .bind(then(Utc::now() + KEEP_FOR))
         .bind(session_id)
@@ -170,7 +170,7 @@ async fn recordings_end_when_the_provider_or_the_archive_has_deleted_them() {
     let (fixture, _aws) = storing().await;
     let (kept, lost) = (ended(&fixture, "kept").await, ended(&fixture, "lost").await);
     let long_ago = (Utc::now() - SOURCE_LASTS - TimeDelta::hours(1)).to_rfc3339();
-    sqlx::query("UPDATE sessions SET ended_at = ? WHERE id = ?")
+    sqlx::query("UPDATE sessions SET ended_at = $1 WHERE id = $2")
         .bind(long_ago)
         .bind(&lost)
         .execute(fixture.store.pool())
@@ -184,7 +184,7 @@ async fn recordings_end_when_the_provider_or_the_archive_has_deleted_them() {
     assert_eq!((status, &refused["error"]["code"]), (StatusCode::CONFLICT, &json!("invalid_state")));
 
     let old = ended(&fixture, "old").await;
-    sqlx::query("UPDATE sessions SET provider_recording_url_enc = x'01', started_at = '2999-01-01T00:00:00Z' WHERE id = ?")
+    sqlx::query("UPDATE sessions SET provider_recording_url_enc = 'sealed', started_at = '2999-01-01T00:00:00Z' WHERE id = $1")
         .bind(&old)
         .execute(fixture.store.pool())
         .await
@@ -192,7 +192,7 @@ async fn recordings_end_when_the_provider_or_the_archive_has_deleted_them() {
     let claim = fixture.store.claim_recording_to_store(Utc::now(), Utc::now() + TimeDelta::minutes(20)).await.unwrap().unwrap();
     assert_eq!(claim.session_id, old, "the newest session comes first");
     assert!(fixture.store.fail_recording_storage(&claim, "native_recording_unavailable", Utc::now()).await.unwrap());
-    let reason: String = sqlx::query_scalar("SELECT last_error FROM recording_artifacts WHERE session_id = ? AND kind = 'video'")
+    let reason: String = sqlx::query_scalar("SELECT last_error FROM recording_artifacts WHERE session_id = $1 AND kind = 'video'")
         .bind(&old)
         .fetch_one(fixture.store.pool())
         .await

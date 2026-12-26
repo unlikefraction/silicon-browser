@@ -17,7 +17,7 @@ impl Store {
         let row = sqlx::query(
             "SELECT s.*, p.access_json, p.status AS profile_status FROM sessions s \
              LEFT JOIN profiles p ON p.id = s.profile_id AND p.org_id = s.org_id \
-             WHERE s.org_id = ? AND s.id = ?",
+             WHERE s.org_id = $1 AND s.id = $2",
         )
         .bind(org)
         .bind(session_id)
@@ -31,7 +31,7 @@ impl Store {
             let mut participant = false;
             for id in actor.principal_ids() {
                 participant |= sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM session_participants WHERE session_id = ? AND actor_id = ?)",
+                    "SELECT EXISTS(SELECT 1 FROM session_participants WHERE session_id = $1 AND actor_id = $2)",
                 )
                 .bind(session_id)
                 .bind(id)

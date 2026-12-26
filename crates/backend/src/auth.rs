@@ -851,7 +851,7 @@ mod tests {
             );
             task.await.unwrap();
         }
-        let store = crate::store::Store::in_memory().await.unwrap();
+        let store = crate::store::Store::for_test().await;
         store.keep_accounts_issuer("https://first.example").await.unwrap();
         let (base, mut requests, task) = spawn_json_server_with(|origin| vec![(200, published(origin))]).await;
         let provider = AccountsIdentityProvider::connect(&base, "browser".into(), "sa_app_test".into())
