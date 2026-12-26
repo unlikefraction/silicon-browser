@@ -294,6 +294,102 @@ async fn readiness_follows_the_database_and_the_order_to_stop() {
     tokio::time::timeout(Duration::from_secs(2), reaper).await.expect("a stopping copy starts no timers").unwrap();
 }
 
+/// A running session with a profile of its own. Its browser is `provider-NAME`.
+async fn running(fixture: &Fixture, name: &str) -> Session {
+    let create = json!({ "name": name, "location": "us" });
+    let (_, _, body) =
+        request(&fixture.app, "POST", "/api/v1/profiles", Some(("oat_owner", "browser")), Some(create)).await;
+    let wanted = SessionCreate {
+        profile_id: Some(data(&body)["id"].as_str().unwrap().to_owned()),
+        incognito: false,
+        ..incognito(name)
+    };
+    let session = fixture.store.reserve_session("browser", &owner(), &wanted, Utc::now()).await.unwrap();
+    let provider = fake_provider_browser(&format!("provider-{name}"), false);
+    fixture.browser.state.lock().unwrap().browsers.insert(provider.id.clone(), provider.clone());
+    let runtime = provider_session(&provider).unwrap();
+    fixture
+        .store
+        .activate_session("browser", &session.id, &runtime, &fixture.state.secrets, Utc::now())
+        .await
+        .unwrap()
+}
+
+/// What is left of a session: its status, its note, its recording's status and the work which waits for it.
+async fn remains(fixture: &Fixture, session: &Session) -> (String, String, String, Vec<String>) {
+    let pool = fixture.store.pool();
+    let (status, note, recording): (String, String, String) = sqlx::query_as(
+        "SELECT s.status, s.end_note, r.status FROM sessions s JOIN recordings r ON r.session_id = s.id WHERE s.id = $1",
+    )
+    .bind(&session.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let work: Vec<String> = sqlx::query_scalar("SELECT event_type FROM outbox WHERE payload_json LIKE $1 ORDER BY event_type")
+        .bind(format!("%{}%", session.id))
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    (status, note, recording, work)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_whose_copy_was_killed_is_finished_by_another_copy() {
+    let one = fixture().await;
+    let two = one.second_copy().await;
+    let (usual, cut_off) = (running(&one, "usual").await, running(&one, "cut-off").await);
+    assert_eq!(end(&one, &usual.id).await.0, StatusCode::OK);
+
+    // The first copy has recorded the wish and asked the provider. Nothing is heard of it any more.
+    let (lease_id, now) = (one.store.new_lease_id(), Utc::now());
+    let claim = one.store.claim_stop("browser", &cut_off.id, &lease_id, now, now + TimeDelta::seconds(40)).await;
+    assert_eq!(claim.unwrap(), crate::store::StopClaim::Taken);
+    let note = SessionEnd { note: "done".into() };
+    one.store.begin_end_session("browser", &owner(), &cut_off.id, &note, &one.state.secrets).await.unwrap();
+    assert_eq!(two.state.reap_expired_sessions_once().await.unwrap(), 0, "its claim holds");
+    one.store.extend_stop(&cut_off.id, &lease_id, now - TimeDelta::seconds(20)).await.unwrap();
+    assert_eq!(two.state.reap_expired_sessions_once().await.unwrap(), 0, "it may only be slow");
+    let wanted = SessionCreate { profile_id: cut_off.profile_id.clone(), incognito: false, ..incognito("next") };
+    assert!(two.store.reserve_session("browser", &owner(), &wanted, Utc::now()).await.is_err());
+
+    one.store.extend_stop(&cut_off.id, &lease_id, now - TimeDelta::minutes(2)).await.unwrap();
+    let (first, second) = tokio::join!(one.state.reap_expired_sessions_once(), two.state.reap_expired_sessions_once());
+    assert_eq!(first.unwrap() + second.unwrap(), 1, "exactly one copy does it");
+    assert_eq!(one.browser.stopped(), ["provider-usual", "provider-cut-off"]);
+    let left = remains(&two, &cut_off).await;
+    assert_eq!((left.0.as_str(), left.1.as_str(), left.3.len()), ("ended", "done", 1), "{left:?}");
+    assert_eq!(left, remains(&two, &usual).await, "the same as after any other end");
+    assert!(two.store.reserve_session("browser", &owner(), &wanted, Utc::now()).await.is_ok(), "the profile is free");
+    assert_eq!(two.state.reap_expired_sessions_once().await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_which_the_provider_refused_is_repeated_by_the_timer() {
+    let one = fixture().await;
+    let two = one.second_copy().await;
+    let session = running(&one, "refused").await;
+    one.browser.state.lock().unwrap().unconfirmed_browser_stop = true;
+    assert_ne!(end(&one, &session.id).await.0, StatusCode::OK);
+    assert_eq!(two.state.reap_expired_sessions_once().await.unwrap(), 1);
+    assert_eq!(remains(&two, &session).await.0, "ending", "nothing is over before the provider says so");
+    one.browser.state.lock().unwrap().unconfirmed_browser_stop = false;
+    assert_eq!(two.state.reap_expired_sessions_once().await.unwrap(), 1);
+    let left = remains(&two, &session).await;
+    assert_eq!((left.0.as_str(), left.1.as_str()), ("ended", "done"));
+}
+
+/// The time of a session can run out while its end is cut off. It was still a person who ended it.
+#[tokio::test]
+async fn an_end_which_is_finished_after_the_time_was_over_keeps_its_note() {
+    let one = fixture().await;
+    let session = seed_expired_incognito(&one, "late").await;
+    let note = SessionEnd { note: "done".into() };
+    one.store.begin_end_session("browser", &owner(), &session.id, &note, &one.state.secrets).await.unwrap();
+    assert_eq!(one.state.reap_expired_sessions_once().await.unwrap(), 1);
+    let left = remains(&one, &session).await;
+    assert_eq!((left.0.as_str(), left.1.as_str()), ("ended", "done"));
+}
+
 /// Start a session with a profile, and with a key which makes a retry safe.
 async fn start(app: Router, profile: String) -> (StatusCode, Value) {
     let wanted = json!({ "profile_id": profile, "name": "Cut off", "description": "A task", "ttl": "30m" });

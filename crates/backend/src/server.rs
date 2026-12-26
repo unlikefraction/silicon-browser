@@ -645,6 +645,7 @@ impl AppState {
                 return;
             }
         };
+        self.stop_language(&session.session_id).await;
 
         let has_recording_source = if let Some(url) = provider.recording_url.as_deref() {
             if let Err(error) = self
@@ -1949,9 +1950,18 @@ async fn recover_failed_session_start(
     runtime: Option<&ProviderSession>,
     reason: &str,
 ) {
-    let retained_runtime_source = if let Some(runtime) = runtime {
-        match state.store.retain_session_runtime(org_id, &reserved.id, runtime, reason, &state.secrets).await {
-            Ok(()) => runtime.recording_url.is_some(),
+    // Until `_claim` ends, the timer leaves the browser to us.
+    let (retained_runtime_source, _claim) = if let Some(runtime) = runtime {
+        let (lease_id, until) = stopping::new_claim(&state.store);
+        match state
+            .store
+            .retain_session_runtime(org_id, &reserved.id, runtime, reason, (&lease_id, until), &state.secrets)
+            .await
+        {
+            Ok(()) => {
+                let claim = stopping::StopGuard::new(&state.store, org_id, &reserved.id, lease_id);
+                (runtime.recording_url.is_some(), Some(claim))
+            }
             Err(error) => {
                 // Even if this persistence attempt fails, keep the original
                 // starting row. It continues to hold the profile slot unless a
@@ -1961,11 +1971,11 @@ async fn recover_failed_session_start(
                     error = %error,
                     "could not retain runtime after activation failure"
                 );
-                false
+                (false, None)
             }
         }
     } else {
-        false
+        (false, None)
     };
 
     let stopped = match stop_browser_confirmed(state.browser.as_ref(), provider_session_id).await {

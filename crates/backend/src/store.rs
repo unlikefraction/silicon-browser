@@ -52,6 +52,9 @@ const PARTICIPANTS: &str = "SELECT actor_id FROM session_participants WHERE sess
 /// first recording lookup. Later retries are scheduled by the maintenance
 /// worker with exponential backoff.
 pub const RECORDING_SOURCE_INITIAL_DELAY: Duration = Duration::from_secs(15);
+/// A copy which stops a browser renews its claim every 10 seconds. After this long without a sign, and
+/// although clocks differ a little, it has gone away.
+const SILENT_STOP: ChronoDuration = ChronoDuration::seconds(60);
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -1306,12 +1309,14 @@ impl Store {
     /// transition deliberately keeps the profile uniqueness guard held while
     /// the caller confirms the upstream browser has stopped. It is idempotent
     /// for the same provider runtime and refuses to overwrite another one.
+    /// `claim` is the caller's right to stop it, as an ID and an end, so that nobody else does meanwhile.
     pub async fn retain_session_runtime(
         &self,
         org_id: &str,
         session_id: &str,
         provider: &ProviderSession,
         reason: &str,
+        claim: (&str, DateTime<Utc>),
         secrets: &SecretBox,
     ) -> StoreResult<()> {
         safe_id(org_id, "org_id")?;
@@ -1342,7 +1347,8 @@ impl Store {
              provider_session_id = COALESCE(provider_session_id, $2), \
              provider_cdp_url_enc = COALESCE(provider_cdp_url_enc, $3), \
              provider_live_url_enc = COALESCE(provider_live_url_enc, $4), \
-             provider_recording_url_enc = COALESCE(provider_recording_url_enc, $5) \
+             provider_recording_url_enc = COALESCE(provider_recording_url_enc, $5), \
+             stop_lease_id = COALESCE(stop_lease_id, $9), stop_lease_until = COALESCE(stop_lease_until, $10) \
              WHERE org_id = $6 AND id = $7 AND status IN ('starting', 'active', 'ending') \
              AND (provider_session_id IS NULL OR provider_session_id = $8)",
                 )
@@ -1353,7 +1359,9 @@ impl Store {
                 .bind(recording)
                 .bind(org_id)
                 .bind(session_id)
-                .bind(&provider.id),
+                .bind(&provider.id)
+                .bind(claim.0)
+                .bind(timestamp(claim.1)),
             )
             .await?;
         if result.rows_affected() == 0 {
@@ -1788,7 +1796,8 @@ impl Store {
         self.session_unchecked(org_id, session_id).await
     }
 
-    /// Atomically claim all provider-backed sessions whose TTL elapsed.
+    /// Atomically claim all provider-backed sessions whose TTL elapsed, and those which somebody began to end
+    /// and nobody is stopping any more: their copy went away, or the provider refused.
     /// Provider-less reservations are safe to expire immediately; live remote
     /// browsers remain `ending` until `finalize_expired_session` is called.
     pub async fn claim_expired_sessions(
@@ -1832,8 +1841,9 @@ impl Store {
         let lease_id = self.new_lease_id();
         let rows = sqlx::query(
             "UPDATE sessions SET stop_lease_id = $1, stop_lease_until = $2 WHERE id = ANY(ARRAY( \
-               SELECT id FROM sessions WHERE status = 'ending' AND expires_at <= $3 \
-               AND provider_session_id IS NOT NULL AND (stop_lease_until IS NULL OR stop_lease_until <= $4) \
+               SELECT id FROM sessions WHERE status = 'ending' AND provider_session_id IS NOT NULL \
+               AND (stop_lease_until IS NULL \
+                    OR stop_lease_until <= CASE WHEN expires_at <= $3 THEN $3 ELSE $4 END) \
                ORDER BY expires_at, id LIMIT $5 FOR UPDATE SKIP LOCKED \
              )) RETURNING org_id, id, profile_id, started_at, status, provider_session_id, \
              provider_cdp_url_enc, provider_live_url_enc, provider_recording_url_enc",
@@ -1841,7 +1851,7 @@ impl Store {
         .bind(&lease_id)
         .bind(timestamp(lease_until))
         .bind(timestamp(now))
-        .bind(timestamp(now))
+        .bind(timestamp(now - SILENT_STOP))
         .bind(i64::from(limit))
         .fetch_all(&mut *transaction)
         .await?;
@@ -1863,6 +1873,7 @@ impl Store {
             .collect()
     }
 
+    /// The end of a claimed stop. A session which somebody had begun to end is `ended` and keeps their note.
     pub async fn finalize_expired_session(
         &self,
         org_id: &str,
@@ -1872,13 +1883,13 @@ impl Store {
     ) -> StoreResult<()> {
         let mut transaction = self.begin_write().await?;
         let result = sqlx::query(
-            "UPDATE sessions SET status = 'expired', ended_at = $1, end_note = 'ttl reached' \
-             WHERE org_id = $2 AND id = $3 AND status = 'ending' AND expires_at <= $4 AND stop_lease_id = $5",
+            "UPDATE sessions SET ended_at = $1, end_note = COALESCE(end_note, 'ttl reached'), \
+             status = CASE WHEN COALESCE(end_note, 'ttl reached') = 'ttl reached' THEN 'expired' ELSE 'ended' END \
+             WHERE org_id = $2 AND id = $3 AND status = 'ending' AND stop_lease_id = $4",
         )
         .bind(timestamp(now))
         .bind(org_id)
         .bind(session_id)
-        .bind(timestamp(now))
         .bind(lease_id)
         .execute(&mut *transaction)
         .await?;
@@ -1890,7 +1901,8 @@ impl Store {
                     .fetch_optional(&mut *transaction)
                     .await?;
             match status.as_deref() {
-                Some("expired") => {}
+                // Somebody else has finished the same stop.
+                Some("expired" | "ended") => {}
                 Some(status) => {
                     return Err(StoreError::SessionState { session_id: session_id.into(), status: status.into() });
                 }
@@ -2866,9 +2878,22 @@ mod tests {
         let reserved = store.reserve_session("org-1", &owner, &request, at(2, 10)).await.unwrap();
         let runtime = provider("activation-recovery");
         store
-            .retain_session_runtime("org-1", &reserved.id, &runtime, "local activation failed", &secrets())
+            .retain_session_runtime(
+                "org-1",
+                &reserved.id,
+                &runtime,
+                "local activation failed",
+                ("claim", at(2, 10) + ChronoDuration::minutes(5)),
+                &secrets(),
+            )
             .await
             .unwrap();
+        let meanwhile = at(2, 10) + ChronoDuration::minutes(4);
+        let taken = store
+            .claim_expired_sessions(meanwhile, meanwhile + ChronoDuration::minutes(2), 100, &secrets())
+            .await
+            .unwrap();
+        assert!(taken.is_empty(), "the start which failed is stopping it");
         assert!(matches!(
             store.reserve_session("org-1", &owner, &request, at(2, 11)).await,
             Err(StoreError::ProfileBusy { .. })
