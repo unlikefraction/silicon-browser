@@ -18,7 +18,8 @@ image=""
 built=""
 
 cleanup() {
-    docker rm -fv "$name-one" "$name-two" "$name-migrate" "$name-postgres" "$name-net" >/dev/null 2>&1 || true
+    docker rm -fv "$name-one" "$name-two" "$name-download" "$name-migrate" "$name-postgres" "$name-net" >/dev/null 2>&1 || true
+    docker network rm "$name-network" >/dev/null 2>&1 || true
     [ -z "$built" ] || docker rmi -f "$built" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -55,7 +56,10 @@ settings=(
 )
 # One container owns the network, and all others join it: the server takes plain HTTP only from 127.0.0.1.
 # It also runs the stand-ins and the test. Its certificates give the remote browsers a trusted address.
-docker run -d --name "$name-net" --init --add-host cdp.stand-in.test:127.0.0.1 -v /certificates \
+# There is no way out to the internet: a wrong setting must fail here, and not ask a real service.
+docker network create --internal "$name-network" >/dev/null
+docker run -d --name "$name-net" --init --network "$name-network" --add-host cdp.stand-in.test:127.0.0.1 \
+    -v /certificates -v /released \
     -v "$PWD/deploy/pods:/pods:ro" -v "$PWD/crates/backend/src:/source:ro" \
     "${settings[@]}" --entrypoint sh python:3.13-slim -c '
 set -e
@@ -108,7 +112,10 @@ result=0
     --backend https://backend.browser.stand-in.test --program "/$(basename "$program")" "$@" || result=$?
 if [ -n "${RELEASED_CLI:-}" ]; then
     # shellcheck disable=SC2086 # several versions, several words
-    inside env -u SSL_CERT_FILE python3 /pods/api-test-cli.py --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
+    docker run --rm --name "$name-download" --volumes-from "$name-net" python:3.13-slim \
+        python3 /pods/api-test-cli.py --folder /released --download $RELEASED_CLI || result=1
+    # shellcheck disable=SC2086
+    inside python3 /pods/api-test-cli.py --folder /released --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
         ${CLI_OPTIONS:-} $RELEASED_CLI || result=1
 fi
 [ "$result" = 0 ] || show_servers 60

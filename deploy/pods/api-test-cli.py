@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Uses released versions of the `browser` command against running copies of the server and stand-ins.py.
 
+  python3 api-test-cli.py --download 3.2.0 3.1.0
   python3 api-test-cli.py --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 3.2.0 3.1.0
 
-It downloads the npm package of each version, compares its checksum with the npm registry, and runs its Linux
-program with a home folder of its own and an invented account. One line for each check, exit code 1 if one failed.
+The first command gets the npm package of each version and compares its checksum with the npm registry. Only this one
+needs the internet. The second runs the Linux program from it with a home folder of its own and an invented account.
+One line for each check, exit code 1 if one failed.
 RELEASED_CLI="3.2.0 3.1.0" bash api-test.sh starts all that is needed.
 """
 
@@ -46,8 +48,7 @@ def stand_in(path, body=None):
         return json.loads(answer.read())
 
 
-def package(version):
-    """The program of this version, after its checksum was compared."""
+def download(version):
     folder = Path(OPTIONS.folder) / version
     with urllib.request.urlopen(f"https://registry.npmjs.org/silicon-browser/{version}", timeout=60) as answer:
         described = json.loads(answer.read())["dist"]
@@ -56,13 +57,15 @@ def package(version):
     checksum = "sha512-" + base64.b64encode(hashlib.sha512(packed).digest()).decode()
     if not fact(checksum == described["integrity"], f"{version}: the package has the checksum of the npm registry",
                 described["integrity"], checksum):
-        return None
+        return
     with tarfile.open(fileobj=io.BytesIO(packed)) as archive:
         archive.extractall(folder, filter="data")
+    program_of(version).chmod(0o755)
+
+
+def program_of(version):
     machine = {"aarch64": "arm64", "x86_64": "x64"}[platform.machine()]
-    program = folder / "package" / "bin" / f"browser-linux-{machine}"
-    program.chmod(0o755)
-    return program
+    return Path(OPTIONS.folder) / version / "package" / "bin" / f"browser-linux-{machine}"
 
 
 class Command:
@@ -198,7 +201,7 @@ class ImpatientProxy:
             time.sleep(0.2)
 
 
-def slow_pages(version, program, server, run):
+def slow_pages(version, server, run):
     """30 pages, of which one group of ten fails, and more than a minute of waiting."""
     pages = [f"https://example.com/{group}/{number}" for group in ("good", "bad", "slow") for number in range(10)]
     for through, address in [("directly", server), ("through a proxy which allows 30 seconds of silence",
@@ -227,20 +230,22 @@ def slow_pages(version, program, server, run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("versions", nargs="+")
-    parser.add_argument("--copy", action="append", required=True, help="address of a server; each version uses the next")
+    parser.add_argument("--copy", action="append", help="address of a server; each version uses the next")
     parser.add_argument("--control", default="http://127.0.0.1:9100", help="control address of stand-ins.py")
-    parser.add_argument("--folder", default="/tmp/released", help="where the packages go")
+    parser.add_argument("--folder", default="/tmp/released", help="where the packages are")
+    parser.add_argument("--download", action="store_true", help="only get the packages")
     parser.add_argument("--slow-pages", action="store_true", help="also read pages which take over a minute")
     parser.parse_args(namespace=OPTIONS)
-    for number, version in enumerate(OPTIONS.versions):
+    for version in OPTIONS.versions if OPTIONS.download else []:
+        download(version)
+    for number, version in enumerate([] if OPTIONS.download else OPTIONS.versions):
         print(f"\nThe released command {version}", flush=True)
         server = OPTIONS.copy[number % len(OPTIONS.copy)]
         stand_in("/reset", {})
         try:
-            if program := package(version):
-                run = everyday(version, program, server)
-                if OPTIONS.slow_pages:
-                    slow_pages(version, program, server, run)
+            run = everyday(version, program_of(version), server)
+            if OPTIONS.slow_pages:
+                slow_pages(version, server, run)
         except Exception as error:
             fact(False, f"{version}: runs to its end", "no surprise", repr(error))
     count = len(RESULTS["failed"])
