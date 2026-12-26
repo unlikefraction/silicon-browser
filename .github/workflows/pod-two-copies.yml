@@ -26,18 +26,30 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
+      # What matters is also shown on the page of the run, so nobody needs the whole log.
       - name: Build the image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          load: true
-          tags: tos-browser-pod
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+        run: |
+          log="$RUNNER_TEMP/build.txt"
+          docker build --progress plain --tag tos-browser-pod . 2>&1 | tee "$log" && exit 0
+          sed -E 's/^#[0-9]+ ([0-9.]+ )?//' "$log" | sed -n '/^error/I,$p' | python3 deploy/pods/annotate.py error
+          exit 1
+        shell: bash
       - name: All tests
         env:
           RELEASED_CLI: 3.2.0 3.1.0
-        run: bash deploy/pods/test.sh tos-browser-pod --quick
+        run: |
+          log="$RUNNER_TEMP/tests.txt"
+          bash deploy/pods/test.sh tos-browser-pod 2>&1 | tee "$log" && code=0 || code=1
+          { sed -n '/^== Results/,$p' "$log"
+            grep -E '^(image:|memory with nothing|[0-9]+ routes|[0-9]+ checks of|ok 6\.)' "$log" || true; } |
+            python3 deploy/pods/annotate.py notice
+          [ "$code" = 0 ] || grep -E -A4 '^(FAILED|FAIL |  failed:)' "$log" | python3 deploy/pods/annotate.py error
+          exit "$code"
+        shell: bash
       - name: Speed of moving 200,000 old records
-        run: bash deploy/pods/two-copies.sh tos-browser-pod move 20000
+        run: |
+          log="$RUNNER_TEMP/speed.txt"
+          bash deploy/pods/two-copies.sh tos-browser-pod move 20000 2>&1 | tee "$log" && code=0 || code=1
+          python3 deploy/pods/annotate.py "$([ "$code" = 0 ] && echo notice || echo error)" < "$log"
+          exit "$code"
+        shell: bash
