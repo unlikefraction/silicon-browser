@@ -3,7 +3,7 @@
 use super::*;
 use super::copies_contract::wait_until;
 use crate::auth::AccountsIdentityProvider;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ISSUER: &str = "https://accounts.example";
 const ACCOUNT: &str = "0080c488-a9e9-4c22-aa91-1c7a639f1d7b";
@@ -12,11 +12,12 @@ const ACCOUNT: &str = "0080c488-a9e9-4c22-aa91-1c7a639f1d7b";
 #[derive(Clone, Default)]
 struct Accounts {
     asked: Arc<StdMutex<Vec<String>>>,
-    /// Lets the answers for tokens ending in `slow` go.
+    /// Lets one answer about a token ending in `slow` go.
     go: Arc<Notify>,
     /// Whether those tokens are refused in the end.
     refuse_slow: Arc<AtomicBool>,
-    inspected: Arc<AtomicUsize>,
+    /// The access tokens it was asked about.
+    inspected: Arc<StdMutex<Vec<String>>>,
 }
 
 impl Accounts {
@@ -40,7 +41,10 @@ impl Accounts {
                 json!({"issuer": ISSUER, "authorization_endpoint": format!("{ISSUER}/authorize")})
             }
             "/v1/oauth/introspect" => {
-                self.inspected.fetch_add(1, Ordering::SeqCst);
+                self.inspected.lock().unwrap().push(form["token"].clone());
+                if form["token"].ends_with(".slow") {
+                    self.go.notified().await;
+                }
                 if form["token"].ends_with(".ended") {
                     return (StatusCode::OK, json!({"active": false}).to_string());
                 }
@@ -85,11 +89,18 @@ impl Accounts {
     fn times_asked(&self, token: &str) -> usize {
         self.asked.lock().unwrap().iter().filter(|one| *one == token).count()
     }
+
+    fn times_inspected(&self, token: &str) -> usize {
+        self.inspected.lock().unwrap().iter().filter(|one| *one == token).count()
+    }
 }
 
 /// The server as people reach it, with the real way to Accounts.
 async fn copy(store: Store, accounts: &str) -> (Router, AppState) {
-    let identity = AccountsIdentityProvider::connect(accounts, "browser".into(), "sa_app_test".into()).await.unwrap();
+    let identity = AccountsIdentityProvider::connect(accounts, "browser".into(), "sa_app_test".into())
+        .await
+        .unwrap()
+        .with_authorization_cache(Arc::default());
     let browser = Arc::new(FakeBrowser::default());
     let state =
         AppState::new("https://browser.example", store, SecretBox::new(&[7; 32]), Arc::new(identity), browser, None)
@@ -179,7 +190,7 @@ async fn a_token_which_accounts_took_or_may_have_taken_is_never_sent_again() {
         }
     }
     assert_eq!(places(&store).await, 14);
-    assert_eq!(accounts.inspected.load(Ordering::SeqCst), 4, "only the tokens which were taken got that far");
+    assert_eq!(accounts.inspected.lock().unwrap().len(), 4, "only the tokens which were taken got that far");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -217,13 +228,13 @@ async fn a_caller_who_hangs_up_changes_nothing_about_the_place() {
         calling.abort();
         assert!(calling.await.unwrap_err().is_cancelled());
         accounts.refuse_slow.store(refuse, Ordering::SeqCst);
-        let inspected = accounts.inspected.load(Ordering::SeqCst);
+        let inspected = accounts.inspected.lock().unwrap().len();
         accounts.go.notify_one();
         if refuse {
             wait_until("the end of the place", async || places(&store).await == 0).await;
         } else {
             wait_until("the end of the sign-in", async || {
-                accounts.inspected.load(Ordering::SeqCst) == inspected + 1
+                accounts.inspected.lock().unwrap().len() == inspected + 1
             })
             .await;
         }
@@ -257,4 +268,61 @@ async fn the_number_of_kept_tokens_has_no_limit_and_old_ones_are_forgotten() {
     assert_eq!(other.forget_old_tokens_once(now + TimeDelta::days(10)).await.unwrap(), 0, "one copy does it for all");
     assert_eq!(places(&store).await, 100_003);
     assert_eq!(sign_in(&app, "slt_good").await.0, StatusCode::CONFLICT);
+}
+
+async fn me(app: &Router, token: &str) -> StatusCode {
+    request(app, "GET", "/api/v1/me", Some((token, "browser")), None).await.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn made_up_refresh_tokens_disturb_nobody_who_is_signed_in() {
+    let accounts = Accounts::default();
+    let (app, _) = copy(Store::for_test().await, &accounts.start().await).await;
+    let person = "header.payload.person";
+    assert_eq!(me(&app, person).await, StatusCode::OK);
+
+    let made_up = tokio::spawn({
+        let app = app.clone();
+        async move {
+            for number in 0..100 {
+                assert_eq!(sign_in(&app, &format!("sar_{number}_unknown")).await.0, StatusCode::UNAUTHORIZED);
+            }
+        }
+    });
+    while !made_up.is_finished() {
+        assert_eq!(me(&app, person).await, StatusCode::OK);
+    }
+    made_up.await.unwrap();
+    assert_eq!(accounts.times_inspected(person), 1, "the sign-in is still remembered");
+
+    // Somebody whose sign-in is being looked at in this moment.
+    let slow = "header.payload.slow";
+    let looking = tokio::spawn({
+        let app = app.clone();
+        async move { me(&app, slow).await }
+    });
+    wait_until("the question to Accounts", async || accounts.times_inspected(slow) == 1).await;
+    for number in 100..105 {
+        assert_eq!(sign_in(&app, &format!("sar_{number}_unknown")).await.0, StatusCode::UNAUTHORIZED);
+    }
+    accounts.go.notify_one();
+    assert_eq!(looking.await.unwrap(), StatusCode::OK);
+    assert_eq!(accounts.times_inspected(slow), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_which_may_have_worked_forgets_the_remembered_sign_ins() {
+    let accounts = Accounts::default();
+    let (app, _) = copy(Store::for_test().await, &accounts.start().await).await;
+    let person = "header.payload.person";
+    assert_eq!(me(&app, person).await, StatusCode::OK);
+    let mut looked = 1;
+    for ending in ["good", "ended", "lost", "unreadable", "busy", "secret", "request"] {
+        sign_in(&app, &format!("sar_{ending}")).await;
+        looked += 1;
+        for _ in 0..2 {
+            assert_eq!(me(&app, person).await, StatusCode::OK);
+            assert_eq!(accounts.times_inspected(person), looked, "{ending}");
+        }
+    }
 }

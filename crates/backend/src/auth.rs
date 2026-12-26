@@ -451,7 +451,11 @@ impl IdentityProvider for AccountsIdentityProvider {
             return Err(not_taken(input("refresh_token", "expected an Accounts sar_ token")));
         }
         let result = self.exchange(&[("grant_type", "refresh_token"), ("refresh_token", &request.refresh_token)]).await;
-        if let Some(cache) = &self.cache {
+        // A token which Accounts did not take has changed no sign-in. If a used token was the reason, Accounts
+        // ends its sign-in and says so with a message of its own.
+        if !matches!(result, Err(IdentityError::NotTaken(_)))
+            && let Some(cache) = &self.cache
+        {
             cache.invalidate();
         }
         result
