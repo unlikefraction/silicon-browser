@@ -10,7 +10,7 @@ use silicon_browser_backend::config::{Config, address_flags, database_url};
 use silicon_browser_backend::copies::{Message, listen};
 use silicon_browser_backend::crypto::SecretBox;
 use silicon_browser_backend::language::LanguageKeepers;
-use silicon_browser_backend::providers::{BrowserUseV3, FairSearchPool};
+use silicon_browser_backend::providers::{BrowserProvider, BrowserUseV3, FairSearchPool, PracticeBrowser};
 use silicon_browser_backend::recordings::RecordingStore;
 use silicon_browser_backend::store::{Store, migrate};
 use silicon_browser_backend::{AppState, production_router, spawn_ttl_reaper, webhook};
@@ -130,9 +130,17 @@ async fn prepare(config: &Config) -> Result<(AppState, Router), String> {
     .map_err(|error| error.to_string())?
     .with_authorization_cache(cache.clone())
     .with_store(store.clone());
-    let browser = BrowserUseV3::with_base_url(&config.browser_use_api_key, &config.browser_use_api_url)
-        .map_err(|error| error.to_string())?;
-    let search = if config.tinyfish_api_keys.is_empty() {
+    let browser: Arc<dyn BrowserProvider> = if config.practice_copy {
+        Arc::new(PracticeBrowser)
+    } else {
+        Arc::new(
+            BrowserUseV3::with_base_url(&config.browser_use_api_key, &config.browser_use_api_url)
+                .map_err(|error| error.to_string())?,
+        )
+    };
+    let search = if config.practice_copy {
+        None
+    } else if config.tinyfish_api_keys.is_empty() {
         tracing::warn!("TinyFish is not configured; search and fetch endpoints will return 503");
         None
     } else {
@@ -151,12 +159,21 @@ async fn prepare(config: &Config) -> Result<(AppState, Router), String> {
         store.clone(),
         SecretBox::new(&config.encryption_key),
         Arc::new(identity),
-        Arc::new(browser),
+        browser,
         search,
     )?
-    .with_backend_url(&config.backend_url)
-    .with_language_keepers(LanguageKeepers::new()?.with_store(store.clone()));
+    .with_backend_url(&config.backend_url);
+    let state = if config.practice_copy {
+        tracing::warn!(
+            "this is a practice copy: apart from sign-in with Accounts it calls no outside service, connects to no \
+             browser, runs no timer and reads no stored secret"
+        );
+        state.for_practice()
+    } else {
+        state.with_language_keepers(LanguageKeepers::new()?.with_store(store.clone()))
+    };
     let state = match &config.recordings {
+        _ if config.practice_copy => state,
         Some(settings) => {
             let aws = Aws::new(&settings.region, |name| std::env::var(name).ok())?
                 .with_endpoints(settings.s3_url.as_deref(), settings.lambda_url.as_deref())?;

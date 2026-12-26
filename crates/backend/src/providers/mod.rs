@@ -12,7 +12,7 @@ mod search;
 pub(crate) mod test_http;
 
 pub use browser::{
-    BROWSER_USE_API_URL, BrowserProvider, BrowserUseV3, CreateBrowserProfile, ProviderAccountLimits,
+    BROWSER_USE_API_URL, BrowserProvider, BrowserUseV3, CreateBrowserProfile, PracticeBrowser, ProviderAccountLimits,
     ProviderBrowserSession, ProviderProfile, StartBrowser, UpdateBrowserProfile,
 };
 pub use error::{ProviderError, ProviderResult};

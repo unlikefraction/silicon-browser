@@ -44,8 +44,8 @@ use crate::crypto::SecretBox;
 use crate::decimal::decimal_to_millionths;
 use crate::language::{LanguageKeepers, LanguageTarget, RENEW_EVERY, needs_keeper};
 use crate::providers::{
-    BrowserProvider, CreateBrowserProfile, FairSearchPool, ProviderBrowserSession, ProviderError, ProviderProfile,
-    StartBrowser, UpdateBrowserProfile, proxy_locations as provider_proxy_locations,
+    BrowserProvider, CreateBrowserProfile, FairSearchPool, PracticeBrowser, ProviderBrowserSession, ProviderError,
+    ProviderProfile, StartBrowser, UpdateBrowserProfile, proxy_locations as provider_proxy_locations,
 };
 use crate::recordings::RecordingStore;
 use crate::store::{
@@ -102,6 +102,8 @@ pub struct AppState {
     /// Rings when a session's page language may need a new keeper.
     language_wanted: Arc<Notify>,
     recordings: Option<Arc<RecordingStore>>,
+    /// A trial run on a copy of the records. See `for_practice`.
+    practice: bool,
     /// True once this copy is told to stop.
     stopping: Arc<watch::Sender<bool>>,
 }
@@ -140,6 +142,7 @@ impl AppState {
             language: None,
             language_wanted: Arc::default(),
             recordings: None,
+            practice: false,
             stopping: Arc::new(watch::Sender::new(false)),
         })
     }
@@ -147,6 +150,23 @@ impl AppState {
     pub fn with_backend_url(mut self, url: &str) -> Self {
         self.backend_url = Arc::from(url);
         self
+    }
+
+    /// Serve a copy of the records and leave everything real alone: no provider is called, no browser is
+    /// connected to, no timer runs, and no stored secret is read.
+    pub fn for_practice(mut self) -> Self {
+        self.practice = true;
+        self.store = self.store.for_practice();
+        self.browser = Arc::new(PracticeBrowser);
+        self.search = None;
+        self.language = None;
+        self.recordings = None;
+        self
+    }
+
+    /// Ask before anything which needs a provider, a browser or the video storage.
+    fn needs_the_real_thing(&self) -> Result<(), ApiFailure> {
+        if self.practice { Err(ApiFailure::practice_copy()) } else { Ok(()) }
     }
 
     /// This copy is going away: `/readyz` says so from now on, no timer starts new work, and other
@@ -1011,6 +1031,7 @@ async fn create_profile(
     if !state.proxy_locations.iter().any(|location| location.code.eq_ignore_ascii_case(request.location.trim())) {
         return Err(ApiFailure::field("location", "location is not supported by the configured browser provider"));
     }
+    state.needs_the_real_thing()?;
     request.access = resolve_access(&state, &scope.org_id, &request.access).await?;
     let reserved = state
         .store
@@ -1111,6 +1132,9 @@ async fn update_profile(
     let profile = state.store.profile(&scope.org_id, &scope.identity, &profile_id).await.map_err(ApiFailure::from)?;
     if !scope.identity.matches_principal(&profile.owner_id) {
         return Err(ApiFailure::forbidden("only the profile owner may update it"));
+    }
+    if request.name.is_some() {
+        state.needs_the_real_thing()?;
     }
     if let Some(access) = &request.access {
         request.access = Some(resolve_access(&state, &scope.org_id, access).await?);
@@ -1227,6 +1251,7 @@ async fn create_session(
     } else {
         (None, None)
     };
+    state.needs_the_real_thing()?;
     let reserved = state
         .store
         .reserve_session_once(&scope.org_id, &scope.identity, &request, key.as_ref(), Utc::now())
@@ -1326,7 +1351,10 @@ async fn end_session(
     let request = json_payload(payload)?;
     request.validate().map_err(ApiFailure::validation)?;
     // Only who may see the session gets to wait for it.
-    state.store.session(&scope.org_id, &scope.identity, &session_id).await.map_err(ApiFailure::from)?;
+    let session = state.store.session(&scope.org_id, &scope.identity, &session_id).await.map_err(ApiFailure::from)?;
+    if session.status == SessionStatus::Active {
+        state.needs_the_real_thing()?;
+    }
     let claim = state.claim_stop(&scope.org_id, &session_id).await?;
     let ended = end_claimed_session(&state, &scope, &session_id, &request).await;
     if let Some(claim) = claim {
@@ -1395,6 +1423,7 @@ async fn live_session(
     if session.status != SessionStatus::Active {
         return Err(ApiFailure::conflict("session_not_active", "the session is not active"));
     }
+    state.needs_the_real_thing()?;
     let grant = state
         .secrets
         .seal_for(
@@ -1438,6 +1467,7 @@ async fn redeem_live_session(
     if grant.version != 1 || grant.org_id != scope.org_id || grant.session_id != session_id || grant.expires_at <= now {
         return Err(ApiFailure::bad_request("invalid_live_grant", "live grant is invalid or expired"));
     }
+    state.needs_the_real_thing()?;
     state
         .store
         .associate_participant(
@@ -1467,6 +1497,11 @@ async fn session_connection(
     scope: Scope,
     Path(session_id): Path<String>,
 ) -> Result<Response, ApiFailure> {
+    if state.practice
+        && state.store.session(&scope.org_id, &scope.identity, &session_id).await?.status == SessionStatus::Active
+    {
+        return Err(ApiFailure::practice_copy());
+    }
     let (runtime, expires_at) =
         state.store.connection_runtime(&scope.org_id, &scope.identity, &session_id, &state.secrets, Utc::now()).await?;
     validate_provider_cdp_url(&runtime.cdp_url)?;
@@ -1585,6 +1620,7 @@ async fn search(
 ) -> Result<impl IntoResponse, ApiFailure> {
     let request = json_payload(payload)?;
     request.validate().map_err(ApiFailure::validation)?;
+    state.needs_the_real_thing()?;
     let pool = state.search.as_ref().ok_or_else(ApiFailure::discovery_unavailable)?;
     let result: SearchResponse = pool.search_for(&actor_key(&scope), request).await.map_err(ApiFailure::from)?;
     Ok(success(result))
@@ -1597,6 +1633,7 @@ async fn fetch(
 ) -> Result<impl IntoResponse, ApiFailure> {
     let request = json_payload(payload)?;
     request.validate().map_err(ApiFailure::validation)?;
+    state.needs_the_real_thing()?;
     let pool = state.search.as_ref().ok_or_else(ApiFailure::discovery_unavailable)?;
     let result: FetchResponse = pool.fetch_for(&actor_key(&scope), request).await.map_err(ApiFailure::from)?;
     Ok(success(result))
@@ -2043,7 +2080,7 @@ fn provider_browser_is_terminal(session: &ProviderBrowserSession) -> bool {
 /// provider-availability dependency. Final stop/reaper sampling remains the
 /// authoritative lifecycle boundary.
 async fn refresh_active_usage(state: &AppState, scope: &Scope, session: &Session) -> bool {
-    if session.status != SessionStatus::Active {
+    if state.practice || session.status != SessionStatus::Active {
         return false;
     }
     let sampled = async {
@@ -2240,6 +2277,14 @@ impl ApiFailure {
         Self::new(StatusCode::FORBIDDEN, "forbidden", message)
     }
 
+    fn practice_copy() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "practice_copy",
+            "this is a practice copy: it has no browsers, no search and no videos, so nothing was done",
+        )
+    }
+
     fn discovery_unavailable() -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "search_unavailable", "search and fetch are not configured")
     }
@@ -2400,6 +2445,7 @@ impl From<ProviderError> for ApiFailure {
     fn from(error: ProviderError) -> Self {
         match error {
             ProviderError::InvalidInput(message) => Self::bad_request("invalid_provider_request", message),
+            ProviderError::Practice => Self::practice_copy(),
             ProviderError::Unsupported { feature, .. } => {
                 Self::new(StatusCode::NOT_IMPLEMENTED, "provider_unsupported", format!("{feature} is unavailable"))
             }
@@ -2431,6 +2477,7 @@ impl From<ProviderError> for ApiFailure {
 fn provider_error_kind(error: &ProviderError) -> &'static str {
     match error {
         ProviderError::InvalidInput(_) => "invalid_input",
+        ProviderError::Practice => "practice_copy",
         ProviderError::Unsupported { .. } => "unsupported",
         ProviderError::Transport { .. } => "transport",
         ProviderError::Http { .. } => "http",
@@ -2452,6 +2499,9 @@ fn recording_reconciliation_backoff(attempt: u32) -> Duration {
 /// Everything the server does by itself. Every copy runs these timers; the claims in the database decide
 /// which one does a piece of work. They end after [`AppState::stop`], as soon as the work at hand is done.
 pub fn spawn_ttl_reaper(state: AppState, interval: Duration) -> tokio::task::JoinHandle<()> {
+    if state.practice {
+        return tokio::spawn(async {});
+    }
     tokio::spawn(async move {
         let storage = (0..recording_storage::WORKERS).map(|_| {
             repeat(&state, interval, "recording storage", async |state| {
@@ -2530,6 +2580,9 @@ mod tests {
     }
     mod usage_limits_contract {
         include!("server/usage_limits_tests.rs");
+    }
+    mod practice {
+        include!("server/practice_tests.rs");
     }
     mod visibility {
         include!("server/visibility_tests.rs");

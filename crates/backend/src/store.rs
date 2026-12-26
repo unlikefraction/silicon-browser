@@ -265,6 +265,8 @@ pub struct Store {
     copy_id: std::sync::Arc<str>,
     /// Recordings are kept in our own storage, so the provider's links are never handed out.
     stored_recordings: bool,
+    /// This copy cannot read stored secrets: its key is not the one which sealed them.
+    practice: bool,
     #[cfg(test)]
     usage_write_test_hook: Option<UsageWriteTestHook>,
     /// Dropped with the last copy of the store, which removes the test's database.
@@ -3752,7 +3754,7 @@ impl Store {
             sqlx::query_scalar(PARTICIPANTS).bind(session_id).fetch_all(&self.pool).await?;
         let profile_id: Option<String> = row.try_get("profile_id")?;
         let status: String = row.try_get("status")?;
-        let link = if status == "trashed" {
+        let link = if status == "trashed" || self.practice {
             None
         } else {
             row.try_get::<Option<String>, _>("briefcase_url_enc")?
@@ -3764,7 +3766,11 @@ impl Store {
                 })
                 .transpose()?
         };
-        let native_link = if !self.stored_recordings && org_id == "browser" && status != "trashed" && secrets.is_some()
+        let native_link = if !self.stored_recordings
+            && !self.practice
+            && org_id == "browser"
+            && status != "trashed"
+            && secrets.is_some()
         {
             row.try_get::<Option<String>, _>("provider_recording_url_enc")?
                 .map(|encrypted| {

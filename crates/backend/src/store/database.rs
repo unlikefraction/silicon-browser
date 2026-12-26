@@ -140,6 +140,7 @@ impl Store {
             pool,
             copy_id: uuid::Uuid::new_v4().to_string().into(),
             stored_recordings: false,
+            practice: false,
             #[cfg(test)]
             usage_write_test_hook: None,
             #[cfg(test)]
