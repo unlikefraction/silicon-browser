@@ -4,6 +4,7 @@ pub mod auth;
 pub mod auth_cache;
 pub mod aws;
 pub mod config;
+pub mod copies;
 pub mod crypto;
 mod decimal;
 pub mod language;

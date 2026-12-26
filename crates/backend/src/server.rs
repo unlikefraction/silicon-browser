@@ -29,7 +29,7 @@ use silicon_browser_shared::{
     ProxyLocation, RecordingFilter, SearchRequest, SearchResponse, Session, SessionConnection, SessionCreate,
     SessionEnd, SessionFilter, SessionStatus, UsageFilter, UsagePredicate, Validate,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use url::Url;
 use uuid::Uuid;
 
@@ -81,6 +81,8 @@ const RECORDING_RECONCILIATION_MAX_BACKOFF: Duration = Duration::from_secs(300);
 // takes a few provider round trips and has finished before anyone asks.
 const LANGUAGE_READY_LIMIT: Duration = Duration::from_secs(3);
 
+const READY_LIMIT: Duration = Duration::from_secs(2);
+
 #[derive(Clone)]
 pub struct AppState {
     store: Store,
@@ -96,6 +98,8 @@ pub struct AppState {
     usage_limits: usage_limits::UsageLimitsCache,
     language: Option<LanguageKeepers>,
     recordings: Option<Arc<RecordingStore>>,
+    /// True once this copy is told to stop.
+    stopping: Arc<watch::Sender<bool>>,
 }
 
 impl AppState {
@@ -132,12 +136,35 @@ impl AppState {
             usage_limits: usage_limits::UsageLimitsCache::default(),
             language: None,
             recordings: None,
+            stopping: Arc::new(watch::Sender::new(false)),
         })
     }
 
     pub fn with_backend_url(mut self, url: &str) -> Self {
         self.backend_url = Arc::from(url);
         self
+    }
+
+    /// This copy is going away: `/readyz` says so from now on, and no timer starts new work.
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    /// Let other copies take over at once what this one had claimed. Call it when nothing runs any more.
+    pub async fn give_back(&self) {
+        if let Err(error) = self.store.release_stops().await {
+            tracing::warn!(%error, "could not give back the claims on stopping sessions");
+        }
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// Returns when this copy is told to stop.
+    async fn stopped(&self) {
+        // The sender lives as long as this state, so waiting cannot fail.
+        let _ = self.stopping.subscribe().wait_for(|stopping| *stopping).await;
     }
 
     /// Keep each browser's pages in its session's language instead of its exit location's.
@@ -468,7 +495,7 @@ impl AppState {
         let deadline = started + cycle_budget;
         let mut count = 0;
         loop {
-            if deadline.saturating_duration_since(tokio::time::Instant::now()) < attempt_budget {
+            if self.is_stopping() || deadline.saturating_duration_since(tokio::time::Instant::now()) < attempt_budget {
                 break;
             }
             let now = Utc::now();
@@ -651,6 +678,7 @@ const WEBSITE_SIGN_IN: &str = "/api/v1/auth/attempts";
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/readyz", get(ready))
         .route("/api/v1/openapi.json", get(openapi))
         .route("/api/v1/accounts", get(accounts))
         .route("/api/v1/auth/attempts", post(login::begin))
@@ -771,6 +799,20 @@ async fn resolve_identity(state: &AppState, principal: &PrincipalIdentity) -> Re
 
 async fn health() -> impl IntoResponse {
     success(Health { status: "ok" })
+}
+
+/// Whether to send requests here: not before the database answers, and not once this copy is going away.
+/// Other services have their own errors, and taking every copy away would not help them.
+async fn ready(State(state): State<AppState>) -> Response {
+    let reason = if state.is_stopping() {
+        "stopping"
+    } else {
+        match tokio::time::timeout(READY_LIMIT, state.store.ping()).await {
+            Ok(Ok(())) => return Json(serde_json::json!({ "status": "ok" })).into_response(),
+            Ok(Err(_)) | Err(_) => "the database does not answer",
+        }
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({ "status": reason }))).into_response()
 }
 
 async fn accounts(State(state): State<AppState>) -> impl IntoResponse {
@@ -2304,6 +2346,13 @@ impl From<StoreError> for ApiFailure {
                 failure.details.insert("status".into(), status);
                 failure
             }
+            StoreError::DatabaseBusy(reason) => {
+                tracing::warn!(reason, "a request found no free database");
+                let mut failure =
+                    Self::new(StatusCode::SERVICE_UNAVAILABLE, "busy", "the service is busy; nothing was changed");
+                failure.retry_after_ms = Some(1_000);
+                failure
+            }
             StoreError::Database(_) | StoreError::Migration(_) | StoreError::Corrupt { .. } | StoreError::Crypto(_) => {
                 Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "an internal data operation failed")
             }
@@ -2364,79 +2413,51 @@ fn recording_reconciliation_backoff(attempt: u32) -> Duration {
     )
 }
 
+/// Everything the server does by itself. Every copy runs these timers; the claims in the database decide
+/// which one does a piece of work. They end after [`AppState::stop`], as soon as the work at hand is done.
 pub fn spawn_ttl_reaper(state: AppState, interval: Duration) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let ttl_state = state.clone();
-        let profile_state = state.clone();
-        let ttl_loop = async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = ttl_state.reap_expired_sessions_once().await {
-                    tracing::error!(error = %error, "TTL reaper iteration failed");
-                }
-            }
-        };
-        let profile_loop = async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = profile_state.reconcile_profiles_once().await {
-                    tracing::error!(error = %error, "profile reconciliation iteration failed");
-                }
-            }
-        };
-        let language_state = state.clone();
-        let language_loop = async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = language_state.reconcile_languages_once().await {
-                    tracing::error!(error = %error, "page language iteration failed");
-                }
-            }
-        };
         let storage = (0..recording_storage::WORKERS).map(|_| {
-            let state = state.clone();
-            async move {
-                let mut timer = tokio::time::interval(interval);
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    timer.tick().await;
-                    if let Err(error) = state.store_next_recording(Utc::now()).await {
-                        tracing::error!(error = %error, "recording storage iteration failed");
-                    }
-                }
-            }
+            repeat(&state, interval, "recording storage", async |state| {
+                state.store_next_recording(Utc::now()).await.map(drop)
+            })
         });
-        let storage_loops = futures_util::future::join_all(storage);
-        let archive_state = state.clone();
-        let archive_loop = async move {
+        tokio::join!(
+            repeat(&state, interval, "TTL reaper", async |state| state.reap_expired_sessions_once().await.map(drop)),
+            repeat(&state, interval, "profile reconciliation", async |state| {
+                state.reconcile_profiles_once().await.map(drop)
+            }),
+            repeat(&state, interval, "page language", async |state| state.reconcile_languages_once().await),
+            repeat(&state, interval, "recording reconciliation", async |state| {
+                state.reconcile_recording_sources_once(Utc::now()).await.map(drop)
+            }),
+            futures_util::future::join_all(storage),
             // Requested videos take hours, so there is no hurry.
-            let mut timer = tokio::time::interval(interval * 20);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = archive_state.refresh_stored_recordings_once(Utc::now()).await {
-                    tracing::error!(error = %error, "recording archive iteration failed");
-                }
-            }
-        };
-        let recording_loop = async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                timer.tick().await;
-                if let Err(error) = state.reconcile_recording_sources_once(Utc::now()).await {
-                    tracing::error!(error = %error, "recording reconciliation iteration failed");
-                }
-            }
-        };
-        tokio::join!(ttl_loop, profile_loop, language_loop, recording_loop, storage_loops, archive_loop);
+            repeat(&state, interval * 20, "recording archive", async |state| {
+                state.refresh_stored_recordings_once(Utc::now()).await.map(drop)
+            }),
+        );
     })
+}
+
+async fn repeat(
+    state: &AppState,
+    interval: Duration,
+    name: &'static str,
+    work: impl AsyncFn(&AppState) -> Result<(), StoreError>,
+) {
+    let mut timer = tokio::time::interval(interval);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            () = state.stopped() => return,
+            _ = timer.tick() => {}
+        }
+        if let Err(error) = work(state).await {
+            tracing::error!(timer = name, %error, "a timer's work failed");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2747,7 +2768,7 @@ mod tests {
     }
 
     async fn fixture() -> Fixture {
-        let store = Store::in_memory().await.unwrap();
+        let store = Store::for_test().await;
         let identity = FakeIdentityProvider::new();
         identity.allow_identity("oat_owner", principal("si:owner-1", IdentityKind::Silicon, true));
         identity.allow_identity("oat_viewer", principal("c:viewer-1", IdentityKind::Carbon, true));
@@ -3127,7 +3148,7 @@ mod tests {
         assert_eq!(params["redirect_uri"], "https://browser.example/auth/callback");
         assert_eq!(params["state"], nonce);
         assert_eq!(params["code_challenge_method"], "S256");
-        let sealed: String = sqlx::query_scalar("SELECT code_verifier_enc FROM accounts_login_attempts WHERE id=?")
+        let sealed: String = sqlx::query_scalar("SELECT code_verifier_enc FROM accounts_login_attempts WHERE id=$1")
             .bind(id)
             .fetch_one(fixture.store.pool())
             .await

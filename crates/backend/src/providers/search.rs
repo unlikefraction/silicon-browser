@@ -70,9 +70,13 @@ impl std::fmt::Debug for TinyFish {
     }
 }
 
+/// Where TinyFish answers, unless settings of the same names say otherwise.
+pub const TINYFISH_SEARCH_URL: &str = "https://api.search.tinyfish.ai";
+pub const TINYFISH_FETCH_URL: &str = "https://api.fetch.tinyfish.ai";
+
 impl TinyFish {
     pub fn new(api_key: impl AsRef<str>) -> ProviderResult<Self> {
-        Self::with_endpoints(api_key, "https://api.search.tinyfish.ai", "https://api.fetch.tinyfish.ai")
+        Self::with_endpoints(api_key, TINYFISH_SEARCH_URL, TINYFISH_FETCH_URL)
     }
 
     /// Alternate endpoints for compatible deployments and local contract tests.

@@ -1,5 +1,5 @@
 //! Accounts HMAC notifications invalidate bounded authorization snapshots.
-use crate::{auth_cache::AuthorizationCache, store::Store};
+use crate::{auth_cache::AuthorizationCache, copies::ACCOUNTS_CHANGED, store::Store};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -82,21 +82,35 @@ async fn receive(
     }
     let _ = event.occurred_at;
     state.cache.invalidate();
-    let inserted =
-        sqlx::query("INSERT OR IGNORE INTO accounts_webhook_receipts(event_id,event_type,received_at) VALUES (?,?,?)")
-            .bind(event.event_id.to_string())
-            .bind(&event.kind)
-            .bind(chrono::Utc::now().to_rfc3339())
-            .execute(state.store.pool())
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .rows_affected();
-    sqlx::query("DELETE FROM accounts_webhook_receipts WHERE received_at < ?")
-        .bind((chrono::Utc::now() - chrono::Duration::days(45)).to_rfc3339())
-        .execute(state.store.pool())
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(json!({"received":true,"duplicate":inserted==0})))
+    let inserted = keep_receipt(&state.store, &event).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(json!({"received":true,"duplicate":!inserted})))
+}
+
+/// Keep the receipt and tell the other copies of the server, both or neither: without an answer of 200,
+/// Accounts sends the event again. False when the event was here before.
+async fn keep_receipt(store: &Store, event: &Event) -> Result<bool, sqlx::Error> {
+    let now = chrono::Utc::now();
+    let mut transaction = store.pool().begin().await?;
+    let inserted = sqlx::query(
+        "INSERT INTO accounts_webhook_receipts(event_id,event_type,received_at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING",
+    )
+    .bind(event.event_id.to_string())
+    .bind(&event.kind)
+    .bind(now.to_rfc3339())
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected();
+    // Rows which another copy is deleting right now are skipped, so two events never wait for each other.
+    sqlx::query(
+        "DELETE FROM accounts_webhook_receipts WHERE event_id = ANY(ARRAY( \
+           SELECT event_id FROM accounts_webhook_receipts WHERE received_at < $1 FOR UPDATE SKIP LOCKED))",
+    )
+    .bind((now - chrono::Duration::days(45)).to_rfc3339())
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query("SELECT pg_notify($1, '')").bind(ACCOUNTS_CHANGED).execute(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(inserted > 0)
 }
 #[cfg(test)]
 mod tests {
@@ -118,7 +132,7 @@ mod tests {
     }
     #[tokio::test]
     async fn validates_exact_body_freshness_receiver_and_duplicate_receipts() {
-        let store = Store::connect("sqlite::memory:").await.unwrap();
+        let store = Store::for_test().await;
         let app = router(store.clone(), Arc::new(AuthorizationCache::default()), SECRET, "browser").unwrap();
         let id = uuid::Uuid::new_v4().to_string();
         let now = chrono::Utc::now().timestamp();

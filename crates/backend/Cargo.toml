@@ -32,7 +32,6 @@ sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-webpki",
 aes-gcm = "0.10"
 base64 = "0.22"
 hex = "0.4"
-csv = "1"
 schemars = { version = "1.2", features = ["chrono04"] }
 sha2 = "0.11"
 rand = "0.9"
@@ -44,4 +43,5 @@ tower = { version = "0.5", features = ["util"] }
 hmac = "0.12"
 sha2_10 = { package = "sha2", version = "0.10" }
 
+[dev-dependencies]
 tempfile = "3"

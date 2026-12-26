@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use silicon_browser_shared::app_id;
 use silicon_browser_shared::endpoints::{
@@ -11,7 +12,14 @@ use silicon_browser_shared::endpoints::{
 };
 use url::Url;
 
+use crate::providers::{BROWSER_USE_API_URL, TINYFISH_FETCH_URL, TINYFISH_SEARCH_URL};
+use crate::store::LEAST_CONNECTIONS;
 use crate::url_policy::is_https_or_loopback_http;
+
+const DEFAULT_CONNECTIONS: u32 = 5;
+const DEFAULT_STOP_SECONDS: u64 = 25;
+/// Less leaves no time to finish anything, and after more the pod is killed.
+const STOP_SECONDS: std::ops::RangeInclusive<u64> = 10..=170;
 
 #[derive(Clone)]
 pub struct Config {
@@ -21,13 +29,20 @@ pub struct Config {
     /// This backend, as programs reach it.
     pub backend_url: String,
     pub database_url: String,
+    /// The most database connections this copy opens, all purposes together.
+    pub database_connections: u32,
+    /// How long this copy may take to end once it is told to stop.
+    pub stop_within: Duration,
     pub encryption_key: [u8; 32],
     pub accounts_backend_url: String,
     pub accounts_app_id: String,
     pub accounts_app_secret: String,
     pub accounts_webhook_secret: Option<String>,
     pub browser_use_api_key: String,
+    pub browser_use_api_url: String,
     pub tinyfish_api_keys: Vec<String>,
+    pub tinyfish_search_url: String,
+    pub tinyfish_fetch_url: String,
     pub recordings: Option<RecordingSettings>,
 }
 
@@ -86,15 +101,37 @@ impl Config {
             bind: SocketAddr::from(([0, 0, 0, 0], port)),
             origin,
             backend_url,
-            database_url: var("SB_DATABASE_URL")
-                .unwrap_or_else(|| "sqlite://silicon-browser-accounts.db?mode=rwc".into()),
+            database_url: need("SB_DATABASE_URL")?,
+            database_connections: match setting("SB_DATABASE_CONNECTIONS") {
+                Some(value) => {
+                    value.trim().parse().ok().filter(|connections| *connections >= LEAST_CONNECTIONS).ok_or_else(
+                        || format!("SB_DATABASE_CONNECTIONS must be a number from {LEAST_CONNECTIONS} up"),
+                    )?
+                }
+                None => DEFAULT_CONNECTIONS,
+            },
+            stop_within: Duration::from_secs(match setting("SB_STOP_SECONDS") {
+                Some(value) => {
+                    value.trim().parse().ok().filter(|seconds| STOP_SECONDS.contains(seconds)).ok_or_else(|| {
+                        format!(
+                            "SB_STOP_SECONDS must be a number from {} to {}",
+                            STOP_SECONDS.start(),
+                            STOP_SECONDS.end()
+                        )
+                    })?
+                }
+                None => DEFAULT_STOP_SECONDS,
+            }),
             encryption_key,
             accounts_backend_url,
             accounts_app_id,
             accounts_app_secret: need("ACCOUNTS_APP_SECRET")?,
             accounts_webhook_secret: var("ACCOUNTS_WEBHOOK_SECRET").filter(|value| !value.is_empty()),
             browser_use_api_key: need("BROWSER_USE_API_KEY")?,
+            browser_use_api_url: address("BROWSER_USE_API_URL", BROWSER_USE_API_URL)?,
             tinyfish_api_keys,
+            tinyfish_search_url: address("TINYFISH_SEARCH_URL", TINYFISH_SEARCH_URL)?,
+            tinyfish_fetch_url: address("TINYFISH_FETCH_URL", TINYFISH_FETCH_URL)?,
             recordings,
         })
     }
@@ -114,6 +151,13 @@ fn http_url(value: &str, name: &str) -> Result<String, String> {
         return Err(format!("{name} must use HTTPS unless its host is loopback"));
     }
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+/// Where the records are. The only setting which `migrate` needs.
+pub fn database_url() -> Result<String, String> {
+    dotenv(Path::new(".env"), |name| std::env::var(name).ok())("SB_DATABASE_URL")
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "SB_DATABASE_URL is not set".into())
 }
 
 /// Read the address flags: `--browser-url`, `--browser-backend-url` and `--accounts-backend-url`.
@@ -165,14 +209,59 @@ mod tests {
             ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
             ("ACCOUNTS_APP_SECRET", "sa_app_private"),
             ("BROWSER_USE_API_KEY", "bu_private"),
+            ("SB_DATABASE_URL", "postgres://db.example/browser"),
         ]);
         let config = Config::from_vars(|name| values.get(name).map(ToString::to_string)).unwrap();
         assert_eq!(config.origin, "https://browser.example");
         assert_eq!(config.backend_url, "https://backend.browser.teamofsilicons.com");
         assert_eq!(config.accounts_backend_url, "https://backend.accounts.teamofsilicons.com");
         assert_eq!(config.accounts_app_id, "browser");
-        assert_eq!(config.database_url, "sqlite://silicon-browser-accounts.db?mode=rwc");
-        assert!(!config.database_url.contains("silicon-browser.db"));
+        assert_eq!(config.database_url, "postgres://db.example/browser");
+        assert_eq!(config.database_connections, 5);
+        assert_eq!(config.stop_within, Duration::from_secs(25));
+        assert_eq!(config.browser_use_api_url, "https://api.browser-use.com");
+        assert_eq!(config.tinyfish_search_url, "https://api.search.tinyfish.ai");
+        assert_eq!(config.tinyfish_fetch_url, "https://api.fetch.tinyfish.ai");
+        let without = |missing: &str| {
+            Config::from_vars(|name| values.get(name).filter(|_| name != missing).map(ToString::to_string)).err()
+        };
+        assert_eq!(without("SB_DATABASE_URL").unwrap(), "SB_DATABASE_URL is not set", "there is no default database");
+    }
+    #[test]
+    fn provider_addresses_and_the_number_of_connections_can_be_set() {
+        let config = |extra: &'static [(&'static str, &'static str)]| {
+            Config::from_vars(|name| {
+                let base = [
+                    ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
+                    ("ACCOUNTS_APP_SECRET", "sa_app_private"),
+                    ("BROWSER_USE_API_KEY", "bu_private"),
+                    ("SB_DATABASE_URL", "postgres://db.example/browser"),
+                ];
+                base.iter().chain(extra).find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
+            })
+        };
+        let set = config(&[
+            ("BROWSER_USE_API_URL", "http://127.0.0.1:9001"),
+            ("TINYFISH_SEARCH_URL", "https://search.example/"),
+            ("TINYFISH_FETCH_URL", "http://localhost:9002/fetch"),
+            ("SB_DATABASE_CONNECTIONS", "3"),
+            ("SB_STOP_SECONDS", "160"),
+        ])
+        .unwrap();
+        assert_eq!(set.browser_use_api_url, "http://127.0.0.1:9001");
+        assert_eq!(set.tinyfish_search_url, "https://search.example");
+        assert_eq!(set.tinyfish_fetch_url, "http://localhost:9002/fetch");
+        assert_eq!(set.database_connections, 3);
+        assert_eq!(set.stop_within, Duration::from_secs(160));
+        assert!(config(&[("SB_STOP_SECONDS", "2")]).is_err() && config(&[("SB_STOP_SECONDS", "soon")]).is_err());
+        assert!(
+            config(&[("BROWSER_USE_API_URL", "http://provider.example")]).is_err(),
+            "keys never travel in the open"
+        );
+        for connections in ["1", "0", "-5", "many"] {
+            let refused = [("SB_DATABASE_CONNECTIONS", connections)];
+            assert!(config(Box::leak(Box::new(refused))).is_err(), "{connections}");
+        }
     }
     #[test]
     fn addresses_come_from_flags_then_the_environment_and_earlier_names_are_refused() {
@@ -182,6 +271,7 @@ mod tests {
                 ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
                 ("ACCOUNTS_APP_SECRET", "sa_app_private"),
                 ("BROWSER_USE_API_KEY", "bu_private"),
+                ("SB_DATABASE_URL", "postgres://db.example/browser"),
             ];
             let values: HashMap<_, _> = base.iter().chain(extra).copied().collect();
             Config::from_vars(|name| flags.get(name).cloned().or_else(|| values.get(name).map(ToString::to_string)))
@@ -220,6 +310,7 @@ mod tests {
                     ("SB_ENCRYPTION_KEY", "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"),
                     ("ACCOUNTS_APP_SECRET", "sa_app_private"),
                     ("BROWSER_USE_API_KEY", "bu_private"),
+                    ("SB_DATABASE_URL", "postgres://db.example/browser"),
                 ];
                 base.iter().chain(extra).find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned())
             })
