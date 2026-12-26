@@ -6,8 +6,8 @@
 # IMAGE is a finished image of the server. It needs only Docker: no ports on this computer, no outside
 # service and no keys. Everything it starts is named tos-browser-api-… and removed at the end.
 # It ends with 0 only if something was checked and every check passed.
-# RELEASED_CLI="3.2.0 3.1.0" also uses these versions of the `browser` command, which come from npm. With
-# ONLY_CLI=1 as well, nothing else is tested.
+# RELEASED_CLI="3.2.0 3.1.0" also uses these versions of the `browser` command, which come from npm. That takes
+# about three minutes for each. With ONLY_CLI=1 as well, nothing else is tested.
 # The whole test takes about ten minutes, because the archive is looked at every five. --quick takes four.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -121,7 +121,7 @@ if [ -n "${RELEASED_CLI:-}" ]; then
         python3 /pods/api-test-cli.py --folder /released --download $RELEASED_CLI || result=1
     # shellcheck disable=SC2086
     inside python3 /pods/api-test-cli.py --folder /released --copy http://127.0.0.1:8081 --copy http://127.0.0.1:8082 \
-        ${CLI_OPTIONS:-} $RELEASED_CLI || result=1
+        --slow-pages $RELEASED_CLI || result=1
 fi
 [ "$result" = 0 ] || show_servers 60
 exit "$result"

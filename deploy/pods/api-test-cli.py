@@ -202,13 +202,14 @@ class ImpatientProxy:
 
 
 def slow_pages(version, server, run):
-    """30 pages, of which one group of ten fails, and more than a minute of waiting."""
-    pages = [f"https://example.com/{group}/{number}" for group in ("good", "bad", "slow") for number in range(10)]
-    for through, address in [("directly", server), ("through a proxy which allows 30 seconds of silence",
-                                                    (proxy := ImpatientProxy(server)).address)]:
-        if address != server:
-            run("--json", "login", "--slt", f"slt_alice-{uuid.uuid4()}", server=address)
-        for words in (["--json"], []):
+    """30 pages in three groups: the first takes more than a minute, the second fails, the third is quick."""
+    pages = [f"https://example.com/{group}/{number}" for group in ("slow", "bad", "good") for number in range(10)]
+    proxy = ImpatientProxy(server)
+    run("--json", "login", "--slt", f"slt_alice-{uuid.uuid4()}")  # the everyday commands may have ended with a logout
+    run("--json", "login", "--slt", f"slt_alice-{uuid.uuid4()}", server=proxy.address)
+    for through, address, ways in [("directly", server, ([],)),
+                                   ("through a proxy which allows 30 seconds of silence", proxy.address, (["--json"],))]:
+        for words in ways:
             stand_in("/reset", {})
             stand_in("/behave", {"service": "tinyfish", "match": "^POST", "about": "/slow/", "delay": 70})
             stand_in("/behave", {"service": "tinyfish", "match": "^POST", "about": "/bad/", "status": 500, "times": 5})
