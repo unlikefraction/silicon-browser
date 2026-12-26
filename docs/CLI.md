@@ -60,6 +60,8 @@ sign-in: after a change, sign in again. A login is never sent to another backend
 it is still there when you change back. The CLI does not call Accounts itself, so there
 is no Accounts address to set here: the backend knows its Accounts.
 
+Versions up to 3.2.0 only have the environment variable, and call it `SB_BACKEND_URL`.
+
 Refresh is serialized locally. Browser consumes a saved refresh token before
 sending it, then saves the rotated pair atomically. An interrupted or rejected
 refresh needs a new sign-in; resubmitting an old `sar_` token could revoke the

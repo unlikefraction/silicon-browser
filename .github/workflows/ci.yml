@@ -17,7 +17,7 @@ env:
 
 jobs:
   installer:
-    if: ${{ github.head_ref != 'next/pods' && !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -34,7 +34,7 @@ jobs:
           python3 scripts/test_account_uuid_backup.py
 
   frontend:
-    if: ${{ github.head_ref != 'next/pods' && !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     env:
       NEXT_TELEMETRY_DISABLED: '1'
@@ -60,7 +60,7 @@ jobs:
         run: pnpm --dir frontend e2e
 
   rust:
-    if: ${{ github.head_ref != 'next/pods' && !github.event.pull_request.draft }}
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     services:
       postgres:
