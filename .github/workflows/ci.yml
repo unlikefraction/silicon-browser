@@ -4,7 +4,9 @@ on:
   push:
     # Its pull request runs the same checks.
     branches-ignore: [next/pods]
+  # A draft is not checked until it is marked as ready.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -15,6 +17,7 @@ env:
 
 jobs:
   installer:
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
@@ -31,6 +34,7 @@ jobs:
           python3 scripts/test_account_uuid_backup.py
 
   frontend:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     env:
       NEXT_TELEMETRY_DISABLED: '1'
@@ -56,6 +60,7 @@ jobs:
         run: pnpm --dir frontend e2e
 
   rust:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

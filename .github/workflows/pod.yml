@@ -1,0 +1,54 @@
+name: pod
+
+# Tests the backend on Postgres, on the same kind of processor as the pods. It publishes nothing and needs no secrets.
+on:
+  push:
+    branches: [next/pods]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/backend/**
+      - crates/shared/**
+      - .github/workflows/pod.yml
+
+permissions:
+  contents: read
+
+# All our projects share the machines, so only the newest push is tested.
+concurrency:
+  group: pod
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -U postgres" --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Point the tests at Postgres
+        run: echo "SB_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres" >> "$GITHUB_ENV"
+      - name: Tests
+        run: cargo test --locked -p silicon-browser-backend --all-targets --no-fail-fast
+      - name: Lints
+        if: success() || failure()
+        run: cargo clippy --locked -p silicon-browser-backend --all-targets -- -D warnings
