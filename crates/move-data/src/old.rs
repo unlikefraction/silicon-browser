@@ -1,7 +1,7 @@
 //! The old SQLite file. It is opened read-only and read in one transaction.
 
-use std::path::Path;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use futures_util::TryStreamExt as _;
 use sqlx::migrate::Migrator;
@@ -27,6 +27,36 @@ pub struct Old {
     /// SQLite found a value that breaks one of its own rules. Copying the row names it more exactly.
     pub odd_value: Option<String>,
     version: i64,
+    /// Set when SQLite does not watch for changes, because it reads only the main file.
+    frozen: Option<(PathBuf, State)>,
+}
+
+/// Size and time of the main file, and of a second file with records that are not in the main file yet.
+type State = (Option<(u64, SystemTime)>, Option<(u64, SystemTime)>);
+
+fn state(path: &Path) -> State {
+    let look = |ending: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(ending);
+        let file = std::fs::metadata(name).ok()?;
+        Some((file.len(), file.modified().ok()?)).filter(|(size, _)| *size > 0)
+    };
+    (look(""), look("-wal").or_else(|| look("-journal")))
+}
+
+async fn connect(path: &Path, frozen: bool) -> sqlx::Result<(SqliteConnection, i64)> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(frozen)
+        .create_if_missing(false)
+        .pragma("query_only", "ON")
+        .busy_timeout(Duration::from_secs(30));
+    let mut connection = SqliteConnection::connect_with(&options).await?;
+    let version = data_version(&mut connection).await?;
+    // The first real read shows whether the file can be used like this.
+    sqlx::query("SELECT count(*) FROM sqlite_schema").execute(&mut connection).await?;
+    Ok((connection, version))
 }
 
 pub fn failed(error: sqlx::Error) -> String {
@@ -39,16 +69,23 @@ impl Old {
         if !path.is_file() {
             return Err(format!("there is no file at {}", path.display()));
         }
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .read_only(true)
-            .create_if_missing(false)
-            .pragma("query_only", "ON")
-            .busy_timeout(Duration::from_secs(30));
-        let mut connection = SqliteConnection::connect_with(&options).await.map_err(|error| {
-            format!("{}. If its folder cannot be written, copy the file and its -wal file elsewhere", failed(error))
-        })?;
-        let version = data_version(&mut connection).await?;
+        let before = state(path);
+        let (mut connection, version, frozen) = match connect(path, false).await {
+            Ok((connection, version)) => (connection, version, None),
+            // SQLite wants to put a small file next to a database, and this folder may not allow it. Without
+            // records in a second file, the main file is complete and can be read alone.
+            Err(_) if before.1.is_none() => {
+                let (connection, version) = connect(path, true).await.map_err(failed)?;
+                (connection, version, Some((path.to_owned(), before)))
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{}. There are records in its -wal or -journal file. Copy all its files to a folder that can be \
+                     written",
+                    failed(error)
+                ));
+            }
+        };
         // From the first read on, this connection sees the file as it is now, whatever others write.
         sqlx::query("BEGIN").execute(&mut connection).await.map_err(failed)?;
         let encoding: String =
@@ -59,13 +96,14 @@ impl Old {
         check_history(&mut connection).await?;
         let tables = check_tables(&mut connection).await?;
         let odd_value = check_health(&mut connection).await?;
-        Ok(Self { connection, tables, odd_value, version })
+        Ok(Self { connection, tables, odd_value, version, frozen })
     }
 
     /// End reading. Records written since the start are not in the copy, so say so.
     pub async fn close(mut self) -> Result<()> {
         sqlx::query("COMMIT").execute(&mut self.connection).await.map_err(failed)?;
-        if data_version(&mut self.connection).await? != self.version {
+        let version = data_version(&mut self.connection).await.map_err(failed)?;
+        if version != self.version || self.frozen.is_some_and(|(path, before)| state(&path) != before) {
             return Err(
                 "something wrote to the old database during the copy. Stop the old server and run this again".into()
             );
@@ -75,8 +113,8 @@ impl Old {
 }
 
 /// Changes when another connection writes to the file.
-async fn data_version(connection: &mut SqliteConnection) -> Result<i64> {
-    sqlx::query_scalar("PRAGMA data_version").fetch_one(connection).await.map_err(failed)
+async fn data_version(connection: &mut SqliteConnection) -> sqlx::Result<i64> {
+    sqlx::query_scalar("PRAGMA data_version").fetch_one(connection).await
 }
 
 async fn table_names(connection: &mut SqliteConnection) -> Result<Vec<String>> {
