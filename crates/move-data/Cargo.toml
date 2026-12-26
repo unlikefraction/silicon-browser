@@ -18,7 +18,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hex = "0.4"
 sha2 = "0.11"
 silicon-browser-shared.workspace = true
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "postgres", "migrate"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "postgres", "migrate"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]

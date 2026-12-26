@@ -35,7 +35,7 @@ env:
   BROWSER_USE_API_URL: Only for tests. Another address instead of Browser Use
   TINYFISH_SEARCH_URL: Only for tests. Another address instead of TinyFish search
   TINYFISH_FETCH_URL: Only for tests. Another address instead of TinyFish fetch
-  SB_STOP_SECONDS: The longest a copy takes to end, a little less than stop_seconds below. Usually 25
+  SB_STOP_SECONDS: The longest a copy takes to end, a little less than stop_seconds below. Usually 170
   RUST_LOG: How much the server writes to its log
 secrets:
   - SB_DATABASE_URL
@@ -69,19 +69,17 @@ optional:
 practice_stand_ins: [SB_PRACTICE_COPY, BROWSER_USE_API_KEY, TINYFISH_API_KEYS, SB_RECORDINGS_COMPRESSOR]
 calls: [accounts]
 size: { cpu: 100m, memory: 128Mi, memory_limit: 256Mi, tmp: 1Mi }   # the server writes no files at all
-# One copy, and an update stops it before the new one starts. That takes Browser away for about half a minute. The test
-# with two copies passes too (deploy/pods/two-copies.sh), so both sets work. Always change all values of a set together:
-#   one copy at a time:    update: stop_first, max: 1, stop_seconds: 30, SB_STOP_SECONDS left out (25)
-#   two during an update:  no update line,     max: 6, stop_seconds: 180, SB_STOP_SECONDS: 170 and not optional
-update: stop_first
-scale: { min: 1, max: 1, cpu_percent: 70 }
+# Copies work side by side: an update starts the new ones first, and more start when there is much to do. If one copy
+# at a time is ever needed again, change all of these together: update: stop_first, max: 1, stop_seconds: 30 and
+# SB_STOP_SECONDS: 25.
+scale: { min: 1, max: 6, cpu_percent: 70 }
 max_request_mb: 3              # the server takes 2 MiB (MAX_REQUEST_BODY), which is a little more than 2 MB
 # One question to TinyFish may take 150 seconds, and starting or ending a browser may take two questions to
 # Browser Use of 70 seconds each. 300 leaves room for waiting in the search queue.
 max_request_seconds: 300
-# Starting or ending a browser may take 140 seconds. What is cut off is finished or cleaned up by the new copy, a
-# start about 7 minutes later.
-stop_seconds: 30
+# Starting or ending a browser may take 140 seconds, and a copy which stops finishes that first. It leaves at once when
+# it has nothing to do. What is cut off anyway is finished or cleaned up by another copy, a start about 7 minutes later.
+stop_seconds: 180
 live_connections: false
 jobs: []                       # the server does its timed work itself, once for all copies
 data_today: sqlite             # /move-data in the same image copies it

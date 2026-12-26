@@ -99,8 +99,8 @@ a start, and 20 minutes for a video which is being stored. Then another copy goe
 After SIGTERM a copy says so in `/readyz`, starts no new work, still answers for 3 seconds,
 finishes the requests which are running, and gives back its claims. A long `fetch` answers with
 the pages it has 6 seconds before the end. A start or an end of a session which is cut off is
-finished by another copy, or by the next one. `SB_STOP_SECONDS` is the most it may take, 25 by
-default and 10 to 170 allowed. Give the process a few seconds more before it is killed.
+finished by another copy, or by the next one. `SB_STOP_SECONDS` is the most it may take, 170 by
+default and 10 to 170 allowed. A copy with nothing to do leaves after about 3 seconds. Give the process a few seconds more before it is killed.
 
 ### A practice copy
 

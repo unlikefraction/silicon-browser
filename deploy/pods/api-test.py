@@ -1059,7 +1059,8 @@ def reading_the_web():
         ("an address of another kind", {"urls": ["file:///etc/passwd"]}, 400, "invalid_request"),
         ("an unknown format", {"urls": ["https://example.com/"], "format": "pdf"}, 400, "invalid_json"),
         ("parts of a page", {"urls": ["https://example.com/"], "include_selectors": ["main"]}, 501, "provider_unsupported"),
-        ("a body of 3 MB", {"urls": ["https://example.com/" + "x" * 3_000_000]}, 400, "invalid_json"),
+        # Only a little over 2 MB: of a much longer one the server hangs up before all is sent, and its answer can get lost.
+        ("a body over 2 MB", {"urls": ["https://example.com/" + "x" * 2 * 1024 * 1024]}, 400, "invalid_json"),
     ]:
         expect(ask("alice", "POST", "/fetch", wrong), WRONG, what, status, code)
     next_answer("tinyfish", "^POST", drop=True)
@@ -1554,8 +1555,8 @@ def a_practice_copy(alone):
 
 
 def stopping_in_the_middle_of_work(alone):
-    """The normal case: 30 seconds to stop, while Browser Use and the compressor need 40."""
-    server = alone.start()
+    """A copy which has to leave after 25 seconds, while Browser Use and the compressor need 40."""
+    server = alone.start(SB_STOP_SECONDS="25")
     found, lost = new_profile(name="Found")["id"], new_profile(name="Lost")["id"]
     shop = new_profile(name="Ends")["id"]
     ending = new_session(name="Ends", profile_id=shop)["id"]
@@ -1619,9 +1620,9 @@ def stopping_in_the_middle_of_work(alone):
     leaves(server, 60)
 
 
-def stopping_with_170_seconds(alone):
-    """Only for two copies at a time: a copy may then take as long as the work it has."""
-    server = alone.start(SB_STOP_SECONDS="170")
+def stopping_with_enough_time(alone):
+    """The normal case: a copy may take as long as the work it has."""
+    server = alone.start()
     pending = new_session(name="Ended", language="de")["id"]
     next_answer("browser-use", f"PATCH /api/v3/browsers/{at_provider(pending)['id']}", delay=40)
     with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -1629,11 +1630,11 @@ def stopping_with_170_seconds(alone):
         time.sleep(2)
         took, code = leaves(server, 190)
         answer = ending.result()
-    fact(answer.status == 200 and answer.data["status"] == "ended", "stopping with 170 seconds",
+    fact(answer.status == 200 and answer.data["status"] == "ended", "stopping with enough time",
          "a request which runs for 40 more seconds is finished", "200, ended", answer)
-    fact(30 < took < 60 and code == 0, "stopping with 170 seconds", "and then the copy leaves at once",
+    fact(30 < took < 60 and code == 0, "stopping with enough time", "and then the copy leaves at once",
          "about 38 s, code 0", f"{took:.1f} s, code {code}")
-    fact(stops(pending) == 1, "stopping with 170 seconds", "the browser was stopped once", 1, stops(pending))
+    fact(stops(pending) == 1, "stopping with enough time", "the browser was stopped once", 1, stops(pending))
 
 
 # --- All of it -----------------------------------------------------------------------------------
@@ -1681,8 +1682,7 @@ def main():
     parser.add_argument("--program", help="the server program, to test stopping and the practice copy. Its settings "
                         "come from the environment; it needs ports 8083 and 9200 to 9206")
     parser.add_argument("--quick", dest="long_waits", action="store_false", help="leave out what takes minutes: the "
-                        "archive, the practice copy and a long stop")
-    parser.add_argument("--long-stop", action="store_true", help="also stop a copy which has 170 seconds for it")
+                        "archive, the practice copy and stopping")
     parser.parse_args(namespace=OPTIONS)
     if len(OPTIONS.copy) != 2:
         parser.error("give --copy twice")
@@ -1733,11 +1733,9 @@ def main():
     section(webhooks)
     section(accounts_fails)
     if OPTIONS.program and OPTIONS.long_waits:
-        section(on_its_own, a_practice_copy, stopping_in_the_middle_of_work)
+        section(on_its_own, a_practice_copy, stopping_in_the_middle_of_work, stopping_with_enough_time)
     if archived:
         section(archived)
-    if OPTIONS.program and OPTIONS.long_stop:
-        section(on_its_own, stopping_with_170_seconds)
 
     print("\nWhat has a test")
     for (method, route), kinds in sorted(TESTED.items(), key=lambda one: one[0][1]):
