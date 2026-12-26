@@ -1,34 +1,27 @@
 #!/bin/bash
 # Calls every API route of the backend over HTTP, on two copies of the server with one Postgres.
 #
-#   bash deploy/pods/api-test.sh [IMAGE] [-- MORE FOR api-test.py, such as --quick]
+#   bash deploy/pods/api-test.sh IMAGE [--quick]
 #
-# Without IMAGE it builds one from the Dockerfile. It needs only Docker: no ports on this computer, no
-# outside service and no keys. Everything it starts is named tos-browser-api-… and removed at the end.
+# IMAGE is a finished image of the server. It needs only Docker: no ports on this computer, no outside
+# service and no keys. Everything it starts is named tos-browser-api-… and removed at the end.
+# It ends with 0 only if something was checked and every check passed.
 # RELEASED_CLI="3.2.0 3.1.0" also uses these versions of the `browser` command, which come from npm. With
 # ONLY_CLI=1 as well, nothing else is tested.
-# The whole test takes about eight minutes, because the archive is looked at every five.
+# The whole test takes about ten minutes, because the archive is looked at every five. --quick takes four.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 name="tos-browser-api-$$"
-image=""
-[ $# -gt 0 ] && [ "$1" != "--" ] && { image="$1"; shift; }
-[ "${1:-}" = "--" ] && shift
-built=""
+image="${1:?which image? bash deploy/pods/api-test.sh IMAGE [--quick]}"
+shift
 
 cleanup() {
     docker rm -fv "$name-one" "$name-two" "$name-download" "$name-migrate" "$name-postgres" "$name-net" >/dev/null 2>&1 || true
     docker network rm "$name-network" >/dev/null 2>&1 || true
-    [ -z "$built" ] || docker rmi -f "$built" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
-
-if [ -z "$image" ]; then
-    built="$name-image" image="$name-image"
-    docker build -t "$image" .
-fi
 
 settings=(
     -e SB_DATABASE_URL=postgres://postgres@127.0.0.1:5432/postgres
@@ -54,6 +47,7 @@ settings=(
     -e AWS_SECRET_ACCESS_KEY=stand-in
     -e SSL_CERT_FILE=/certificates/ca.crt
 )
+
 # One container owns the network, and all others join it: the server takes plain HTTP only from 127.0.0.1.
 # It also runs the stand-ins and the test. Its certificates give the remote browsers a trusted address.
 # There is no way out to the internet: a wrong setting must fail here, and not ask a real service.
@@ -72,7 +66,7 @@ exec python3 /pods/stand-ins.py --issuer https://accounts.stand-in.test --cdp-ce
 ' >/dev/null
 
 docker run -d --name "$name-postgres" --network "container:$name-net" -e POSTGRES_HOST_AUTH_METHOD=trust \
-    --tmpfs /var/lib/postgresql/data postgres:17-alpine >/dev/null
+    --tmpfs /var/lib/postgresql postgres:18-alpine >/dev/null
 
 pod=(--network "container:$name-net" --volumes-from "$name-net:ro" --read-only --tmpfs /tmp --cap-drop ALL)
 

@@ -250,7 +250,7 @@ def main():
             fact(False, f"{version}: runs to its end", "no surprise", repr(error))
     count = len(RESULTS["failed"])
     print(f"\n{RESULTS['ok'] + count} checks of released commands, {RESULTS['ok']} passed, {count} failed")
-    sys.exit(1 if count else 0)
+    sys.exit(1 if count or not RESULTS["ok"] else 0)
 
 
 if __name__ == "__main__":

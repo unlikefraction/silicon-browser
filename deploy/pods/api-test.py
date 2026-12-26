@@ -1461,7 +1461,7 @@ def main():
           f"{time.time() - started:.0f} seconds")
     for failure in RESULTS["failed"]:
         print(f"  failed: {failure}")
-    sys.exit(1 if count else 0)
+    sys.exit(1 if count or not RESULTS["ok"] else 0)
 
 
 if __name__ == "__main__":
