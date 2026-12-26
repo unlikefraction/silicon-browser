@@ -1385,7 +1385,7 @@ class Alone:
     def __init__(self):
         """Port 8083 for the server, 9200 to 9206 for the stand-ins."""
         ports = dict(zip(["control", "accounts", "browser-use", "tinyfish", "s3", "lambda", "cdp"], range(9200, 9207)))
-        certificate = Path(os.environ.get("SSL_CERT_FILE", "")).with_name("cdp.crt")
+        certificate = Path(os.environ.get("SSL_CERT_FILE", "none")).with_name("cdp.crt")
         remote = [f"--cdp-cert={certificate}", f"--cdp-key={certificate.with_suffix('.key')}"]
         self.stand_ins = subprocess.Popen([sys.executable, Path(__file__).with_name("stand-ins.py"),
                                            *(f"--{name}={port}" for name, port in ports.items()),
