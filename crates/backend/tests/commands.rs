@@ -211,7 +211,7 @@ async fn leave_work_for_the_timers(database: &str) {
     let started = Utc::now() - TimeDelta::hours(2);
     for name in ["expired", "recorded"] {
         let wanted = SessionCreate::incognito(name, "for a practice copy", SessionTtl::Minutes15);
-        let session = store.reserve_session("browser", &person, &wanted, started).await.unwrap().id;
+        let session = store.reserve_session_once("browser", &person, &wanted, None, started).await.unwrap().id;
         let browser = ProviderSession {
             id: format!("provider-{name}"),
             cdp_url: "wss://browser.example/devtools".into(),
