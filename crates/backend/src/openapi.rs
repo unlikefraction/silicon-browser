@@ -99,6 +99,12 @@ const NOT_ACTIVE: Failure = (409, "session_not_active", "The session has ended."
 const STATE: Failure = (409, "invalid_state", "Not possible in its present state, which `details.status` names.");
 const ARCHIVE: Failure =
     (503, "archive_unavailable", "The archive did not take the request. Try again in a few minutes.");
+const STOPPING: Failure = (
+    503,
+    "session_stopping",
+    "Another request is stopping it already, and the browser provider has not answered yet. Try again after \
+     `Retry-After`.",
+);
 const NO_DISCOVERY: Failure = (503, "search_unavailable", "Search and fetch are switched off on this server.");
 const UNSUPPORTED: Failure = (501, "provider_unsupported", "An option which is not supported yet. Leave it out.");
 const BAD_SEARCH: Failure = (400, "invalid_provider_request", "The search provider cannot take this request.");
@@ -361,7 +367,7 @@ fn operations(schemas: &mut Schemas) -> Vec<Operation> {
             "Stops the browser and its cost, and frees the profile. Then the recording is prepared.",
             body SessionEnd => json!({ "note": "Saved 14 invoices" }),
             returns Session => ended_session(),
-            errors &[INVALID, JSON, NOT_FOUND, STATE, PROVIDER, PROVIDER_DOWN]),
+            errors &[INVALID, JSON, NOT_FOUND, STATE, PROVIDER, PROVIDER_DOWN, STOPPING]),
         operation!("get" "/api/v1/sessions/{session_id}/connection" "getConnection" "Sessions" Kind::Plain,
             "Connect to the browser",
             "For Playwright, Puppeteer or any Chrome DevTools Protocol client. Commands go straight to the \
@@ -429,14 +435,24 @@ fn operations(schemas: &mut Schemas) -> Vec<Operation> {
         operation!("post" "/api/v1/fetch" "fetch" "Search and fetch" Kind::Plain,
             "Read web pages",
             "Opens each page and returns its text, in the order you asked. Pages are read in groups of ten, so a \
-             long list can take minutes: set your own timeout to match.",
-            body FetchRequest => json!({ "urls": ["https://example.com"], "format": "markdown", "links": true }),
+             long list can take minutes: set your own timeout to match. An answer which takes longer than 15 seconds \
+             begins with status 200 and then a space from time to time, which JSON ignores. From then on a failure \
+             is the `error` of the pages it concerns, so check `status` on each page.",
+            body FetchRequest => json!({
+                "urls": ["https://example.com", "https://example.org"], "format": "markdown", "links": true }),
             returns FetchResponse => FetchResponse {
                 items: vec![FetchItem {
                     url: "https://example.com".into(), status: FetchStatus::Ok,
                     content: Some("# Example Domain\n\nThis domain is for use in examples…".into()),
                     links: vec!["https://www.iana.org/domains/example".into()], image_links: vec![], error: None,
-                    cached: false }],
+                    cached: false },
+                FetchItem {
+                    url: "https://example.org".into(), status: FetchStatus::Error, content: None, links: vec![],
+                    image_links: vec![], cached: false,
+                    error: Some(ApiError {
+                        code: "not_loaded".into(),
+                        message: "the server is restarting, so this page was not loaded; try again".into(),
+                        fields: vec![], details: Default::default(), request_id: None, retry_after_ms: Some(1_000) }) }],
                 queued_ms: 0 },
             errors &[INVALID, JSON, BAD_SEARCH, PROVIDER_LIMIT, UNSUPPORTED, PROVIDER, NO_DISCOVERY, QUEUE]),
     ]
@@ -494,6 +510,9 @@ fn describe(operation: Operation) -> Value {
         ]);
     }
     errors.push((503, "accounts_unavailable", "Silicon Accounts could not be reached. Try again after `Retry-After`."));
+    if operation.kind != Kind::Public {
+        errors.push((503, "busy", "The records could not be reached in time. Try again after `Retry-After`."));
+    }
     errors.sort_by_key(|(status, ..)| *status);
 
     let mut responses = Map::new();

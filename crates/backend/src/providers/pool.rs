@@ -135,65 +135,78 @@ impl FairSearchPool {
         }
     }
 
+    /// All pages, or one error for all of them.
     pub async fn fetch_for(&self, actor: &str, request: FetchRequest) -> ProviderResult<FetchResponse> {
+        self.check_fetch(actor, &request)?;
+        let mut items = Vec::with_capacity(request.urls.len());
+        let mut budget = FetchResultBudget::default();
+        let mut queued_ms = 0_u64;
+        for urls in request.urls.chunks(FetchRequest::UPSTREAM_BATCH_SIZE) {
+            if let Some(group) = self.fetch_group(actor, &request, urls, std::future::pending()).await? {
+                queued_ms = queued_ms.saturating_add(group.queued_ms);
+                budget.extend(&mut items, group.items)?;
+            }
+        }
+        Ok(FetchResponse { items, queued_ms })
+    }
+
+    pub(crate) fn check_fetch(&self, actor: &str, request: &FetchRequest) -> ProviderResult<()> {
         validate_actor(actor)?;
         request.validate().map_err(|error| ProviderError::InvalidInput(error.to_string()))?;
         if request.urls.len() > MAX_FETCH_URLS {
             return Err(ProviderError::InvalidInput(format!("fetch requires at most {MAX_FETCH_URLS} URLs")));
         }
+        Ok(())
+    }
 
-        let mut items = Vec::with_capacity(request.urls.len());
-        let mut budget = FetchResultBudget::default();
+    /// One group of a request's pages. `None` when `give_up` came before its turn, so nothing was loaded.
+    pub(crate) async fn fetch_group(
+        &self,
+        actor: &str,
+        request: &FetchRequest,
+        urls: &[String],
+        give_up: impl Future<Output = ()>,
+    ) -> ProviderResult<Option<FetchResponse>> {
+        let mut give_up = std::pin::pin!(give_up);
+        let mut retry_budget = RateLimitBudget::default();
+        let group = FetchRequest { urls: urls.to_vec(), ..request.clone() };
         let mut queued_ms = 0_u64;
-        for urls in request.urls.chunks(FetchRequest::UPSTREAM_BATCH_SIZE) {
-            let mut retry_budget = RateLimitBudget::default();
-            let batch = FetchRequest {
-                urls: urls.to_vec(),
-                format: request.format,
-                links: request.links,
-                image_links: request.image_links,
-                ttl_seconds: request.ttl_seconds,
-                timeout_ms: request.timeout_ms,
-                include_selectors: request.include_selectors.clone(),
-                exclude_selectors: request.exclude_selectors.clone(),
+        loop {
+            let permit = tokio::select! {
+                biased;
+                permit = retry_budget.acquire(&self.fetch_quota, actor, urls.len()) => permit?,
+                () = &mut give_up => return Ok(None),
             };
-            loop {
-                let permit = retry_budget.acquire(&self.fetch_quota, actor, urls.len()).await?;
-                queued_ms = queued_ms.saturating_add(permit.queued_ms());
-                match retry_budget.run(self.providers[permit.provider].fetch(batch.clone())).await {
-                    Ok(response) if response.items.len() == urls.len() => {
-                        let errors = response
-                            .items
-                            .iter()
-                            .filter(|item| item.status == super::search::FetchStatus::Error)
-                            .count();
-                        if errors > 0 {
-                            self.fetch_quota.refund(permit, errors).await?;
-                        }
-                        queued_ms = queued_ms.saturating_add(response.queued_ms);
-                        budget.extend(&mut items, response.items)?;
-                        break;
+            queued_ms = queued_ms.saturating_add(permit.queued_ms());
+            match retry_budget.run(self.providers[permit.provider].fetch(group.clone())).await {
+                Ok(mut response) if response.items.len() == urls.len() => {
+                    let errors =
+                        response.items.iter().filter(|item| item.status == super::search::FetchStatus::Error).count();
+                    if errors > 0 {
+                        self.fetch_quota.refund(permit, errors).await?;
                     }
-                    Ok(_) => {
-                        self.fetch_quota.refund(permit, urls.len()).await?;
-                        return Err(ProviderError::InvalidResponse {
-                            provider: PROVIDER,
-                            message: "pooled fetch provider violated the one-result-per-URL contract".into(),
-                        });
-                    }
-                    Err(error) if rate_limited(&error).is_some() => {
-                        let retry_after = rate_limited(&error).expect("rate-limited error has a backoff");
+                    response.queued_ms = queued_ms.saturating_add(response.queued_ms);
+                    return Ok(Some(response));
+                }
+                Ok(_) => {
+                    self.fetch_quota.refund(permit, urls.len()).await?;
+                    return Err(ProviderError::InvalidResponse {
+                        provider: PROVIDER,
+                        message: "pooled fetch provider violated the one-result-per-URL contract".into(),
+                    });
+                }
+                Err(error) => match rate_limited(&error) {
+                    Some(retry_after) => {
                         self.fetch_quota.reject(permit, retry_after).await?;
                         retry_budget.retry(error, retry_after)?;
                     }
-                    Err(error) => {
+                    None => {
                         self.fetch_quota.refund(permit, urls.len()).await?;
                         return Err(error);
                     }
-                }
+                },
             }
         }
-        Ok(FetchResponse { items, queued_ms })
     }
 
     /// Bind an actor once and use the result anywhere a `SearchProvider` is expected.
