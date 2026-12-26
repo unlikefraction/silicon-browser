@@ -53,6 +53,9 @@ pub struct RecordingSettings {
     pub bucket: String,
     /// Name of the function which compresses them.
     pub compressor: String,
+    /// Stand-ins for the two services, for tests.
+    pub s3_url: Option<String>,
+    pub lambda_url: Option<String>,
 }
 
 impl Config {
@@ -93,6 +96,8 @@ impl Config {
                 region: setting("SB_RECORDINGS_REGION").unwrap_or_else(|| "us-east-1".into()),
                 bucket,
                 compressor,
+                s3_url: setting("AWS_ENDPOINT_URL_S3"),
+                lambda_url: setting("AWS_ENDPOINT_URL_LAMBDA"),
             }),
             (None, None) => None,
             _ => return Err("SB_RECORDINGS_BUCKET and SB_RECORDINGS_COMPRESSOR belong together".into()),
@@ -318,8 +323,13 @@ mod tests {
         assert_eq!(config(&[]).unwrap().recordings, None);
         assert!(config(&[("SB_RECORDINGS_BUCKET", "videos")]).is_err());
         let both = config(&[("SB_RECORDINGS_BUCKET", "videos"), ("SB_RECORDINGS_COMPRESSOR", "compress")]);
-        let expected =
-            RecordingSettings { region: "us-east-1".into(), bucket: "videos".into(), compressor: "compress".into() };
+        let expected = RecordingSettings {
+            region: "us-east-1".into(),
+            bucket: "videos".into(),
+            compressor: "compress".into(),
+            s3_url: None,
+            lambda_url: None,
+        };
         assert_eq!(both.unwrap().recordings, Some(expected));
     }
     #[test]

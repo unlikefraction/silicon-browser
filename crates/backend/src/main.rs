@@ -157,11 +157,12 @@ async fn prepare(config: &Config) -> Result<(AppState, Router), String> {
     .with_backend_url(&config.backend_url)
     .with_language_keepers(LanguageKeepers::new()?.with_store(store.clone()));
     let state = match &config.recordings {
-        Some(settings) => state.with_recording_store(RecordingStore::new(
-            Aws::new(&settings.region, |name| std::env::var(name).ok())?,
-            settings.bucket.clone(),
-            settings.compressor.clone(),
-        )),
+        Some(settings) => {
+            let aws = Aws::new(&settings.region, |name| std::env::var(name).ok())?
+                .with_endpoints(settings.s3_url.as_deref(), settings.lambda_url.as_deref())?;
+            aws.check().await;
+            state.with_recording_store(RecordingStore::new(aws, settings.bucket.clone(), settings.compressor.clone()))
+        }
         None => {
             tracing::warn!("recordings are not stored; links to them stop working after an hour");
             state

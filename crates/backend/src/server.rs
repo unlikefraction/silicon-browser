@@ -1366,7 +1366,7 @@ async fn end_claimed_session(
         &state.store,
         UsageSubject {
             org_id: &scope.org_id,
-            session_id: session_id,
+            session_id,
             incognito: session.incognito,
             started_at: session.started_at,
         },
@@ -2564,6 +2564,7 @@ mod tests {
         terminal_decimals: Option<(String, String, String)>,
         hang_profile_reconciliation: bool,
         hang_recording_reconciliation: bool,
+        unreachable: bool,
         hanging_browser_stops: HashSet<String>,
         finalize_as_ended_on_stop: Option<(String, String, Store)>,
         /// Number of terminal GET snapshots which should still omit the
@@ -2657,6 +2658,9 @@ mod tests {
                 return std::future::pending().await;
             }
             let mut state = self.state.lock().unwrap();
+            if state.unreachable {
+                return Err(ProviderError::Transport { provider: "fake", message: "away".into() });
+            }
             let materialize = match state.recording_missing_gets.get_mut(id) {
                 Some(remaining) if *remaining != 0 => {
                     *remaining -= 1;

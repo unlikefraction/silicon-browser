@@ -10,6 +10,7 @@ use silicon_browser_shared::{Recording, RecordingStorage};
 
 use super::{ApiFailure, AppState, Scope, success, validated_terminal_provider_session};
 use crate::aws::{AwsError, Restore, Stored};
+use crate::providers::ProviderError;
 use crate::recordings::{RecordingStore, retry_after};
 use crate::store::{RecordingSourceClaim, StoreError};
 
@@ -18,6 +19,8 @@ const LEASE: TimeDelta = TimeDelta::minutes(20);
 const MAX_ATTEMPTS: u32 = 10;
 /// A little longer than the time between two looks at the archive.
 const ARCHIVE_CLAIM: Duration = Duration::from_secs(6 * 60);
+/// The next look after trouble which is not the recording's.
+const AFTER_TROUBLE: TimeDelta = TimeDelta::minutes(5);
 /// How many videos may be compressed at once.
 pub(super) const WORKERS: usize = 3;
 
@@ -26,6 +29,14 @@ enum Outcome {
     /// Nobody will ever get this video.
     Lost(&'static str),
     Later(String),
+    /// The way to storage or to the provider is broken. This says nothing about the recording.
+    Trouble(String),
+}
+
+impl From<AwsError> for Outcome {
+    fn from(error: AwsError) -> Self {
+        if error.is_ours() { Self::Trouble(error.to_string()) } else { Self::Later(error.to_string()) }
+    }
 }
 
 impl AppState {
@@ -58,6 +69,11 @@ impl AppState {
                 self.store.fail_recording_storage(&claim, reason, now).await?;
                 tracing::warn!(session_id, reason, "recording lost");
             }
+            // It waits as long as the provider still has the video: see `fail_expired_recordings`.
+            Outcome::Trouble(reason) => {
+                self.store.postpone_recording_storage(&claim, Utc::now() + AFTER_TROUBLE).await?;
+                tracing::error!(session_id, reason, "recordings cannot be stored at the moment");
+            }
             Outcome::Later(reason) if claim.attempt >= MAX_ATTEMPTS => {
                 self.store.fail_recording_storage(&claim, "recording_not_stored", now).await?;
                 tracing::error!(session_id, reason, attempts = claim.attempt, "gave up storing a recording");
@@ -75,7 +91,7 @@ impl AppState {
         match recordings.stored(&claim.session_id).await {
             Ok(Some(video)) => return Outcome::Stored(video),
             Ok(None) => {}
-            Err(error) => return Outcome::Later(error.to_string()),
+            Err(error) => return error.into(),
         }
         // The provider signs a new link each time. The one saved earlier has probably stopped working.
         let provider = self
@@ -91,7 +107,10 @@ impl AppState {
                 }
                 None => return Outcome::Later("the provider has no link yet".into()),
             },
-            Err(error) => return Outcome::Later(format!("provider: {}", super::provider_error_kind(&error))),
+            Err(error) => {
+                let reason = format!("provider: {}", super::provider_error_kind(&error));
+                return if is_provider_trouble(&error) { Outcome::Trouble(reason) } else { Outcome::Later(reason) };
+            }
         };
         match recordings.compress(&claim.session_id, &source).await {
             Ok(made) if made.compressed => tracing::info!(
@@ -106,13 +125,13 @@ impl AppState {
                 "recording stored as it came; the function's log says why"
             ),
             // The connection can break while the function finishes its work, so look before deciding.
-            Err(AwsError::Transport(_)) => {}
-            Err(error) => return Outcome::Later(error.to_string()),
+            Err(AwsError::Interrupted) => {}
+            Err(error) => return error.into(),
         }
         match recordings.stored(&claim.session_id).await {
             Ok(Some(video)) => Outcome::Stored(video),
             Ok(None) => Outcome::Later("the compressed video is missing".into()),
-            Err(error) => Outcome::Later(error.to_string()),
+            Err(error) => error.into(),
         }
     }
 
@@ -158,6 +177,15 @@ impl AppState {
             recordings.link(&mut recording, Utc::now()).await;
         }
         recording
+    }
+}
+
+/// The provider is away, or does not accept our key or our pace. Its other answers are about this recording.
+fn is_provider_trouble(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::Transport { .. } => true,
+        ProviderError::Http { status, .. } => matches!(status, 401 | 403 | 429 | 500..),
+        _ => false,
     }
 }
 

@@ -10,6 +10,10 @@ struct FakeAws {
     compressions: Vec<Value>,
     restores: Vec<String>,
     broken: bool,
+    /// Our rights are missing.
+    denied: bool,
+    /// The function cannot handle the video.
+    fails: bool,
 }
 
 /// A stand-in for S3 and Lambda, and a state which stores recordings in it.
@@ -20,8 +24,17 @@ async fn storing() -> (Fixture, Arc<StdMutex<FakeAws>>) {
         move |method: Method, uri: axum::http::Uri, headers: HeaderMap, body: axum::body::Bytes| async move {
             assert!(headers[AUTHORIZATION].to_str().unwrap().starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"));
             let mut aws = aws.lock().unwrap();
-            let key = uri.path().trim_start_matches('/').to_owned();
+            let path = uri.path().trim_start_matches('/');
+            // The bucket comes first on a stand-in.
+            let key = path.strip_prefix("videos/").unwrap_or(path).to_owned();
             let answer = Response::builder();
+            if aws.denied {
+                return answer.status(403).body(Body::from("<Error><Code>AccessDenied</Code></Error>")).unwrap();
+            }
+            if aws.fails && key.starts_with("2015-03-31/") {
+                let answer = answer.header("x-amz-function-error", "Unhandled");
+                return answer.body(Body::from(r#"{"errorType":"CompressionFailed"}"#)).unwrap();
+            }
             if aws.broken {
                 return answer.status(503).body(Body::from("<Error><Code>SlowDown</Code></Error>")).unwrap();
             }
@@ -104,7 +117,7 @@ async fn a_recording_is_compressed_stored_and_watched_with_a_fresh_link_each_tim
     assert_eq!((&recording["status"], &recording["storage"]), (&json!("available"), &json!("ready")));
     assert_eq!(recording["size_bytes"], 250_000);
     let link = recording["briefcase_link"].as_str().unwrap();
-    assert!(link.contains(&format!("/recordings/ready/{id}.mp4?")) && link.contains("X-Amz-Expires=3600"));
+    assert!(link.contains(&format!("/videos/recordings/ready/{id}.mp4?")) && link.contains("X-Amz-Expires=3600"));
     let (_, list) = read(&fixture, "GET", "/api/v1/recordings").await;
     assert!(list["data"][0]["briefcase_link"].is_string());
     // Requesting what can be watched already changes nothing.
@@ -204,4 +217,49 @@ async fn recordings_end_when_the_provider_or_the_archive_has_deleted_them() {
     fixture.state.refresh_stored_recordings_once(Utc::now()).await.unwrap();
     let recording = fixture.store.recording("browser", &owner(), &kept, &fixture.state.secrets).await.unwrap();
     assert_eq!((recording.status, recording.storage), (RecordingStatus::Trashed, None));
+}
+
+#[tokio::test]
+async fn trouble_on_our_side_never_costs_a_recording() {
+    let (fixture, aws) = storing().await;
+    let id = ended(&fixture, "patient").await;
+    let tries = async || -> i64 {
+        sqlx::query_scalar("SELECT attempts FROM outbox WHERE id = $1")
+            .bind(format!("recording.store:{id}"))
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap()
+    };
+    let mut now = Utc::now();
+    let mut later = || {
+        now += TimeDelta::hours(13);
+        now
+    };
+    let away = |fixture: &Fixture, away: bool| fixture.browser.state.lock().unwrap().unreachable = away;
+    for turn in 0..24 {
+        aws.lock().unwrap().denied = turn < 12;
+        away(&fixture, turn >= 12);
+        assert!(fixture.state.store_next_recording(later()).await.unwrap(), "it is still waiting after {turn}");
+        assert_eq!(tries().await, 0);
+    }
+    // What is wrong with the recording itself does count.
+    away(&fixture, false);
+    aws.lock().unwrap().fails = true;
+    for turn in 1..=9 {
+        assert!(fixture.state.store_next_recording(later()).await.unwrap());
+        assert_eq!(tries().await, turn);
+    }
+    aws.lock().unwrap().fails = false;
+    assert!(fixture.state.store_next_recording(later()).await.unwrap());
+    let recording = fixture.store.recording("browser", &owner(), &id, &fixture.state.secrets).await.unwrap();
+    assert_eq!(recording.storage, Some(RecordingStorage::Ready));
+
+    let hopeless = ended(&fixture, "hopeless").await;
+    aws.lock().unwrap().fails = true;
+    for _ in 0..10 {
+        assert!(fixture.state.store_next_recording(later()).await.unwrap());
+    }
+    assert!(!fixture.state.store_next_recording(later()).await.unwrap(), "ten tries are enough");
+    let recording = fixture.store.recording("browser", &owner(), &hopeless, &fixture.state.secrets).await.unwrap();
+    assert_eq!(recording.status, RecordingStatus::Failed);
 }
