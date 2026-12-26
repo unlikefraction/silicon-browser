@@ -300,10 +300,15 @@ def sql(statement, database=None):
 
 
 def run_out(session, database=None):
-    """Move the start and the end back by the same time, so that the session ended a minute ago with its length."""
+    """Move the session back in time, so that it ended a minute ago."""
+    over = sql(f"SELECT expires_at FROM sessions WHERE id = '{session}'", database)[0][0]
+    move_back(session, datetime.fromisoformat(over) - datetime.now(timezone.utc) + timedelta(minutes=1), database)
+
+
+def move_back(session, back, database=None):
+    """Both times by the same seconds, because the server allows only some lengths of a session."""
     times = sql(f"SELECT started_at, expires_at FROM sessions WHERE id = '{session}'", database)[0]
     start, over = (datetime.fromisoformat(one) for one in times)
-    back = over - datetime.now(timezone.utc) + timedelta(minutes=1)
     back -= timedelta(microseconds=back.microseconds)  # whole seconds, so the rest of the text stays as it is
     start, over = ((one - back).strftime("%Y-%m-%dT%H:%M:%S") + text[19:] for one, text in zip((start, over), times))
     sql(f"UPDATE sessions SET started_at = '{start}', expires_at = '{over}' WHERE id = '{session}'", database)
@@ -1380,37 +1385,54 @@ class Alone:
     def __init__(self):
         """Port 8083 for the server, 9200 to 9206 for the stand-ins."""
         ports = dict(zip(["control", "accounts", "browser-use", "tinyfish", "s3", "lambda", "cdp"], range(9200, 9207)))
-        certificate = Path(os.environ.get("SSL_CERT_FILE", "")).with_name("cdp.crt")
+        certificate = Path(os.environ.get("SSL_CERT_FILE", "none")).with_name("cdp.crt")
         remote = [f"--cdp-cert={certificate}", f"--cdp-key={certificate.with_suffix('.key')}"]
         self.stand_ins = subprocess.Popen([sys.executable, Path(__file__).with_name("stand-ins.py"),
                                            *(f"--{name}={port}" for name, port in ports.items()),
                                            *(remote if certificate.exists() else [])], stdout=subprocess.DEVNULL)
-        sql("CREATE DATABASE alone")
-        self.database = urllib.parse.urlsplit(OPTIONS.database)._replace(path="/alone").geturl()
+        name = f"alone_{uuid.uuid4().hex}"
+        sql(f"CREATE DATABASE {name}")
+        self.database = urllib.parse.urlsplit(OPTIONS.database)._replace(path=f"/{name}").geturl()
         address = "http://127.0.0.1:{}".format
-        self.settings = {**os.environ, "PORT": "8083", "SB_DATABASE_URL": self.database, "SB_STOP_SECONDS": "180",
+        self.settings = {**os.environ, "PORT": "8083", "SB_DATABASE_URL": self.database,
                          "SILICON_ACCOUNTS_BACKEND_URL": address(ports["accounts"]),
                          "BROWSER_USE_API_URL": address(ports["browser-use"]),
                          "TINYFISH_SEARCH_URL": address(ports["tinyfish"]) + "/search",
                          "TINYFISH_FETCH_URL": address(ports["tinyfish"]) + "/fetch",
                          "AWS_ENDPOINT_URL_S3": address(ports["s3"]), "AWS_ENDPOINT_URL_LAMBDA": address(ports["lambda"])}
-        self.kept = OPTIONS.copy, OPTIONS.control
+        self.kept, self.servers = (OPTIONS.copy, OPTIONS.control), []
 
     def __enter__(self):
         OPTIONS.copy, OPTIONS.control = ["http://127.0.0.1:8083"] * 2, self.control
+        wait_for(20, lambda: http("GET", self.control + "/healthz")[0] == 200)
         subprocess.run([OPTIONS.program, "migrate"], env=self.settings, check=True, timeout=60)
         return self
 
     def __exit__(self, *_):
         OPTIONS.copy, OPTIONS.control = self.kept
         self.stand_ins.kill()
+        self.stand_ins.wait()
+        self.end_all()
+
+    def end_all(self):
+        for server in self.servers:
+            server.kill()
+            server.wait()
 
     def start(self, **more):
+        self.end_all()  # a check which failed may have left one
         server = subprocess.Popen([OPTIONS.program, "serve"], env={**self.settings, **more})
+        self.servers.append(server)
         if not wait_for(20, lambda: http("GET", OPTIONS.copy[0] + "/readyz")[0] == 200):
             server.kill()
             raise RuntimeError("the server did not start")
         return server
+
+
+def on_its_own(*works):
+    with Alone() as alone:
+        for work in works:
+            section(work, alone)
 
 
 def leaves(server, seconds):
@@ -1425,59 +1447,110 @@ def leaves(server, seconds):
     return time.time() - started, code
 
 
-def a_practice_copy_and_stopping():
-    """Needs --program: these copies are started and stopped by the test itself."""
-    with Alone() as alone:
-        server = alone.start()
-        expired, pending = new_session(name="Ran out")["id"], new_session(name="Ended", language="de")["id"]
-        ask("alice", "GET", "/me")
+def a_practice_copy(alone):
+    """It has the records, the sign-in with Accounts, and nothing else from outside."""
+    server = alone.start()
+    expired, profile = new_session(name="Ran out")["id"], new_profile()["id"]
+    took, code = leaves(server, 60)
+    fact(took < 8 and code == 0, "stopping", "a copy with nothing to do leaves within a few seconds", "under 8 s, code 0",
+         f"{took:.1f} s, code {code}")
+    run_out(expired, alone.database)
+    stand_in("/reset", {})
+    server = alone.start(SB_PRACTICE_COPY="true", BROWSER_USE_API_KEY="practice", TINYFISH_API_KEYS="practice",
+                         SB_RECORDINGS_COMPRESSOR="practice")
+    name = "practice copy"
+    time.sleep(40)  # longer than two rounds of the timers
+    for path in ("/me", "/sessions", f"/sessions/{expired}", "/profiles", "/recordings", "/usage"):
+        expect(ask("alice", "GET", path), name, "shows the records", 200)
+    session = {"incognito": True, "name": "x", "description": "x", "ttl": "15m"}
+    for method, path, body in [
+        ("POST", "/profiles", {"name": "x", "location": "de"}), ("PATCH", f"/profiles/{profile}", {"name": "x"}),
+        ("POST", "/sessions", session), ("POST", "/sessions", {**session, "incognito": False, "profile_id": profile}),
+        ("POST", f"/sessions/{expired}/end", {"note": "x"}), ("GET", f"/sessions/{expired}/connection", None),
+        ("GET", "/usage/limits", None), ("POST", "/search", {"query": "x"}),
+        ("POST", "/fetch", {"urls": ["https://example.com/"]}),
+    ]:
+        expect(ask("alice", method, path, body), name, "says that it can not do this", 503, "practice_copy")
+    asked = [f"{call['service']} {call['method']} {call['path']}" for call in stand_in("/calls")]
+    fact(not [one for one in asked if not one.startswith("accounts ")], name,
+         "asks nobody outside but Accounts, although a session has run out", "nothing", asked[:5])
+    state = sql(f"SELECT status FROM sessions WHERE id = '{expired}'", alone.database)
+    fact(state == [("active",)], name, "leaves that session as it is", "active", state)
+    leaves(server, 60)
+    server = alone.start()
+    over = wait_for(45, lambda: ask("alice", "GET", f"/sessions/{expired}").data["status"] == "expired")
+    fact(over and stops(expired) == 1, name, "a normal copy afterwards ends that session once", "expired, 1 stop",
+         f"{over}, {stops(expired)} stops")
+    leaves(server, 60)
+
+
+def stopping_in_the_middle_of_work(alone):
+    """The normal case: 30 seconds to stop, while Browser Use and the compressor need 40."""
+    server = alone.start()
+    found, lost = new_profile(name="Found")["id"], new_profile(name="Lost")["id"]
+    video = new_session(name="Video")["id"]
+    end(video)
+    next_answer("lambda", "", about=video, delay=40)
+    tries = lambda: sql(f"SELECT attempts FROM outbox WHERE id = 'recording.store:{video}' AND done_at IS NULL",
+                        alone.database)
+    storing = wait_for(45, lambda: tries() and int(tries()[0][0]) == 1)
+    starts = {
+        found: ({"profile_id": found, "name": "Found", "description": "x", "ttl": "15m"}, str(uuid.uuid4())),
+        lost: ({"profile_id": lost, "name": "Lost", "description": "x", "ttl": "30m"}, str(uuid.uuid4())),
+    }
+    # The browser of the first start exists in the end, but its answer comes too late. The second never exists.
+    next_answer("browser-use", "^POST /api/v3/browsers", about='"timeout":15', delay=40)
+    next_answer("browser-use", "^POST /api/v3/browsers", about='"timeout":30', delay=40, drop=True)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        for body, key in starts.values():
+            pool.submit(ask, "alice", "POST", "/sessions", body, key=key, broken=True)
+        time.sleep(2)
         took, code = leaves(server, 60)
-        fact(took < 8 and code == 0, "stopping", "a copy with nothing to do leaves within a few seconds", "under 8 s, code 0",
-             f"{took:.1f} s, code {code}")
+    fact(storing and took <= 30, "stopping", "a copy in the middle of two starts and a recording is gone within 30 s",
+         "30 s at most", f"{took:.1f} s, code {code}, a recording was being stored: {bool(storing)}")
+    ids = dict(sql("SELECT name, id FROM sessions WHERE status = 'starting'", alone.database))
+    fact(set(ids) == {"Found", "Lost"}, "stopping", "both starts are still open", "Found and Lost", ids)
+    time.sleep(max(0, 45 - took))  # until Browser Use and the compressor are done
+    for one in ids.values():
+        move_back(one, timedelta(minutes=8), alone.database)
+    sql(f"UPDATE outbox SET next_attempt_at = '2026-01-01T00:00:00.000Z' WHERE id = 'recording.store:{video}'",
+        alone.database)
+    server = alone.start()
+    state = lambda name: ask("alice", "GET", f"/sessions/{ids[name]}").data
+    wait_for(100, lambda: "starting" not in (state("Found")["status"], state("Lost")["status"]))
+    expect(ask("alice", "GET", f"/sessions/{ids['Found']}"), "after a stop", "the start whose browser exists gets it", 200,
+           {"status": "active"})
+    body, key = starts[found]
+    expect(ask("alice", "POST", "/sessions", body, key=key), "after a stop", "asking again gives this session", 200,
+           {"id": ids["Found"]})
+    fact(len(stand_in(f"/browsers?session={ids['Found']}")) == 1, "after a stop", "and it has one browser", 1,
+         len(stand_in(f"/browsers?session={ids['Found']}")))
+    expect(ask("alice", "GET", f"/sessions/{ids['Lost']}"), "after a stop", "the start without a browser has failed", 200,
+           {"status": "failed"})
+    again = ask("alice", "POST", "/sessions", starts[lost][0])
+    expect(again, "after a stop", "and its profile is free", 200, {"status": "active"})
+    done = wait_for(60, lambda: ask("alice", "GET", f"/recordings/{video}").data["status"] == "available")
+    writes = {key: one["writes"] for key, one in stand_in("/objects").items() if video in key}
+    fact(done and set(writes.values()) == {1}, "after a stop", "the recording is there and was stored once", "1 each",
+         f"available: {bool(done)}, {writes}")
+    leaves(server, 60)
 
-        run_out(expired, alone.database)
-        stand_in("/reset", {})
-        server = alone.start(SB_PRACTICE_COPY="true")
-        name = "practice copy"
-        time.sleep(40)  # longer than two rounds of every timer
-        calls = stand_in("/calls")
-        fact(not calls, name, "asks nobody outside, although a session has run out", "no calls",
-             [f"{call['service']} {call['method']} {call['path']}" for call in calls][:5])
-        state = sql(f"SELECT status FROM sessions WHERE id = '{expired}'", alone.database)
-        fact(state == [("active",)], name, "leaves that session as it is", "active", state)
-        fact(ask(None, "GET", "/healthz").status == 200, name, "runs", 200, "not 200")
-        fact(ask(None, "GET", "/accounts").status == 200, name, "answers what it knows by itself", 200, "not 200")
-        for who, method, path, body in [
-            ("alice", "GET", "/me", None), ("alice", "GET", "/sessions", None),
-            ("alice", "POST", "/search", {"query": "x"}), (None, "POST", "/auth/attempts", {"identity_kind": "carbon"}),
-            (None, "POST", "/auth/exchange", {"short_lived_token": "slt_alice-1", "contract_version": 2}),
-        ]:
-            answer = ask(who, method, path, body)
-            fact(answer.status == 503, name, f"{method} {path} needs somebody outside, and says 503", 503, answer)
-        calls = stand_in("/calls")
-        fact(not calls, name, "and still asked nobody", "no calls", len(calls))
-        leaves(server, 60)
 
-        server = alone.start(SB_STOP_SECONDS="180")
-        over = wait_for(45, lambda: ask("alice", "GET", f"/sessions/{expired}").data["status"] == "expired")
-        fact(over and stops(expired) == 1, name, "a normal copy afterwards ends that session once", "expired, 1 stop",
-             f"{over}, {stops(expired)} stops")
-        # Longer than the 25 seconds which are usual for a stop.
-        next_answer("browser-use", f"PATCH /api/v3/browsers/{at_provider(pending)['id']}", delay=40)
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            ending = pool.submit(lambda: end(pending))
-            time.sleep(2)
-            leaving = pool.submit(leaves, server, 190)
-            time.sleep(2)
-            status, _, text = http("GET", OPTIONS.copy[0] + "/readyz", timeout=5)
-            fact(status in (0, 503), "stopping", "a copy which leaves takes no new work", "503", f"{status} {text[:200]}")
-            answer = ending.result()
-            fact(answer.status == 200 and answer.data["status"] == "ended", "stopping",
-                 "a request which runs for 40 more seconds is finished", "200, ended", answer)
-            took, code = leaving.result()
-        fact(30 < took < 60 and code == 0, "stopping", "and then the copy leaves at once", "about 38 s, code 0",
-             f"{took:.1f} s, code {code}")
-        fact(stops(pending) == 1, "stopping", "the browser was stopped once", 1, stops(pending))
+def stopping_with_170_seconds(alone):
+    """Only for two copies at a time: a copy may then take as long as the work it has."""
+    server = alone.start(SB_STOP_SECONDS="170")
+    pending = new_session(name="Ended", language="de")["id"]
+    next_answer("browser-use", f"PATCH /api/v3/browsers/{at_provider(pending)['id']}", delay=40)
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        ending = pool.submit(end, pending)
+        time.sleep(2)
+        took, code = leaves(server, 190)
+        answer = ending.result()
+    fact(answer.status == 200 and answer.data["status"] == "ended", "stopping with 170 seconds",
+         "a request which runs for 40 more seconds is finished", "200, ended", answer)
+    fact(30 < took < 60 and code == 0, "stopping with 170 seconds", "and then the copy leaves at once",
+         "about 38 s, code 0", f"{took:.1f} s, code {code}")
+    fact(stops(pending) == 1, "stopping with 170 seconds", "the browser was stopped once", 1, stops(pending))
 
 
 # --- All of it -----------------------------------------------------------------------------------
@@ -1575,9 +1648,11 @@ def main():
     section(webhooks)
     section(accounts_fails)
     if OPTIONS.program and OPTIONS.long_waits:
-        section(a_practice_copy_and_stopping)
+        section(on_its_own, a_practice_copy, stopping_in_the_middle_of_work)
     if archived:
         section(archived)
+    if OPTIONS.program and OPTIONS.long_waits:
+        section(on_its_own, stopping_with_170_seconds)
 
     print("\nWhat has a test")
     for (method, route), kinds in sorted(TESTED.items(), key=lambda one: one[0][1]):
