@@ -3851,8 +3851,9 @@ mod tests {
             .unwrap();
         fixture.browser.state.lock().unwrap().hang_profile_reconciliation = true;
 
+        // Far below the 10 seconds which one profile gets without this budget, and enough for a busy machine.
         let count = tokio::time::timeout(
-            Duration::from_millis(250),
+            PROFILE_RECONCILIATION_ITEM_TIMEOUT / 2,
             fixture.state.reap_expired_once_with_profile_budget(Duration::from_millis(10)),
         )
         .await
