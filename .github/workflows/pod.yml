@@ -46,7 +46,13 @@ jobs:
       - name: Point the tests at Postgres
         run: echo "SB_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres" >> "$GITHUB_ENV"
       - name: Tests
-        run: cargo test --locked -p silicon-browser-backend --all-targets --no-fail-fast
+        shell: bash
+        run: cargo test --locked -p silicon-browser-backend --all-targets --no-fail-fast 2>&1 | tee tests.txt
       - name: Lints
         if: success() || failure()
-        run: cargo clippy --locked -p silicon-browser-backend --all-targets -- -D warnings
+        shell: bash
+        run: cargo clippy --locked -p silicon-browser-backend --all-targets -- -D warnings 2>&1 | tee lints.txt
+      - name: What failed
+        if: failure()
+        run: |
+          cat tests.txt lints.txt 2>/dev/null | grep -E -A7 '^error|panicked at|^test .* FAILED' | head -c 1400 | python3 -c "import sys; print('::error::' + sys.stdin.read().replace('%', '%25').replace('\r', '').replace('\n', '%0A'))"
