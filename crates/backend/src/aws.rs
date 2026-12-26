@@ -137,12 +137,12 @@ fn source(region: &str, var: &impl Fn(&str) -> Option<String>) -> Result<Source,
     let address = match (var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"), var("AWS_CONTAINER_CREDENTIALS_FULL_URI")) {
         (Some(path), _) if path.starts_with('/') => format!("{CONTAINER}{path}"),
         (Some(_), _) => return Err("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with a slash".into()),
-        (None, Some(address)) => address,
+        (None, Some(address)) if Url::parse(&address).is_ok_and(|url| may_give_credentials(&url)) => address,
+        (None, Some(_)) => {
+            return Err("AWS_CONTAINER_CREDENTIALS_FULL_URI must be HTTPS, or an address on this machine".into());
+        }
         (None, None) => return Ok(Source::Machine),
     };
-    if !Url::parse(&address).is_ok_and(|url| may_give_credentials(&url)) {
-        return Err("AWS_CONTAINER_CREDENTIALS_FULL_URI must be HTTPS, or an address on this machine".into());
-    }
     let token = match (var("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"), var("AWS_CONTAINER_AUTHORIZATION_TOKEN")) {
         (Some(path), _) => ContainerToken::File(path.into()),
         (None, Some(token)) => ContainerToken::Value(token),
@@ -151,12 +151,12 @@ fn source(region: &str, var: &impl Fn(&str) -> Option<String>) -> Result<Source,
     Ok(Source::Container { address, token })
 }
 
-/// The two helpers of Amazon answer without TLS on addresses which only this machine can reach.
+/// Amazon's helper for pods answers without TLS, on two addresses which only this machine can reach.
 fn may_give_credentials(url: &Url) -> bool {
     is_https_or_loopback_http(url)
         || (url.scheme() == "http"
             && match url.host() {
-                Some(Host::Ipv4(address)) => matches!(address.octets(), [169, 254, 170, 2 | 23]),
+                Some(Host::Ipv4(address)) => address.octets() == [169, 254, 170, 23],
                 Some(Host::Ipv6(address)) => address.segments() == [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x23],
                 _ => false,
             })
@@ -860,6 +860,7 @@ mod tests {
             &[("AWS_WEB_IDENTITY_TOKEN_FILE", "/token")],
             &[("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://credentials.example/")],
             &[("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.169.254/")],
+            &[("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://169.254.170.2/")],
             &[("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "@credentials.example/")],
         ] {
             assert!(source(set).is_err(), "{set:?}");

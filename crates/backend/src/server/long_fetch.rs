@@ -78,7 +78,7 @@ async fn load(
     let mut budget = FetchResultBudget::default();
     let mut queued_ms = 0_u64;
     for (number, urls) in request.urls.chunks(FetchRequest::UPSTREAM_BATCH_SIZE).enumerate() {
-        // A copy which stops finishes the group it is loading. One which only waits for its turn is not loading.
+        // A copy which stops begins no new group. One which only waits for its turn has not begun.
         let give_up = async {
             state.stopped().await;
             while !has_begun() {
@@ -88,7 +88,12 @@ async fn load(
         let loaded = if has_begun() && state.is_stopping() {
             Ok(None)
         } else {
-            pool.fetch_group(&actor, &request, urls, give_up).await
+            tokio::select! {
+                biased;
+                // It has too little time left for the group it is loading. The others are kept.
+                () = state.out_of_time() => Ok(None),
+                loaded = pool.fetch_group(&actor, &request, urls, give_up) => loaded,
+            }
         };
         match loaded {
             Ok(Some(pages)) => {

@@ -1,7 +1,8 @@
 //! One stop at a time for each session, across all copies of the server.
 //!
 //! The claim is a pair of columns in the session's row, so nothing holds a database connection while
-//! the provider answers. The timer which stops expired sessions uses the same claim.
+//! the provider answers. The timer which stops expired sessions uses the same claim, and finishes the
+//! stops which nobody claims any more.
 
 use std::time::Duration;
 
@@ -58,8 +59,13 @@ impl AppState {
     }
 }
 
+/// A new claim and its end, for a stop which is recorded together with its session's change to `ending`.
+pub(super) fn new_claim(store: &Store) -> (String, DateTime<Utc>) {
+    (store.new_lease_id(), Utc::now() + LEASE)
+}
+
 impl StopGuard {
-    fn new(store: &Store, org_id: &str, session_id: &str, lease_id: String) -> Self {
+    pub(super) fn new(store: &Store, org_id: &str, session_id: &str, lease_id: String) -> Self {
         let renewing = {
             let (store, session_id, lease_id) = (store.clone(), session_id.to_owned(), lease_id.clone());
             tokio::spawn(async move {

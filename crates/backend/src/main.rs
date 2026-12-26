@@ -21,6 +21,8 @@ const USAGE: &str = "usage: silicon-browser-backend [serve] [--browser-url URL] 
 
 /// Requests still arrive for a moment after a copy is told to stop, until everybody knows.
 const STILL_ANSWERING: Duration = Duration::from_secs(3);
+/// Before the connections are closed, for long requests to send what they have.
+const LAST_ANSWERS: Duration = Duration::from_secs(2);
 /// The last part of `SB_STOP_SECONDS`, when nothing runs any more and claims are given back.
 const GIVING_BACK: Duration = Duration::from_secs(4);
 
@@ -96,7 +98,7 @@ async fn serve(args: &[String]) -> Result<(), String> {
 
     let deadline = Instant::now() + config.stop_within.saturating_sub(GIVING_BACK);
     tracing::info!("stopping");
-    let handing_over = tokio::time::timeout(STILL_ANSWERING, state.stop());
+    let handing_over = tokio::time::timeout(STILL_ANSWERING, state.stop(deadline - LAST_ANSWERS));
     let _ = tokio::join!(tokio::time::sleep(STILL_ANSWERING), handing_over);
     let _ = close.send(());
     let requests = timeout_at(deadline, &mut server).await.is_ok();
