@@ -94,6 +94,10 @@ pub enum IdentityError {
     Upstream { kind: UpstreamFailure, request_id: Option<String>, retry_after: Option<Duration> },
     #[error("Accounts contract violation during {operation}: {reason}")]
     Contract { operation: &'static str, reason: &'static str },
+    /// Accounts did not take this token: it refused the token itself, or was never asked about it. Every
+    /// other error can also come after Accounts took the token.
+    #[error("{0}")]
+    NotTaken(Box<IdentityError>),
 }
 #[async_trait]
 pub trait IdentityProvider: Send + Sync {
@@ -328,9 +332,13 @@ impl AccountsIdentityProvider {
     }
     async fn exchange(&self, fields: &[(&str, &str)]) -> Result<ExchangedAuth, IdentityError> {
         // First, because the answer is needed afterwards and what follows works only once.
-        self.published().await?;
+        self.published().await.map_err(not_taken)?;
         // Accounts burns codes and rotates refresh tokens. Never replay this request automatically.
-        let token: TokenResponse = self.post("v1/oauth/token", fields).await?;
+        let token: TokenResponse = self.post("v1/oauth/token", fields).await.map_err(|error| match error {
+            // Only this answer, `invalid_grant`, is about the token itself.
+            IdentityError::Unauthenticated => not_taken(error),
+            error => error,
+        })?;
         if token.token_type != "Bearer"
             || !(1..=1800).contains(&token.expires_in)
             || !jwt(&token.access_token)
@@ -366,7 +374,7 @@ impl IdentityProvider for AccountsIdentityProvider {
     }
     async fn exchange_authorization_code(&self, request: CodeExchangeRequest) -> Result<ExchangedAuth, IdentityError> {
         if !opaque(&request.code, "sac_") {
-            return Err(input("code", "expected an Accounts authorization code"));
+            return Err(not_taken(input("code", "expected an Accounts authorization code")));
         }
         self.exchange(&[
             ("grant_type", "authorization_code"),
@@ -433,14 +441,14 @@ impl IdentityProvider for AccountsIdentityProvider {
     }
     async fn exchange_short_lived_token(&self, request: ExchangeRequest) -> Result<ExchangedAuth, IdentityError> {
         if !opaque(&request.short_lived_token, "slt_") {
-            return Err(input("short_lived_token", "expected an Accounts slt_ token"));
+            return Err(not_taken(input("short_lived_token", "expected an Accounts slt_ token")));
         }
         self.exchange(&[("grant_type", "urn:silicon:params:oauth:grant-type:slt"), ("slt", &request.short_lived_token)])
             .await
     }
     async fn refresh(&self, request: RefreshRequest) -> Result<ExchangedAuth, IdentityError> {
         if !opaque(&request.refresh_token, "sar_") {
-            return Err(input("refresh_token", "expected an Accounts sar_ token"));
+            return Err(not_taken(input("refresh_token", "expected an Accounts sar_ token")));
         }
         let result = self.exchange(&[("grant_type", "refresh_token"), ("refresh_token", &request.refresh_token)]).await;
         if let Some(cache) = &self.cache {
@@ -486,6 +494,9 @@ fn contract(operation: &'static str, reason: &'static str) -> IdentityError {
 }
 fn upstream(kind: UpstreamFailure) -> IdentityError {
     IdentityError::Upstream { kind, request_id: None, retry_after: None }
+}
+fn not_taken(error: IdentityError) -> IdentityError {
+    IdentityError::NotTaken(Box::new(error))
 }
 fn opaque(value: &str, prefix: &str) -> bool {
     value
@@ -591,7 +602,7 @@ impl IdentityProvider for FakeIdentityProvider {
             .exchanges
             .get(&token_digest(&r.short_lived_token))
             .cloned()
-            .unwrap_or(Err(IdentityError::Unauthenticated))
+            .unwrap_or_else(|| Err(not_taken(IdentityError::Unauthenticated)))
     }
     async fn exchange_authorization_code(&self, r: CodeExchangeRequest) -> Result<ExchangedAuth, IdentityError> {
         self.state
@@ -600,7 +611,7 @@ impl IdentityProvider for FakeIdentityProvider {
             .exchanges
             .get(&token_digest(&r.code))
             .cloned()
-            .unwrap_or(Err(IdentityError::Unauthenticated))
+            .unwrap_or_else(|| Err(not_taken(IdentityError::Unauthenticated)))
     }
     async fn refresh(&self, r: RefreshRequest) -> Result<ExchangedAuth, IdentityError> {
         self.state
@@ -609,7 +620,7 @@ impl IdentityProvider for FakeIdentityProvider {
             .refreshes
             .get(&token_digest(&r.refresh_token))
             .cloned()
-            .unwrap_or(Err(IdentityError::Unauthenticated))
+            .unwrap_or_else(|| Err(not_taken(IdentityError::Unauthenticated)))
     }
 }
 fn token_digest(token: &str) -> [u8; 32] {
@@ -859,7 +870,8 @@ mod tests {
             .unwrap()
             .with_store(store);
         let request = RefreshRequest { refresh_token: "sar_first".into(), idempotency_key: "ignored".into() };
-        assert!(matches!(provider.refresh(request).await, Err(IdentityError::Contract { .. })));
+        let Err(IdentityError::NotTaken(error)) = provider.refresh(request).await else { panic!("the token was sent") };
+        assert!(matches!(*error, IdentityError::Contract { .. }));
         task.await.unwrap();
         assert_eq!(requests.recv().await.unwrap().target, "/.well-known/openid-configuration");
         assert!(requests.recv().await.is_none(), "the other Accounts never sees the refresh token");

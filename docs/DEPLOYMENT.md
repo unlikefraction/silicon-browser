@@ -123,6 +123,7 @@ ignored. A real server refuses to start with that word as a key.
 - Every minute: finishes or fails starts which were cut off more than 7 minutes ago.
 - Every 5 minutes: looks at recordings which come back from the archive, and marks those
   whose video has been deleted.
+- Every hour: forgets sign-in tokens which were sent to Accounts more than 901 days ago.
 - Every 4 seconds, while it keeps page languages: renews its claims on them.
 - Always: listens for messages from other copies, and keeps one connection to each browser
   whose pages need a language.

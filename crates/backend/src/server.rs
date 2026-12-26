@@ -916,14 +916,12 @@ async fn exchange_auth(
     let legacy = legacy_partition(input.legacy_partition.as_deref(), input.contract_version)?;
     let request = AuthExchangeRequest { short_lived_token: input.short_lived_token };
     request.validate().map_err(ApiFailure::validation)?;
-    login::claim_token(&state, "exchange", &request.short_lived_token).await?;
-    let exchanged = state
-        .identity
-        .exchange_short_lived_token(ExchangeRequest {
-            idempotency_key: Uuid::new_v4().to_string(),
-            short_lived_token: request.short_lived_token,
-        })
-        .await?;
+    let identity = state.identity.clone();
+    let exchanged = login::submit_token(&state, "exchange", request.short_lived_token, move |token| async move {
+        let idempotency_key = Uuid::new_v4().to_string();
+        identity.exchange_short_lived_token(ExchangeRequest { idempotency_key, short_lived_token: token }).await
+    })
+    .await?;
     let session = auth_session(&state, exchanged).await?;
     let mut response = success(legacy_auth_response(session, legacy)?).into_response();
     response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
@@ -937,14 +935,12 @@ async fn refresh_auth(
     let legacy = legacy_partition(input.legacy_partition.as_deref(), input.contract_version)?;
     let request = AuthRefreshRequest { refresh_token: input.refresh_token };
     request.validate().map_err(ApiFailure::validation)?;
-    login::claim_token(&state, "refresh", &request.refresh_token).await?;
-    let exchanged = state
-        .identity
-        .refresh(RefreshRequest {
-            idempotency_key: stable_idempotency("refresh", &request.refresh_token, WORKSPACE),
-            refresh_token: request.refresh_token,
-        })
-        .await?;
+    let identity = state.identity.clone();
+    let exchanged = login::submit_token(&state, "refresh", request.refresh_token, move |token| async move {
+        let idempotency_key = stable_idempotency("refresh", &token, WORKSPACE);
+        identity.refresh(RefreshRequest { idempotency_key, refresh_token: token }).await
+    })
+    .await?;
     let session = auth_session(&state, exchanged).await?;
     let mut response = success(legacy_auth_response(session, legacy)?).into_response();
     response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
@@ -2361,6 +2357,7 @@ impl IntoResponse for ApiFailure {
 impl From<IdentityError> for ApiFailure {
     fn from(error: IdentityError) -> Self {
         match error {
+            IdentityError::NotTaken(error) => Self::from(*error),
             IdentityError::Unauthenticated => Self::unauthenticated(),
             IdentityError::Forbidden => Self::forbidden("this account is not authorized for Browser"),
             IdentityError::CapabilityUnavailable(_) => Self::new(
@@ -2544,6 +2541,9 @@ pub fn spawn_ttl_reaper(state: AppState, interval: Duration) -> tokio::task::Joi
             repeat(&state, interval * 20, "recording archive", async |state| {
                 state.refresh_stored_recordings_once(Utc::now()).await.map(drop)
             }),
+            repeat(&state, interval * 240, "old sign-in tokens", async |state| {
+                state.forget_old_tokens_once(Utc::now()).await.map(drop)
+            }),
         );
     })
 }
@@ -2602,6 +2602,9 @@ mod tests {
     }
     mod practice {
         include!("server/practice_tests.rs");
+    }
+    mod sign_in {
+        include!("server/sign_in_tests.rs");
     }
     mod visibility {
         include!("server/visibility_tests.rs");
@@ -3363,10 +3366,14 @@ mod tests {
             serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
             "accounts_token_already_submitted"
         );
+        fixture.identity.fail_refresh(
+            "sar_uncertain",
+            IdentityError::Upstream { kind: UpstreamFailure::Transport, request_id: None, retry_after: None },
+        );
         let refresh = json!({"refresh_token":"sar_uncertain","org_id":"browser"});
         assert_eq!(
             request(&fixture.app, "POST", "/api/v1/auth/refresh", None, Some(refresh.clone())).await.0,
-            StatusCode::UNAUTHORIZED
+            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             request(&fixture.app, "POST", "/api/v1/auth/refresh", None, Some(refresh)).await.0,

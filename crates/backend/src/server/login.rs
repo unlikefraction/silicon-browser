@@ -35,24 +35,81 @@ fn no_store<T: Serialize>(value: T) -> Response {
     response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
     response
 }
-pub(super) async fn claim_token(state: &AppState, operation: &str, token: &str) -> Result<(), ApiFailure> {
-    let digest = hex::encode(Sha256::digest(token.as_bytes()));
-    let mut transaction = state.store.begin_write().await.map_err(storage_error)?;
-    sqlx::query("DELETE FROM accounts_token_operations WHERE submitted_at < $1")
-        .bind((Utc::now() - TimeDelta::days(901)).timestamp())
-        .execute(&mut *transaction)
-        .await
-        .map_err(storage_error)?;
-    let result = sqlx::query("INSERT INTO accounts_token_operations(token_digest,operation,submitted_at) SELECT $1,$2,$3 WHERE (SELECT COUNT(*) FROM accounts_token_operations) < 100000 ON CONFLICT DO NOTHING")
-        .bind(digest).bind(operation).bind(Utc::now().timestamp()).execute(&mut *transaction).await.map_err(storage_error)?;
-    transaction.commit().await.map_err(storage_error)?;
-    if result.rows_affected() == 0 {
-        return Err(ApiFailure::conflict(
-            "accounts_token_already_submitted",
-            "This credential was already submitted. Sign in again after an interrupted exchange; replaying it can revoke your sign-in.",
-        ));
-    }
+/// How long a token which Accounts took keeps its place. A refresh token works for 900 days.
+const TOKEN_KEPT: TimeDelta = TimeDelta::days(901);
+/// The search for old tokens runs every hour.
+const OLD_TOKENS_CLAIM: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Send a token to Accounts. It takes each one only once, and a second time can end the person's sign-in.
+/// So a token gets a place in the database before it is sent, and only one of all requests to all copies gets
+/// it. The place stays when Accounts took the token, and when nobody knows because the answer got lost. When
+/// Accounts did not take it, the place is free again.
+pub(super) async fn submit_token<Sending>(
+    state: &AppState,
+    operation: &'static str,
+    token: String,
+    send: impl FnOnce(String) -> Sending + Send + 'static,
+) -> Result<ExchangedAuth, ApiFailure>
+where
+    Sending: Future<Output = Result<ExchangedAuth, IdentityError>> + Send + 'static,
+{
+    let store = state.store.clone();
+    // A task of its own, so that it comes to its end even if the caller hangs up.
+    let submitted = tokio::spawn(async move {
+        let digest = hex::encode(Sha256::digest(token.as_bytes()));
+        if !take_place(&store, &digest, operation).await.map_err(storage_error)? {
+            return Err(ApiFailure::conflict(
+                "accounts_token_already_submitted",
+                "This credential was already submitted. Sign in again after an interrupted exchange; replaying it can revoke your sign-in.",
+            ));
+        }
+        let answer = send(token).await;
+        if let Err(IdentityError::NotTaken(_)) = &answer
+            && let Err(error) = free_place(&store, &digest).await
+        {
+            tracing::warn!(%error, "could not free the place of a token which Accounts did not take");
+        }
+        answer.map_err(ApiFailure::from)
+    });
+    submitted.await.unwrap_or_else(|_| {
+        Err(ApiFailure::new(StatusCode::INTERNAL_SERVER_ERROR, "login_unavailable", "the sign-in was cut off"))
+    })
+}
+
+// Each of these is one statement about rows which no other change looks at, so none stands in the writers' line.
+
+/// False when the token has its place already. The key of the table decides, also between two copies.
+async fn take_place(store: &Store, digest: &str, operation: &str) -> Result<bool, sqlx::Error> {
+    let taken = sqlx::query(
+        "INSERT INTO accounts_token_operations (token_digest, operation, submitted_at) VALUES ($1, $2, $3) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(digest)
+    .bind(operation)
+    .bind(Utc::now().timestamp())
+    .execute(store.pool())
+    .await?;
+    Ok(taken.rows_affected() == 1)
+}
+async fn free_place(store: &Store, digest: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM accounts_token_operations WHERE token_digest = $1")
+        .bind(digest)
+        .execute(store.pool())
+        .await?;
     Ok(())
+}
+impl AppState {
+    /// Forget tokens which are too old to work. It reads the whole table, so one copy does it for all.
+    pub(super) async fn forget_old_tokens_once(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
+        if !self.store.claim_work("old sign-in tokens", OLD_TOKENS_CLAIM).await? {
+            return Ok(0);
+        }
+        let forgotten = sqlx::query("DELETE FROM accounts_token_operations WHERE submitted_at < $1")
+            .bind((now - TOKEN_KEPT).timestamp())
+            .execute(self.store.pool())
+            .await?;
+        Ok(forgotten.rows_affected())
+    }
 }
 pub(super) async fn begin(
     State(state): State<AppState>,
@@ -111,12 +168,12 @@ pub(super) async fn exchange(
     let row: Option<(String,String)> = sqlx::query_as("UPDATE accounts_login_attempts SET claimed_at=$1 WHERE id=$2 AND state_hash=$3 AND expires_at>$4 AND claimed_at IS NULL RETURNING code_verifier_enc,redirect_uri")
         .bind(Utc::now().timestamp()).bind(id.to_string()).bind(hex::encode(Sha256::digest(input.state.as_bytes()))).bind(Utc::now().timestamp()).fetch_optional(state.store.pool()).await.map_err(storage_error)?;
     let (sealed, redirect_uri) = row.ok_or_else(ApiFailure::unauthenticated)?;
-    claim_token(&state, "authorization_code", &input.code).await?;
     let code_verifier = state.secrets.open_for(&format!("accounts-login:{id}"), &sealed).map_err(secret_error)?;
-    let exchanged = state
-        .identity
-        .exchange_authorization_code(CodeExchangeRequest { code: input.code, redirect_uri, code_verifier })
-        .await?;
+    let identity = state.identity.clone();
+    let exchanged = submit_token(&state, "authorization_code", input.code, move |code| async move {
+        identity.exchange_authorization_code(CodeExchangeRequest { code, redirect_uri, code_verifier }).await
+    })
+    .await?;
     if exchanged.identity.kind != IdentityKind::Carbon {
         return Err(ApiFailure::forbidden("hosted sign-in returned a different account kind"));
     }

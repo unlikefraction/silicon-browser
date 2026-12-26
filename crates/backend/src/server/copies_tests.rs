@@ -42,7 +42,7 @@ fn incognito(name: &str) -> SessionCreate {
     SessionCreate::incognito(name, "two copies", silicon_browser_shared::SessionTtl::Minutes15)
 }
 
-async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+pub(super) async fn wait_until(what: &str, mut done: impl AsyncFnMut() -> bool) {
     let started = tokio::time::Instant::now();
     while !done().await {
         assert!(started.elapsed() < Duration::from_secs(20), "{what} did not happen");
