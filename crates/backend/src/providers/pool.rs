@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sha2::{Digest as _, Sha256};
 use silicon_browser_shared::Validate;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
@@ -11,6 +12,8 @@ use super::error::{ProviderError, ProviderResult};
 use super::search::{
     FetchRequest, FetchResponse, FetchResultBudget, SearchProvider, SearchRequest, SearchResponse, TinyFish,
 };
+
+use crate::store::{QuotaTurn, Store, StoreError};
 
 const PROVIDER: &str = "tinyfish";
 pub const TINYFISH_SEARCH_REQUESTS_PER_MINUTE: usize = 30;
@@ -23,6 +26,7 @@ const MAX_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_RATE_LIMIT_RETRIES: usize = 7;
 const MAX_RATE_LIMIT_ELAPSED: Duration = Duration::from_secs(120);
 const MAX_FETCH_URLS: usize = 1_000;
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
 /// A pool of provider credentials with sliding-window quotas and per-actor round-robin queues.
 ///
@@ -45,7 +49,16 @@ impl std::fmt::Debug for FairSearchPool {
 
 impl FairSearchPool {
     /// Construct a pool inside a Tokio runtime. Each entry must own a distinct provider key.
+    /// It counts only its own requests.
     pub fn new(providers: Vec<Arc<dyn SearchProvider>>) -> ProviderResult<Self> {
+        Self::counting(providers, None)
+    }
+
+    /// With a store and the digest of each key, the requests of all copies of the server count together.
+    fn counting(
+        providers: Vec<Arc<dyn SearchProvider>>,
+        together: Option<(Store, Arc<[String]>)>,
+    ) -> ProviderResult<Self> {
         if providers.is_empty() {
             return Err(ProviderError::InvalidInput("search provider pool requires at least one key".into()));
         }
@@ -53,30 +66,47 @@ impl FairSearchPool {
             ProviderError::InvalidInput("search provider pool must be constructed inside a Tokio runtime".into())
         })?;
         let provider_count = providers.len();
+        let quota = |kind: &'static str, max_units: usize| {
+            let count = match &together {
+                None => Count::Here(SlidingQuota::new(provider_count, max_units, QUOTA_WINDOW)),
+                Some((store, keys)) => {
+                    Count::Together(SharedQuota { store: store.clone(), kind, keys: keys.clone(), max_units })
+                }
+            };
+            FairQuota::spawn(count, max_units, &handle)
+        };
         Ok(Self {
             providers: providers.into(),
-            search_quota: FairQuota::spawn(provider_count, TINYFISH_SEARCH_REQUESTS_PER_MINUTE, QUOTA_WINDOW, &handle),
-            fetch_quota: FairQuota::spawn(provider_count, TINYFISH_FETCH_URLS_PER_MINUTE, QUOTA_WINDOW, &handle),
+            search_quota: quota("search", TINYFISH_SEARCH_REQUESTS_PER_MINUTE),
+            fetch_quota: quota("fetch", TINYFISH_FETCH_URLS_PER_MINUTE),
         })
     }
 
     /// Convenience constructor which keeps one TinyFish adapter (and quota bucket) per key.
-    pub fn from_tinyfish_api_keys<I, S>(api_keys: I, search_url: &str, fetch_url: &str) -> ProviderResult<Self>
+    /// With a store, it stays within the limits together with all other copies of the server.
+    pub fn from_tinyfish_api_keys<I, S>(
+        api_keys: I,
+        search_url: &str,
+        fetch_url: &str,
+        store: Option<&Store>,
+    ) -> ProviderResult<Self>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
         let mut distinct_keys = BTreeSet::new();
         let mut providers = Vec::new();
+        let mut digests = Vec::new();
         for key in api_keys {
             if !distinct_keys.insert(key.as_ref().to_owned()) {
                 return Err(ProviderError::InvalidInput(
                     "TinyFish API keys must be distinct so quota buckets cannot double-count one credential".into(),
                 ));
             }
+            digests.push(key_digest(key.as_ref()));
             providers.push(Arc::new(TinyFish::with_endpoints(key, search_url, fetch_url)?) as Arc<dyn SearchProvider>);
         }
-        Self::new(providers)
+        Self::counting(providers, store.map(|store| (store.clone(), digests.into())))
     }
 
     pub async fn search_for(&self, actor: &str, request: SearchRequest) -> ProviderResult<SearchResponse> {
@@ -174,6 +204,11 @@ impl FairSearchPool {
     }
 }
 
+/// Names a key in the shared count without giving it away.
+fn key_digest(key: &str) -> String {
+    hex::encode(Sha256::digest(format!("silicon-browser:tinyfish:{key}")))
+}
+
 fn rate_limited(error: &ProviderError) -> Option<Duration> {
     match error {
         ProviderError::Http { status: 429, retry_after, .. } => Some(
@@ -258,9 +293,9 @@ struct FairQuota {
 }
 
 impl FairQuota {
-    fn spawn(provider_count: usize, max_units: usize, window: Duration, handle: &tokio::runtime::Handle) -> Self {
+    fn spawn(count: Count, max_units: usize, handle: &tokio::runtime::Handle) -> Self {
         let (sender, receiver) = mpsc::channel(FAIR_SEARCH_QUEUE_CAPACITY);
-        handle.spawn(run_quota_scheduler(receiver, provider_count, max_units, window));
+        handle.spawn(run_quota_scheduler(receiver, count));
         Self { sender, queue_slots: Arc::new(Semaphore::new(FAIR_SEARCH_QUEUE_CAPACITY)), max_units }
     }
 
@@ -466,28 +501,98 @@ impl SlidingQuota {
     }
 }
 
-async fn run_quota_scheduler(
-    mut receiver: mpsc::Receiver<QuotaMessage>,
-    provider_count: usize,
+/// Where requests are counted: in this copy, or in the database for all copies together.
+enum Count {
+    Here(SlidingQuota),
+    Together(SharedQuota),
+}
+
+struct SharedQuota {
+    store: Store,
+    kind: &'static str,
+    /// Digests, in the order of the providers.
+    keys: Arc<[String]>,
     max_units: usize,
-    window: Duration,
-) {
-    let mut quota = SlidingQuota::new(provider_count, max_units, window);
+}
+
+enum Turn {
+    Granted { provider: usize, reservation: u64 },
+    Wait(Duration),
+}
+
+impl Count {
+    async fn take(&mut self, units: usize, now: Instant) -> Result<Turn, StoreError> {
+        match self {
+            Self::Here(quota) => Ok(match quota.take(units, now) {
+                Some((provider, reservation)) => Turn::Granted { provider, reservation },
+                None => Turn::Wait(quota.wait_for(units, now)),
+            }),
+            Self::Together(quota) => {
+                let turn =
+                    quota.store.take_quota(quota.kind, &quota.keys, units, quota.max_units, QUOTA_WINDOW).await?;
+                Ok(match turn {
+                    QuotaTurn::Granted { key, charge } => {
+                        Turn::Granted { provider: key, reservation: charge.unsigned_abs() }
+                    }
+                    // Another copy may give units back, and nobody says so.
+                    QuotaTurn::Wait(delay) => Turn::Wait(delay.min(LOOK_AGAIN)),
+                })
+            }
+        }
+    }
+
+    async fn refund(&mut self, provider: usize, reservation: u64, units: usize) {
+        match self {
+            Self::Here(quota) => quota.refund(provider, reservation, units),
+            Self::Together(quota) => {
+                let charge = i64::try_from(reservation).unwrap_or_default();
+                if let Err(error) = quota.store.refund_quota(charge, units).await {
+                    tracing::warn!(%error, "could not give search quota back; it is free again within a minute");
+                }
+            }
+        }
+    }
+
+    async fn reject(&mut self, provider: usize, reservation: u64, units: usize, retry_after: Duration) {
+        match self {
+            Self::Here(quota) => quota.reject(provider, reservation, units, retry_after, Instant::now()),
+            Self::Together(quota) => {
+                let charge = i64::try_from(reservation).unwrap_or_default();
+                let key = &quota.keys[provider];
+                if let Err(error) = quota.store.block_quota(quota.kind, key, charge, retry_after).await {
+                    tracing::warn!(%error, "could not tell the other copies to leave a search key alone");
+                }
+            }
+        }
+    }
+}
+
+async fn run_quota_scheduler(mut receiver: mpsc::Receiver<QuotaMessage>, mut quota: Count) {
     let mut by_actor: BTreeMap<String, VecDeque<QuotaRequest>> = BTreeMap::new();
     let mut actor_order = VecDeque::new();
     let mut input_open = true;
 
     loop {
         while let Ok(message) = receiver.try_recv() {
-            apply_message(message, &mut quota, &mut by_actor, &mut actor_order);
+            apply_message(message, &mut quota, &mut by_actor, &mut actor_order).await;
         }
         discard_cancelled(&mut by_actor, &mut actor_order);
 
         let mut delay = None;
         if let Some(actor) = actor_order.front() {
-            let request = &by_actor[actor].front().expect("scheduled actor has a request");
+            let units = by_actor[actor].front().expect("scheduled actor has a request").units;
             let now = Instant::now();
-            if let Some((provider, reservation)) = quota.take(request.units, now) {
+            let turn = match quota.take(units, now).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    // Every waiting caller gets an error now instead of a long wait for the same one.
+                    tracing::error!(%error, "could not count search requests");
+                    by_actor.clear();
+                    actor_order.clear();
+                    continue;
+                }
+            };
+            if let Turn::Granted { provider, reservation } = turn {
                 let actor = actor_order.pop_front().expect("front actor exists");
                 let queue = by_actor.get_mut(&actor).expect("scheduled actor has a queue");
                 let request = queue.pop_front().expect("scheduled actor has a request");
@@ -504,23 +609,25 @@ async fn run_quota_scheduler(
                 };
                 if request.reply.send(permit).is_err() {
                     // The HTTP request was cancelled between the queue sweep and grant.
-                    quota.refund(provider, reservation, request.units);
+                    quota.refund(provider, reservation, units).await;
                 }
                 continue;
             }
-            delay = Some(quota.wait_for(request.units, now));
+            if let Turn::Wait(wait) = turn {
+                delay = Some(wait);
+            }
         }
 
         match (actor_order.is_empty(), input_open, delay) {
             (true, false, _) => return,
             (true, true, _) => match receiver.recv().await {
-                Some(message) => apply_message(message, &mut quota, &mut by_actor, &mut actor_order),
+                Some(message) => apply_message(message, &mut quota, &mut by_actor, &mut actor_order).await,
                 None => input_open = false,
             },
             (false, true, Some(delay)) => {
                 tokio::select! {
                     request = receiver.recv() => match request {
-                        Some(message) => apply_message(message, &mut quota, &mut by_actor, &mut actor_order),
+                        Some(message) => apply_message(message, &mut quota, &mut by_actor, &mut actor_order).await,
                         None => input_open = false,
                     },
                     () = tokio::time::sleep(delay) => {}
@@ -534,19 +641,19 @@ async fn run_quota_scheduler(
     }
 }
 
-fn apply_message(
+async fn apply_message(
     message: QuotaMessage,
-    quota: &mut SlidingQuota,
+    quota: &mut Count,
     by_actor: &mut BTreeMap<String, VecDeque<QuotaRequest>>,
     actor_order: &mut VecDeque<String>,
 ) {
     match message {
         QuotaMessage::Acquire(request) => enqueue_request(request, by_actor, actor_order),
         QuotaMessage::Control(QuotaControl::Refund { provider, reservation, units }) => {
-            quota.refund(provider, reservation, units);
+            quota.refund(provider, reservation, units).await;
         }
         QuotaMessage::Control(QuotaControl::Reject { provider, reservation, units, retry_after }) => {
-            quota.reject(provider, reservation, units, retry_after, Instant::now());
+            quota.reject(provider, reservation, units, retry_after).await;
         }
     }
 }
@@ -619,6 +726,15 @@ mod tests {
         }
     }
 
+    fn spawn_here(
+        provider_count: usize,
+        max_units: usize,
+        window: Duration,
+        handle: &tokio::runtime::Handle,
+    ) -> FairQuota {
+        FairQuota::spawn(Count::Here(SlidingQuota::new(provider_count, max_units, window)), max_units, handle)
+    }
+
     fn search_request() -> SearchRequest {
         SearchRequest {
             query: "browser automation".into(),
@@ -669,8 +785,9 @@ mod tests {
     #[tokio::test]
     async fn duplicate_tinyfish_keys_are_rejected_without_disclosing_the_key() {
         let secret = "duplicate-secret-key";
-        let error = FairSearchPool::from_tinyfish_api_keys([secret, secret], TINYFISH_SEARCH_URL, TINYFISH_FETCH_URL)
-            .unwrap_err();
+        let error =
+            FairSearchPool::from_tinyfish_api_keys([secret, secret], TINYFISH_SEARCH_URL, TINYFISH_FETCH_URL, None)
+                .unwrap_err();
         assert!(matches!(error, ProviderError::InvalidInput(_)));
         assert!(error.to_string().contains("distinct"));
         assert!(!error.to_string().contains(secret));
@@ -730,7 +847,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_group_quota_waits_and_rotates_actors_fairly() {
         let handle = tokio::runtime::Handle::current();
-        let quota = FairQuota::spawn(1, 1, QUOTA_WINDOW, &handle);
+        let quota = spawn_here(1, 1, QUOTA_WINDOW, &handle);
         assert_eq!(quota.acquire("warmup", 1).await.unwrap().queued_ms(), 0);
 
         let (completed, mut completions) = mpsc::unbounded_channel();
@@ -761,7 +878,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_group_quota_distributes_initial_capacity_across_keys() {
         let handle = tokio::runtime::Handle::current();
-        let quota = FairQuota::spawn(2, 1, QUOTA_WINDOW, &handle);
+        let quota = spawn_here(2, 1, QUOTA_WINDOW, &handle);
         let first = quota.acquire("alpha", 1).await.unwrap();
         let second = quota.acquire("beta", 1).await.unwrap();
         assert_eq!((first.provider, second.provider), (0, 1));
@@ -779,7 +896,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_group_quota_refunds_exact_reservation_and_rate_limit_fails_over() {
         let handle = tokio::runtime::Handle::current();
-        let quota = FairQuota::spawn(2, 1, QUOTA_WINDOW, &handle);
+        let quota = spawn_here(2, 1, QUOTA_WINDOW, &handle);
         let first = quota.acquire("alpha", 1).await.unwrap();
         assert_eq!(first.provider, 0);
         quota.reject(first, Duration::from_secs(30)).await.unwrap();
@@ -807,8 +924,8 @@ mod tests {
         });
         let pool = Arc::new(FairSearchPool {
             providers: vec![provider as Arc<dyn SearchProvider>].into(),
-            search_quota: FairQuota::spawn(1, 1, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
-            fetch_quota: FairQuota::spawn(1, 1, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
+            search_quota: spawn_here(1, 1, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
+            fetch_quota: spawn_here(1, 1, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
         });
         let pending = tokio::spawn({
             let pool = Arc::clone(&pool);
@@ -850,8 +967,8 @@ mod tests {
         });
         let pool = FairSearchPool {
             providers: vec![provider as Arc<dyn SearchProvider>].into(),
-            search_quota: FairQuota::spawn(1, 1, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
-            fetch_quota: FairQuota::spawn(1, 1, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
+            search_quota: spawn_here(1, 1, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
+            fetch_quota: spawn_here(1, 1, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
         };
         assert_eq!(pool.fetch_for("alpha", fetch_request(url)).await.unwrap().items[0].status, FetchStatus::Error);
         let second = pool.fetch_for("beta", fetch_request(url)).await.unwrap();
@@ -884,8 +1001,8 @@ mod tests {
         });
         let pool = FairSearchPool {
             providers: vec![provider as Arc<dyn SearchProvider>].into(),
-            search_quota: FairQuota::spawn(1, 30, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
-            fetch_quota: FairQuota::spawn(1, 150, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
+            search_quota: spawn_here(1, 30, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
+            fetch_quota: spawn_here(1, 150, QUOTA_WINDOW, &tokio::runtime::Handle::current()),
         };
         let error = pool
             .fetch_for(
@@ -919,5 +1036,80 @@ mod tests {
         let error = quota.acquire("beta", 1).await.unwrap_err();
         assert!(matches!(error, ProviderError::Overloaded { capacity: FAIR_SEARCH_QUEUE_CAPACITY, .. }));
         first.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn copies_of_the_server_stay_within_one_limit_together() {
+        let one = Store::for_test().await;
+        let two = one.second_copy().await;
+        let keys = [key_digest("first"), key_digest("second")];
+        let mut asking = tokio::task::JoinSet::new();
+        for number in 0..80 {
+            let (store, keys) = (if number % 2 == 0 { one.clone() } else { two.clone() }, keys.clone());
+            asking.spawn(async move { store.take_quota("search", &keys, 1, 30, QUOTA_WINDOW).await.unwrap() });
+        }
+        let turns = asking.join_all().await;
+        let granted = |key: usize| {
+            turns
+                .iter()
+                .filter(|turn| matches!(turn, QuotaTurn::Granted { key: granted, .. } if *granted == key))
+                .count()
+        };
+        assert_eq!((granted(0), granted(1)), (30, 30));
+        let QuotaTurn::Wait(delay) = two.take_quota("search", &keys, 1, 30, QUOTA_WINDOW).await.unwrap() else {
+            panic!("the limit is reached for every copy")
+        };
+        assert!(delay > Duration::from_secs(50) && delay <= QUOTA_WINDOW, "{delay:?}");
+
+        // Fetches have a limit of their own, and what one copy gives back the other may use.
+        let QuotaTurn::Granted { charge, .. } =
+            one.take_quota("fetch", &keys[..1], 10, 10, QUOTA_WINDOW).await.unwrap()
+        else {
+            panic!("nothing was fetched yet")
+        };
+        assert!(matches!(two.take_quota("fetch", &keys[..1], 4, 10, QUOTA_WINDOW).await.unwrap(), QuotaTurn::Wait(_)));
+        one.refund_quota(charge, 4).await.unwrap();
+        let QuotaTurn::Granted { charge, .. } = two.take_quota("fetch", &keys[..1], 4, 10, QUOTA_WINDOW).await.unwrap()
+        else {
+            panic!("four units were given back")
+        };
+        // A key which the provider refused is left alone by every copy.
+        two.block_quota("fetch", &keys[0], charge, Duration::from_secs(30)).await.unwrap();
+        let QuotaTurn::Wait(delay) = one.take_quota("fetch", &keys[..1], 1, 10, QUOTA_WINDOW).await.unwrap() else {
+            panic!("the key is blocked")
+        };
+        assert!(delay > Duration::from_secs(25) && delay <= Duration::from_secs(30), "{delay:?}");
+        let kept: Vec<String> = sqlx::query_scalar(
+            "SELECT key_digest FROM provider_quota_charges UNION SELECT key_digest FROM provider_quota_blocks",
+        )
+        .fetch_all(one.pool())
+        .await
+        .unwrap();
+        assert!(kept.iter().all(|digest| digest.len() == 64 && !digest.contains("first")));
+    }
+
+    #[tokio::test]
+    async fn a_full_limit_in_one_copy_makes_the_other_wait() {
+        let store = Store::for_test().await;
+        let keys: Arc<[String]> = Arc::from([key_digest("only")]);
+        let answers = |count: usize| -> Arc<dyn SearchProvider> {
+            let answer = || Ok(SearchResponse { results: vec![], page: 0, queued_ms: 0 });
+            Arc::new(ScriptedProvider {
+                search: Mutex::new((0..count).map(|_| answer()).collect()),
+                fetch: Mutex::default(),
+            })
+        };
+        let one = FairSearchPool::counting(vec![answers(30)], Some((store.clone(), keys.clone()))).unwrap();
+        let two = FairSearchPool::counting(vec![answers(1)], Some((store.second_copy().await, keys))).unwrap();
+        for _ in 0..TINYFISH_SEARCH_REQUESTS_PER_MINUTE {
+            one.search_for("alpha", search_request()).await.unwrap();
+        }
+        let waiting = tokio::time::timeout(Duration::from_millis(500), two.search_for("beta", search_request())).await;
+        assert!(waiting.is_err(), "the minute is used up");
+        sqlx::query("UPDATE provider_quota_charges SET charged_at = charged_at - INTERVAL '1 minute'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        two.search_for("beta", search_request()).await.unwrap();
     }
 }

@@ -38,7 +38,7 @@ impl Store {
         &self.copy_id
     }
 
-    pub(super) fn new_lease_id(&self) -> String {
+    pub(crate) fn new_lease_id(&self) -> String {
         format!("{}:{}", self.copy_id, Uuid::now_v7())
     }
 
@@ -133,13 +133,11 @@ impl Store {
         Ok(result.rows_affected() == 1)
     }
 
-    pub async fn release_work(&self, name: &str) -> StoreResult<()> {
-        sqlx::query("DELETE FROM work_leases WHERE name = $1 AND holder = $2")
-            .bind(name)
-            .bind(&*self.copy_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    /// This copy is going away, so another one may do its timed work.
+    pub async fn release_work(&self) -> StoreResult<u64> {
+        let result =
+            sqlx::query("DELETE FROM work_leases WHERE holder = $1").bind(&*self.copy_id).execute(&self.pool).await?;
+        Ok(result.rows_affected())
     }
 
     // Page languages
@@ -249,7 +247,7 @@ impl Store {
     }
 
     /// Give up everything this copy keeps and tell the others, so one of them takes over at once.
-    pub(crate) async fn release_languages(&self) -> StoreResult<u64> {
+    pub async fn release_languages(&self) -> StoreResult<u64> {
         let mut transaction = self.pool.begin().await?;
         let released = sqlx::query(
             "UPDATE language_keepers SET lease_until = clock_timestamp(), ready_at = NULL WHERE holder = $1",

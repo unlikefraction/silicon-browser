@@ -7,6 +7,7 @@ use silicon_browser_backend::auth::AccountsIdentityProvider;
 use silicon_browser_backend::auth_cache::AuthorizationCache;
 use silicon_browser_backend::aws::Aws;
 use silicon_browser_backend::config::{Config, address_flags, database_url};
+use silicon_browser_backend::copies::{Message, listen};
 use silicon_browser_backend::crypto::SecretBox;
 use silicon_browser_backend::language::LanguageKeepers;
 use silicon_browser_backend::providers::{BrowserUseV3, FairSearchPool};
@@ -95,8 +96,8 @@ async fn serve(args: &[String]) -> Result<(), String> {
 
     let deadline = Instant::now() + config.stop_within.saturating_sub(GIVING_BACK);
     tracing::info!("stopping");
-    state.stop();
-    tokio::time::sleep(STILL_ANSWERING).await;
+    let handing_over = tokio::time::timeout(STILL_ANSWERING, state.stop());
+    let _ = tokio::join!(tokio::time::sleep(STILL_ANSWERING), handing_over);
     let _ = close.send(());
     let requests = timeout_at(deadline, &mut server).await.is_ok();
     let work = timeout_at(deadline, &mut timers).await.is_ok();
@@ -127,7 +128,7 @@ async fn prepare(config: &Config) -> Result<(AppState, Router), String> {
     )
     .await
     .map_err(|error| error.to_string())?
-    .with_authorization_cache(cache)
+    .with_authorization_cache(cache.clone())
     .with_store(store.clone());
     let browser = BrowserUseV3::with_base_url(&config.browser_use_api_key, &config.browser_use_api_url)
         .map_err(|error| error.to_string())?;
@@ -140,20 +141,21 @@ async fn prepare(config: &Config) -> Result<(AppState, Router), String> {
                 &config.tinyfish_api_keys,
                 &config.tinyfish_search_url,
                 &config.tinyfish_fetch_url,
+                Some(&store),
             )
             .map_err(|error| error.to_string())?,
         ))
     };
     let state = AppState::new(
         &config.origin,
-        store,
+        store.clone(),
         SecretBox::new(&config.encryption_key),
         Arc::new(identity),
         Arc::new(browser),
         search,
     )?
     .with_backend_url(&config.backend_url)
-    .with_language_keepers(LanguageKeepers::new()?);
+    .with_language_keepers(LanguageKeepers::new()?.with_store(store.clone()));
     let state = match &config.recordings {
         Some(settings) => state.with_recording_store(RecordingStore::new(
             Aws::new(&settings.region, |name| std::env::var(name).ok())?,
@@ -165,6 +167,15 @@ async fn prepare(config: &Config) -> Result<(AppState, Router), String> {
             state
         }
     };
+    tokio::spawn(listen(store, {
+        let state = state.clone();
+        move |message| {
+            if matches!(message, Message::AccountsChanged | Message::Missed) {
+                cache.invalidate();
+            }
+            state.hear(&message);
+        }
+    }));
     let mut app = production_router(state.clone());
     if let Some(webhook) = webhook {
         app = app.merge(webhook);

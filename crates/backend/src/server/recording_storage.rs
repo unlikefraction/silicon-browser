@@ -1,5 +1,7 @@
 //! Fills recording storage in the background, and answers requests for archived recordings.
 
+use std::time::Duration;
+
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -14,6 +16,8 @@ use crate::store::{RecordingSourceClaim, StoreError};
 /// Longer than the longest compression, so two workers never compress the same video.
 const LEASE: TimeDelta = TimeDelta::minutes(20);
 const MAX_ATTEMPTS: u32 = 10;
+/// A little longer than the time between two looks at the archive.
+const ARCHIVE_CLAIM: Duration = Duration::from_secs(6 * 60);
 /// How many videos may be compressed at once.
 pub(super) const WORKERS: usize = 3;
 
@@ -37,7 +41,15 @@ impl AppState {
         let Some(recordings) = &self.recordings else { return Ok(false) };
         let Some(claim) = self.store.claim_recording_to_store(now, now + LEASE).await? else { return Ok(false) };
         let session_id = claim.session_id.as_str();
-        match self.store_recording(recordings, &claim).await {
+        // Compressing can take 15 minutes, and goes on without this call. So a copy which stops leaves it, and
+        // leaves the claim as it is: until it ends nobody starts a second run, and whoever is next looks for
+        // the finished video first.
+        let outcome = tokio::select! {
+            biased;
+            () = self.stopped() => return Ok(false),
+            outcome = self.store_recording(recordings, &claim) => outcome,
+        };
+        match outcome {
             Outcome::Stored(video) => {
                 self.store.complete_recording_storage(&claim, video.size_bytes, video.stored_at, Utc::now()).await?;
                 tracing::info!(session_id, bytes = video.size_bytes, "recording stored");
@@ -107,6 +119,10 @@ impl AppState {
     /// Notice requested videos which are back, and recordings which no longer exist.
     pub async fn refresh_stored_recordings_once(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         let Some(recordings) = &self.recordings else { return Ok(()) };
+        // One copy does this for all, and keeps the claim until its next turn.
+        if !self.store.claim_work("recording archive", ARCHIVE_CLAIM).await? {
+            return Ok(());
+        }
         let lost = self.store.fail_expired_recordings(now).await?;
         let deleted = self.store.retire_deleted_recordings(now).await?;
         if lost > 0 || deleted > 0 {
