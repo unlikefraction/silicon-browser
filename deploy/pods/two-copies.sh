@@ -99,7 +99,8 @@ move() { # MORE [CERTIFICATE]
 prepare_move() {
     rows=$(COPYFILE_DISABLE=1 tar -cf - -C "$PWD/crates/move-data" sqlite-migrations -C "$PWD/deploy/pods" old-records.py |
         docker run --rm --interactive --name "$run-once" --network none --volume "$run-old:/old" python:3.13-slim sh -ec "
-            tar -xf - -C /tmp; python3 /tmp/old-records.py $sessions /tmp/sqlite-migrations /old/old.db")
+            tar -xf - -C /tmp; python3 /tmp/old-records.py $sessions /tmp/sqlite-migrations /old/old.db
+            chown 65532 /old/old.db; chmod 400 /old/old.db")   # as in a real move: nobody else may read it
     sql browser --command "CREATE DATABASE moved"
     quiet docker run --rm "${pod[@]}" --env "$(address moved)" --env SB_ENCRYPTION_KEY="$key" "$image" migrate
 }
